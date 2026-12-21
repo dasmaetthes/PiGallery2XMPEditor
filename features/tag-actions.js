@@ -13,6 +13,7 @@ const {
   collectGalleryTaxonomyForSession,
   extractMediaKeywords,
   extractMediaRating,
+  invalidateMediaTaxonomyCache,
   syncMediaMetadataToDb,
 } = require('./db-sync');
 
@@ -102,7 +103,9 @@ async function collectGalleryTaxonomy(extension, session) {
     if (!lastFive.includes(tag)) lastFive.push(tag);
   }
 
+  const cfg = extension.config.getConfig();
   return {
+    delimiter: cfg.hierarchyDelimiter || '|',
     allTags: sorted.map(([tag]) => tag),
     lastFive: lastFive.slice(0, 5),
     counts: Object.fromEntries(sorted),
@@ -143,6 +146,8 @@ async function persistMetadataAndSyncDb({
     normalizedRating,
     existingRating
   );
+
+  invalidateMediaTaxonomyCache(updated.sidecarPath, updated.originalPath);
 
   let dbSynced = false;
   if (config.immediateDbSync) {
@@ -188,6 +193,7 @@ const registerTagActions = (extension) => {
       );
 
       return {
+        delimiter: delim,
         originalPath: mediaPath,
         sidecarPath: resolved.sidecarPath,
         origin: resolved.origin,

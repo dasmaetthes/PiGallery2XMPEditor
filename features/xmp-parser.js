@@ -39,7 +39,7 @@ function microsoftRatingToStars(msRating) {
 
 function normalizeHierarchicalTag(raw, delimiter = DEFAULT_DELIM) {
   return String(raw || '')
-    .split(/[|/>]/)
+    .split(/[|/>\\]/)
     .map((part) => part.trim())
     .filter(Boolean)
     .join(delimiter);
@@ -166,14 +166,18 @@ function dedupeHierarchicalAndFlat(
       .map((t) => normalizeHierarchicalTag(t, delimiter))
       .filter(Boolean)
   );
-  const coveredLeaves = new Set(
-    Array.from(mergedSet).map((t) => getTagLeaf(t, delimiter).toLowerCase())
-  );
+  const coveredSegments = new Set();
+  for (const hTag of mergedSet) {
+    for (const seg of hTag.split(delimiter)) {
+      const lower = seg.trim().toLowerCase();
+      if (lower) coveredSegments.add(lower);
+    }
+  }
 
   for (const flat of flatTags) {
     const norm = normalizeHierarchicalTag(flat, delimiter);
     if (!norm) continue;
-    if (norm.includes(delimiter) || !coveredLeaves.has(norm.toLowerCase())) {
+    if (norm.includes(delimiter) || !coveredSegments.has(norm.toLowerCase())) {
       mergedSet.add(norm);
     }
   }

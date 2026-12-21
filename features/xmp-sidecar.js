@@ -272,15 +272,19 @@ function reconcileTags({ embeddedTags, sidecar, strategy, delimiter }) {
   }
 
   const sidecarLower = new Set(sidecar.mergedTags.map((t) => t.toLowerCase()));
-  const sidecarLeaves = new Set(
-    sidecar.mergedTags.map((t) => getTagLeaf(t, delimiter).toLowerCase())
-  );
+  const sidecarCoveredSegments = new Set();
+  for (const t of sidecar.mergedTags) {
+    for (const seg of t.split(delimiter)) {
+      const lower = seg.trim().toLowerCase();
+      if (lower) sidecarCoveredSegments.add(lower);
+    }
+  }
 
   if (strategy === XmpConflictStrategy.SidecarWins) {
     const suppressed = embeddedTags.filter(
       (t) =>
         !sidecarLower.has(t.toLowerCase()) &&
-        (t.includes(delimiter) || !sidecarLeaves.has(t.toLowerCase()))
+        (t.includes(delimiter) || !sidecarCoveredSegments.has(t.toLowerCase()))
     );
     return {
       activeTags: sidecar.mergedTags,
@@ -304,7 +308,7 @@ function reconcileTags({ embeddedTags, sidecar, strategy, delimiter }) {
     if (suppressedSet.has(lower)) continue;
 
     const coveredByHierarchy =
-      !emb.includes(delimiter) && sidecarLeaves.has(lower);
+      !emb.includes(delimiter) && sidecarCoveredSegments.has(lower);
     if (!sidecarLower.has(lower) && !coveredByHierarchy) {
       activeSet.add(emb);
       mergedAnyExclusiveEmbedded = true;
@@ -439,15 +443,20 @@ function escapeXml(value) {
 function computeSuppressedEmbeddedTags(embeddedTags, desiredTags, delim) {
   if (embeddedTags.length === 0) return [];
   const desiredLower = new Set(desiredTags.map((t) => t.toLowerCase()));
-  const desiredLeaves = new Set(
-    desiredTags.map((t) => getTagLeaf(t, delim).toLowerCase())
-  );
+  const desiredCoveredSegments = new Set();
+  for (const t of desiredTags) {
+    for (const seg of t.split(delim)) {
+      const lower = seg.trim().toLowerCase();
+      if (lower) desiredCoveredSegments.add(lower);
+    }
+  }
 
   return embeddedTags
     .filter((emb) => {
       const lower = emb.toLowerCase();
       const exact = desiredLower.has(lower);
-      const upgradedFlat = !emb.includes(delim) && desiredLeaves.has(lower);
+      const upgradedFlat =
+        !emb.includes(delim) && desiredCoveredSegments.has(lower);
       return !exact && !upgradedFlat;
     })
     .sort((a, b) => a.localeCompare(b));
