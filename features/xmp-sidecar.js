@@ -1,46 +1,18 @@
-import { constants as fsConstants } from 'fs';
-import * as fs from 'fs/promises';
-import * as path from 'path';
-import { ExtensionError, IExtensionObject } from 'pigallery2-extension-kit';
-import {
-  SidecarNamingMode,
-  XmpConflictStrategy,
-  XmpSidecarConfig,
-} from '../config';
-import {
+'use strict';
+
+const { constants: fsConstants } = require('fs');
+const fs = require('fs/promises');
+const path = require('path');
+const { SidecarNamingMode, XmpConflictStrategy } = require('../config');
+const {
   dedupeHierarchicalAndFlat,
   extractEmbeddedXmpFromFile,
   getTagLeaf,
   normalizeHierarchicalTag,
   normalizeStarRating,
-  ParsedXmpData,
   parseXmpXml,
   starsToMicrosoftRating,
-} from './xmp-parser';
-
-export type XmpOrigin = 'embedded' | 'sidecar' | 'merged' | 'none';
-
-export type ConflictStatus =
-  | 'no-conflict'
-  | 'develop-only-sidecar'
-  | 'merged-embedded-and-sidecar'
-  | 'reconciled-with-suppressions';
-
-export interface ResolvedPhotoXmp {
-  relativePath: string;
-  originalPath: string;
-  sidecarPath: string;
-  origin: XmpOrigin;
-  conflictStatus: ConflictStatus;
-  embedded: ParsedXmpData;
-  sidecar: ParsedXmpData;
-  embeddedTags: string[];
-  suppressedEmbeddedTags: string[];
-  activeTags: string[];
-  activeRating?: number;
-  embeddedRating?: number;
-  activeXml: string | null;
-}
+} = require('./xmp-parser');
 
 const NS = {
   rdf: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#',
@@ -50,17 +22,27 @@ const NS = {
   digiKam: 'http://www.digikam.org/ns/1.0/',
   MicrosoftPhoto: 'http://ns.microsoft.com/photo/1.0/',
   pg2: 'https://pigallery2.org/ns/xmp-sidecar/1.0/',
-} as const;
+};
 
-export function normalizeRelativeMediaPath(rawPath: string): string {
-  const posix = rawPath.replace(/\\/g, '/').trim();
+/**
+ * Official PiGallery2 v4.0 plain-JS ExtensionError pattern (no npm dependency needed).
+ */
+function createExtensionError(status, message) {
+  return Object.assign(new Error(message), {
+    status,
+    isExtensionError: true,
+  });
+}
+
+function normalizeRelativeMediaPath(rawPath) {
+  const posix = String(rawPath || '').replace(/\\/g, '/').trim();
   const segments = posix
     .split('/')
     .map((s) => s.trim())
     .filter((s) => s.length > 0 && s !== '.');
 
   if (segments.some((s) => s === '..')) {
-    throw new ExtensionError(
+    throw createExtensionError(
       400,
       `Invalid media path (path traversal blocked): ${rawPath}`
     );
@@ -68,18 +50,70 @@ export function normalizeRelativeMediaPath(rawPath: string): string {
   return segments.join('/');
 }
 
+function decodeMountPath(raw) {
+  return String(raw || '').replace(/\\([0-7]{3})/g, (_, oct) =>
+    String.fromCharCode(parseInt(oct, 8))
+  );
+}
+
+/**
+ * Reads /proc/self/mountinfo (Linux/Docker) to identify the exact mount point,
+ * filesystem type, Docker VFS rw/ro flag, and underlying host/NAS superblock rw/ro flag.
+ */
+async function inspectMountForPath(targetPath) {
+  try {
+    const resolved = path.resolve(targetPath);
+    const content = await fs.readFile('/proc/self/mountinfo', 'utf8');
+    let best = null;
+
+    for (const line of content.split('\n')) {
+      if (!line) continue;
+      const sepIdx = line.indexOf(' - ');
+      if (sepIdx === -1) continue;
+
+      const left = line.slice(0, sepIdx).split(' ');
+      const right = line.slice(sepIdx + 3).split(' ');
+      if (left.length < 6 || right.length < 3) continue;
+
+      const mountPoint = decodeMountPath(left[4]);
+      const mountOptions = left[5].split(',');
+      const fsType = right[0];
+      const superOptions = right[2].split(',');
+
+      const matches =
+        resolved === mountPoint ||
+        mountPoint === '/' ||
+        resolved.startsWith(mountPoint + '/');
+
+      if (!matches) continue;
+      if (!best || mountPoint.length > best.mountPoint.length) {
+        best = {
+          mountPoint,
+          fsType,
+          mountOptions: left[5],
+          superOptions: right[2],
+          vfsReadOnly: mountOptions.includes('ro'),
+          superReadOnly: superOptions.includes('ro'),
+        };
+      }
+    }
+    return best;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Checks on startup whether the target image mount (extension.paths.ImageFolder or
  * sourceWriteRootOverride) is writable inside Docker/NAS environments.
  */
-export async function diagnoseImageMount(
-  extension: IExtensionObject<XmpSidecarConfig>
-): Promise<void> {
+async function diagnoseImageMount(extension) {
   const cfg = extension.config.getConfig();
   const imageRoot = path.resolve(extension.paths.ImageFolder);
-  const writeRoot = cfg.sourceWriteRootOverride?.trim()
-    ? path.resolve(cfg.sourceWriteRootOverride.trim())
-    : imageRoot;
+  const writeRoot =
+    cfg.sourceWriteRootOverride && cfg.sourceWriteRootOverride.trim()
+      ? path.resolve(cfg.sourceWriteRootOverride.trim())
+      : imageRoot;
 
   try {
     const realWriteRoot = await fs.realpath(writeRoot);
@@ -90,10 +124,16 @@ export async function diagnoseImageMount(
       }`
     );
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
+    const code = err && err.code;
+    const mount = await inspectMountForPath(writeRoot);
+    const mountHint = mount
+      ? ` [mount="${mount.mountPoint}", fs="${mount.fsType}", vfs=${
+          mount.vfsReadOnly ? 'ro' : 'rw'
+        }, host/super=${mount.superReadOnly ? 'ro' : 'rw'}]`
+      : '';
     extension.Logger.warn(
-      `WARNING: Sidecar target root "${writeRoot}" is not writable (${code || 'unknown'}). ` +
-        `For Docker + NAS setups, mount /app/data/images as :rw or configure sourceWriteRootOverride.`
+      `WARNING: Sidecar target root "${writeRoot}" is not writable (${code || 'unknown'})${mountHint}. ` +
+        `For Docker + NAS setups, mount /app/data/images as :rw (and recreate the container) or configure sourceWriteRootOverride.`
     );
   }
 }
@@ -103,18 +143,14 @@ export async function diagnoseImageMount(
  * optionally following symlinks to NAS mounts and supporting sourceWriteRootOverride
  * with fs.stat size verification.
  */
-export async function resolveOriginalMediaLocation(
-  imageFolder: string,
-  relativeMediaPath: string,
-  config: XmpSidecarConfig
-): Promise<{
-  relativePath: string;
-  readImagePath: string;
-  writeImagePath: string;
-}> {
+async function resolveOriginalMediaLocation(
+  imageFolder,
+  relativeMediaPath,
+  config
+) {
   const cleanRel = normalizeRelativeMediaPath(relativeMediaPath);
   if (!cleanRel) {
-    throw new ExtensionError(400, 'Empty media path.');
+    throw createExtensionError(400, 'Empty media path.');
   }
 
   const imageRoot = path.resolve(imageFolder);
@@ -124,7 +160,7 @@ export async function resolveOriginalMediaLocation(
     logicalReadPath !== imageRoot &&
     !logicalReadPath.startsWith(imageRoot + path.sep)
   ) {
-    throw new ExtensionError(
+    throw createExtensionError(
       400,
       `Invalid media path outside ImageFolder: ${relativeMediaPath}`
     );
@@ -134,14 +170,14 @@ export async function resolveOriginalMediaLocation(
   try {
     readStat = await fs.stat(logicalReadPath);
   } catch {
-    throw new ExtensionError(
+    throw createExtensionError(
       404,
       `Original photo not found at "${logicalReadPath}" (ImageFolder: "${imageRoot}").`
     );
   }
 
   if (!readStat.isFile()) {
-    throw new ExtensionError(
+    throw createExtensionError(
       400,
       `Path does not point to an image file: ${logicalReadPath}`
     );
@@ -151,7 +187,8 @@ export async function resolveOriginalMediaLocation(
     ? await fs.realpath(logicalReadPath).catch(() => logicalReadPath)
     : logicalReadPath;
 
-  const overrideRoot = config.sourceWriteRootOverride?.trim();
+  const overrideRoot =
+    config.sourceWriteRootOverride && config.sourceWriteRootOverride.trim();
   if (!overrideRoot) {
     return {
       relativePath: cleanRel,
@@ -166,7 +203,7 @@ export async function resolveOriginalMediaLocation(
     logicalWritePath !== absOverrideRoot &&
     !logicalWritePath.startsWith(absOverrideRoot + path.sep)
   ) {
-    throw new ExtensionError(
+    throw createExtensionError(
       400,
       `Invalid path outside sourceWriteRootOverride: ${relativeMediaPath}`
     );
@@ -176,14 +213,14 @@ export async function resolveOriginalMediaLocation(
   try {
     writeStat = await fs.stat(logicalWritePath);
   } catch {
-    throw new ExtensionError(
+    throw createExtensionError(
       400,
       `sourceWriteRootOverride error: original photo "${cleanRel}" not found at "${logicalWritePath}". Check Docker volume mapping.`
     );
   }
 
   if (!writeStat.isFile() || writeStat.size !== readStat.size) {
-    throw new ExtensionError(
+    throw createExtensionError(
       400,
       `sourceWriteRootOverride mismatch at "${logicalWritePath}" (size ${writeStat.size} vs. ${readStat.size}).`
     );
@@ -200,10 +237,7 @@ export async function resolveOriginalMediaLocation(
   };
 }
 
-export function resolveSidecarPath(
-  originalAbsPath: string,
-  mode: SidecarNamingMode
-): string {
+function resolveSidecarPath(originalAbsPath, mode) {
   const parsed = path.parse(originalAbsPath);
   if (mode === SidecarNamingMode.ReplaceExtension) {
     return path.join(parsed.dir, `${parsed.name}.xmp`);
@@ -211,18 +245,7 @@ export function resolveSidecarPath(
   return path.join(parsed.dir, `${parsed.base}.xmp`);
 }
 
-export function reconcileTags(params: {
-  embeddedTags: string[];
-  sidecar: ParsedXmpData;
-  strategy: XmpConflictStrategy;
-  delimiter: string;
-}): {
-  activeTags: string[];
-  suppressedEmbeddedTags: string[];
-  conflictStatus: ConflictStatus;
-} {
-  const { embeddedTags, sidecar, strategy, delimiter } = params;
-
+function reconcileTags({ embeddedTags, sidecar, strategy, delimiter }) {
   if (!sidecar.rawXml) {
     return {
       activeTags: embeddedTags,
@@ -273,7 +296,7 @@ export function reconcileTags(params: {
       : []
   );
 
-  const activeSet = new Set<string>(sidecar.mergedTags);
+  const activeSet = new Set(sidecar.mergedTags);
   let mergedAnyExclusiveEmbedded = false;
 
   for (const emb of embeddedTags) {
@@ -288,7 +311,7 @@ export function reconcileTags(params: {
     }
   }
 
-  let conflictStatus: ConflictStatus = 'no-conflict';
+  let conflictStatus = 'no-conflict';
   if (
     strategy === XmpConflictStrategy.MergePreserveEmbedded &&
     sidecar.suppressedEmbeddedTags.length > 0
@@ -308,13 +331,13 @@ export function reconcileTags(params: {
   };
 }
 
-export async function readPhotoXmp(
-  imageFolder: string,
-  relativeMediaPath: string,
-  config: XmpSidecarConfig,
-  extraEmbeddedKeywords: string[] = [],
-  extraEmbeddedRating?: number
-): Promise<ResolvedPhotoXmp> {
+async function readPhotoXmp(
+  imageFolder,
+  relativeMediaPath,
+  config,
+  extraEmbeddedKeywords = [],
+  extraEmbeddedRating = undefined
+) {
   const location = await resolveOriginalMediaLocation(
     imageFolder,
     relativeMediaPath,
@@ -333,7 +356,7 @@ export async function readPhotoXmp(
   const delim = config.hierarchyDelimiter || '|';
 
   let effectiveSidecarPath = preferredSidecarPath;
-  let sidecarRaw: string | null = null;
+  let sidecarRaw = null;
   const candidateSidecars = [
     preferredSidecarPath,
     altSidecarPath,
@@ -364,7 +387,7 @@ export async function readPhotoXmp(
     delim
   );
 
-  let origin: XmpOrigin = 'none';
+  let origin = 'none';
   if ((embedded.rawXml || normalizedExtra.length > 0) && sidecar.rawXml) {
     origin = 'merged';
   } else if (sidecar.rawXml) {
@@ -400,12 +423,12 @@ export async function readPhotoXmp(
     activeTags: reconciled.activeTags,
     activeRating,
     embeddedRating,
-    activeXml: sidecar.rawXml ?? embedded.rawXml,
+    activeXml: sidecar.rawXml || embedded.rawXml,
   };
 }
 
-function escapeXml(value: string): string {
-  return value
+function escapeXml(value) {
+  return String(value)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -413,11 +436,7 @@ function escapeXml(value: string): string {
     .replace(/'/g, '&apos;');
 }
 
-function computeSuppressedEmbeddedTags(
-  embeddedTags: string[],
-  desiredTags: string[],
-  delim: string
-): string[] {
+function computeSuppressedEmbeddedTags(embeddedTags, desiredTags, delim) {
   if (embeddedTags.length === 0) return [];
   const desiredLower = new Set(desiredTags.map((t) => t.toLowerCase()));
   const desiredLeaves = new Set(
@@ -434,17 +453,13 @@ function computeSuppressedEmbeddedTags(
     .sort((a, b) => a.localeCompare(b));
 }
 
-function buildKeywordBlocks(
-  normalizedTags: string[],
-  suppressedEmbeddedTags: string[],
-  config: XmpSidecarConfig
-): string[] {
+function buildKeywordBlocks(normalizedTags, suppressedEmbeddedTags, config) {
   const delim = config.hierarchyDelimiter || '|';
   const flatKeywords = Array.from(
     new Set(normalizedTags.map((t) => getTagLeaf(t, delim)))
   ).sort((a, b) => a.localeCompare(b));
 
-  const blocks: string[] = [];
+  const blocks = [];
 
   if (flatKeywords.length > 0) {
     const items = flatKeywords
@@ -514,12 +529,12 @@ ${supItems}
   return blocks;
 }
 
-function ensureNamespace(openTag: string, prefix: string, uri: string): string {
+function ensureNamespace(openTag, prefix, uri) {
   if (new RegExp(`xmlns:${prefix}\\s*=`, 'i').test(openTag)) return openTag;
   return openTag.replace(/>$/, `\n      xmlns:${prefix}="${uri}">`);
 }
 
-function upsertAttr(openTag: string, attr: string, value: string): string {
+function upsertAttr(openTag, attr, value) {
   const escapedAttr = attr.replace(':', '\\:');
   const re = new RegExp(`${escapedAttr}="[^"]*"`, 'i');
   const next = `${attr}="${escapeXml(value)}"`;
@@ -527,27 +542,27 @@ function upsertAttr(openTag: string, attr: string, value: string): string {
   return openTag.replace(/>$/, `\n      ${next}>`);
 }
 
-function removeAttr(openTag: string, attr: string): string {
+function removeAttr(openTag, attr) {
   const escapedAttr = attr.replace(':', '\\:');
   return openTag.replace(new RegExp(`\\s*${escapedAttr}="[^"]*"`, 'gi'), '');
 }
 
 function patchExistingSidecarXml(
-  existingXml: string,
-  keywordBlocks: string[],
-  nowIso: string,
-  hasSuppressed: boolean,
-  rating: number | undefined,
-  embeddedRating: number | undefined,
-  writeMicrosoftPhoto: boolean
-): string | null {
+  existingXml,
+  keywordBlocks,
+  nowIso,
+  hasSuppressed,
+  rating,
+  embeddedRating,
+  writeMicrosoftPhoto
+) {
   const descRegex =
     /(<rdf:Description\b[^>]*?)(?:\/>|>([\s\S]*?)<\/rdf:Description>)/i;
   const match = existingXml.match(descRegex);
   if (!match) return null;
 
   let openTag = match[1].endsWith('>') ? match[1] : `${match[1]}>`;
-  let innerBody = match[2] ?? '';
+  let innerBody = match[2] || '';
 
   openTag = ensureNamespace(openTag, 'dc', NS.dc);
   openTag = ensureNamespace(openTag, 'xmp', NS.xmp);
@@ -631,12 +646,7 @@ function patchExistingSidecarXml(
   return patched;
 }
 
-export function buildXmpSidecarXml(
-  tags: string[],
-  current: ResolvedPhotoXmp,
-  config: XmpSidecarConfig,
-  rating?: number
-): string {
+function buildXmpSidecarXml(tags, current, config, rating) {
   const delim = config.hierarchyDelimiter || '|';
   const normalized = Array.from(
     new Set(tags.map((t) => normalizeHierarchicalTag(t, delim)).filter(Boolean))
@@ -671,7 +681,7 @@ export function buildXmpSidecarXml(
   const base = current.embedded;
   const finalRating =
     rating !== undefined ? normalizeStarRating(rating) : current.embeddedRating;
-  const blocks: string[] = [];
+  const blocks = [];
 
   if (base.title) {
     blocks.push(`      <dc:title>
@@ -691,10 +701,10 @@ export function buildXmpSidecarXml(
 
   blocks.push(...keywordBlocks);
 
-  const extraAttrs: string[] = [];
+  const extraAttrs = [];
   if (
     finalRating !== undefined &&
-    (finalRating > 0 || (finalRating === 0 && (current.embeddedRating ?? 0) > 0))
+    (finalRating > 0 || (finalRating === 0 && (current.embeddedRating || 0) > 0))
   ) {
     extraAttrs.push(`      xmp:Rating="${finalRating}"`);
     if (config.writeMicrosoftPhotoKeywords) {
@@ -710,7 +720,8 @@ export function buildXmpSidecarXml(
     extraAttrs.push(`      xmlns:pg2="${NS.pg2}"`);
     extraAttrs.push(`      pg2:AuthoritativeKeywords="true"`);
   }
-  const extraAttrsStr = extraAttrs.length > 0 ? `\n${extraAttrs.join('\n')}` : '';
+  const extraAttrsStr =
+    extraAttrs.length > 0 ? `\n${extraAttrs.join('\n')}` : '';
 
   return `<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="XMP Core 6.0.0 (PiGallery2 XMP Sidecar 4.0)">
@@ -730,52 +741,52 @@ ${blocks.join('\n')}
 <?xpacket end="w"?>\n`;
 }
 
-function mapFilesystemWriteError(
-  err: unknown,
-  targetDir: string,
-  targetPath: string
-): ExtensionError {
-  const code = (err as NodeJS.ErrnoException)?.code;
+async function mapFilesystemWriteError(err, targetDir, targetPath) {
+  const code = err && err.code;
   if (code === 'EROFS') {
-    return new ExtensionError(
+    const mount = await inspectMountForPath(targetDir);
+    if (mount) {
+      if (!mount.vfsReadOnly && mount.superReadOnly) {
+        return createExtensionError(
+          403,
+          `Read-only underlying filesystem (EROFS) for "${targetDir}": Docker mount "${mount.mountPoint}" is rw, but the host/NAS filesystem (${mount.fsType}) is mounted ro (${mount.superOptions}). Check host mount, NFS/SMB share permissions, or read-only snapshot.`
+        );
+      }
+      return createExtensionError(
+        403,
+        `Read-only filesystem (EROFS) for "${targetDir}" [mount="${mount.mountPoint}", fs=${mount.fsType}, options=${mount.mountOptions}]. Recreate the container with :rw on this mount or configure sourceWriteRootOverride.`
+      );
+    }
+    return createExtensionError(
       403,
-      `Read-only filesystem (EROFS) for "${targetDir}". Mount /app/data/images as :rw or configure sourceWriteRootOverride.`
+      `Read-only filesystem (EROFS) for "${targetDir}". Mount /app/data/images as :rw (and recreate the container) or configure sourceWriteRootOverride.`
     );
   }
   if (code === 'EACCES' || code === 'EPERM') {
-    return new ExtensionError(
+    return createExtensionError(
       403,
       `Permission denied (${code}) writing to "${targetDir}". Check container UID/GID and NAS share permissions.`
     );
   }
   if (code === 'ENOSPC' || code === 'EDQUOT') {
-    return new ExtensionError(
+    return createExtensionError(
       507,
       `Insufficient storage or quota exceeded for "${targetPath}" (${code}).`
     );
   }
-  return new ExtensionError(
+  return createExtensionError(
     500,
     `Failed to write sidecar "${targetPath}": ${String(err)}`
   );
 }
 
-async function writeSidecarNasSafe(
-  targetSidecarPath: string,
-  xml: string
-): Promise<void> {
+async function writeSidecarNasSafe(targetSidecarPath, xml) {
   const targetDir = path.dirname(targetSidecarPath);
   const targetBase = path.basename(targetSidecarPath);
   const tempPath = path.join(
     targetDir,
     `.${targetBase}.pg2tmp.${process.pid}.${Date.now()}`
   );
-
-  try {
-    await fs.access(targetDir, fsConstants.W_OK);
-  } catch (err) {
-    throw mapFilesystemWriteError(err, targetDir, targetSidecarPath);
-  }
 
   let tempCreated = false;
   try {
@@ -786,7 +797,7 @@ async function writeSidecarNasSafe(
       try {
         await fh.sync();
       } catch (syncErr) {
-        const syncCode = (syncErr as NodeJS.ErrnoException)?.code;
+        const syncCode = syncErr && syncErr.code;
         if (
           syncCode !== 'EINVAL' &&
           syncCode !== 'EOPNOTSUPP' &&
@@ -804,7 +815,7 @@ async function writeSidecarNasSafe(
       await fs.rename(tempPath, targetSidecarPath);
       tempCreated = false;
     } catch (renameErr) {
-      const code = (renameErr as NodeJS.ErrnoException)?.code;
+      const code = renameErr && renameErr.code;
       if (
         code === 'EPERM' ||
         code === 'EACCES' ||
@@ -823,8 +834,8 @@ async function writeSidecarNasSafe(
       }
     }
   } catch (err) {
-    if (err instanceof ExtensionError) throw err;
-    throw mapFilesystemWriteError(err, targetDir, targetSidecarPath);
+    if (err && err.isExtensionError) throw err;
+    throw await mapFilesystemWriteError(err, targetDir, targetSidecarPath);
   } finally {
     if (tempCreated) {
       await fs.unlink(tempPath).catch(() => undefined);
@@ -832,15 +843,15 @@ async function writeSidecarNasSafe(
   }
 }
 
-export async function writePhotoSidecarXmp(
-  imageFolder: string,
-  relativeMediaPath: string,
-  tags: string[],
-  config: XmpSidecarConfig,
-  extraEmbeddedKeywords: string[] = [],
-  rating?: number,
-  extraEmbeddedRating?: number
-): Promise<ResolvedPhotoXmp> {
+async function writePhotoSidecarXmp(
+  imageFolder,
+  relativeMediaPath,
+  tags,
+  config,
+  extraEmbeddedKeywords = [],
+  rating = undefined,
+  extraEmbeddedRating = undefined
+) {
   const current = await readPhotoXmp(
     imageFolder,
     relativeMediaPath,
@@ -859,3 +870,15 @@ export async function writePhotoSidecarXmp(
     extraEmbeddedRating
   );
 }
+
+module.exports = {
+  createExtensionError,
+  normalizeRelativeMediaPath,
+  diagnoseImageMount,
+  resolveOriginalMediaLocation,
+  resolveSidecarPath,
+  reconcileTags,
+  readPhotoXmp,
+  buildXmpSidecarXml,
+  writePhotoSidecarXmp,
+};

@@ -1,19 +1,16 @@
 {
   "name": "pigallery2-xmp-sidecar-tags",
-  "version": "1.2.0",
-  "description": "PiGallery2 v4.0 Extension: Lightroom/digiKam/MWG-compliant XMP sidecar tags & star ratings, embedded-vs-sidecar conflict reconciliation, Docker/NAS-safe atomic writes, and immediate PiGallery2 DB sync.",
+  "version": "1.3.0",
+  "description": "PiGallery2 v4.0 Extension (zero-build, zero-npm): Lightroom/digiKam/MWG-compliant XMP sidecar tags & star ratings, embedded-vs-sidecar conflict reconciliation, Docker/NAS-safe atomic writes, and immediate PiGallery2 DB sync.",
   "main": "server.js",
   "engines": {
     "node": ">=20.0.0",
     "pigallery2": ">=4.0.0-0 <5"
   },
   "scripts": {
-    "build": "npm run build:server && npm run build:client",
-    "build:server": "tsc -p tsconfig.json",
-    "build:client": "tsc -p client/tsconfig.json",
-    "lint": "tsc -p tsconfig.json --noEmit && tsc -p client/tsconfig.json --noEmit",
-    "watch": "tsc -p tsconfig.json --watch",
-    "clean": "rm -rf server.js config.js features/*.js client/*.js *.d.ts features/*.d.ts"
+    "lint": "node --check server.js && node --check config.js && node --check features/xmp-parser.js && node --check features/xmp-sidecar.js && node --check features/db-sync.js && node --check features/metadata-hook.js && node --check features/tag-actions.js && node --check client/xmp-tag-editor.js",
+    "build": "npm run lint && python3 -c \"import json, zipfile; pkg=json.load(open('package.json')); clean={k:pkg[k] for k in ('name','version','description','main','engines','keywords','license') if k in pkg}; files=['server.js','config.js','README.md','features/xmp-parser.js','features/xmp-sidecar.js','features/db-sync.js','features/metadata-hook.js','features/tag-actions.js','client/xmp-tag-editor.js']; dt=(2026,1,1,0,0,0); z=zipfile.ZipFile('pigallery2-xmp-sidecar-tags.zip','w',zipfile.ZIP_DEFLATED); zi=lambda n: (lambda info: (setattr(info,'compress_type',zipfile.ZIP_DEFLATED), setattr(info,'external_attr',0o644<<16), info)[2])(zipfile.ZipInfo(n,dt)); z.writestr(zi('pigallery2-xmp-sidecar-tags/package.json'), json.dumps(clean,indent=2)+'\\n'); [z.writestr(zi('pigallery2-xmp-sidecar-tags/'+f), open(f,'rb').read()) for f in files]; z.close()\"",
+    "dev": "node -e \"const http=require('http'),fs=require('fs'),path=require('path'),{spawn}=require('child_process');const port=Number(process.env.PORT)||3000;const zipFile=path.resolve('pigallery2-xmp-sidecar-tags.zip');spawn('npm',['run','build'],{stdio:'inherit'});const html='<!doctype html><html lang=\\\"de\\\"><head><meta charset=\\\"utf-8\\\"><meta name=\\\"viewport\\\" content=\\\"width=\\\"device-width,initial-scale=1\\\"><title>pigallery2-xmp-sidecar-tags.zip</title><style>:root{--bg:#fff;--surface:#f8f9fa;--fg:#212529;--muted:rgba(33,37,41,.75);--border:#d4d4d8;--primary:#0d6efd;--primary-h:#0b5ed7}@media(prefers-color-scheme:dark){:root{--bg:#18181b;--surface:#1f1f23;--fg:#dee2e6;--muted:rgba(222,226,230,.75);--border:#495057}}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}.card{width:min(100%,540px);background:var(--surface);border:1px solid var(--border);border-radius:.5rem;padding:24px}h1{margin:0 0 8px;font-size:1.25rem}p{margin:0 0 16px;color:var(--muted);line-height:1.5}.btn{display:inline-block;background:var(--primary);color:#fff;text-decoration:none;font-weight:600;padding:10px 18px;border-radius:.375rem}.btn:hover{background:var(--primary-h)}ol{margin:18px 0 0;padding-left:20px;line-height:1.65}code{background:var(--bg);border:1px solid var(--border);border-radius:.25rem;padding:1px 5px;font-size:.85em}</style></head><body><main class=\\\"card\\\"><h1>PiGallery2 XMP Sidecar Tags (v4.0)</h1><p>Fertig gepackte PiGallery2-v4-Extension in reinem JavaScript — ohne <code>npm install</code> und ohne Build-Schritt.</p><a class=\\\"btn\\\" href=\\\"/pigallery2-xmp-sidecar-tags.zip\\\" download>pigallery2-xmp-sidecar-tags.zip herunterladen</a><ol><li>ZIP-Datei in deinen PiGallery2-Ordner <code>config/extensions/</code> entpacken (ergibt <code>extensions/pigallery2-xmp-sidecar-tags/</code>).</li><li>In PiGallery2 unter <strong>Einstellungen &rarr; Erweiterungen</strong> auf <strong>&#8635;</strong> klicken und aktivieren.</li><li>F&uuml;r Docker/NAS sicherstellen, dass <code>/app/data/images</code> schreibbar (<code>:rw</code>) ist oder <code>sourceWriteRootOverride</code> setzen.</li></ol></main></body></html>';http.createServer((req,res)=>{if(req.url==='/pigallery2-xmp-sidecar-tags.zip'&&fs.existsSync(zipFile)){const stat=fs.statSync(zipFile);res.writeHead(200,{'Content-Type':'application/zip','Content-Disposition':'attachment; filename=\\\"pigallery2-xmp-sidecar-tags.zip\\\"','Content-Length':stat.size});fs.createReadStream(zipFile).pipe(res);return;}res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});res.end(html);}).listen(port,'0.0.0.0',()=>console.log('Extension ZIP server listening on port',port));\""
   },
   "keywords": [
     "pigallery2",
@@ -25,15 +22,5 @@
     "hierarchical-tags",
     "star-rating"
   ],
-  "license": "MIT",
-  "dependencies": {
-    "pigallery2-extension-kit": "^4.0.0-rc.2"
-  },
-  "devDependencies": {
-    "@types/express": "^5.0.0",
-    "@types/node": "^22.14.0",
-    "typeconfig": "^2.3.1",
-    "typeorm": "^1.0.0",
-    "typescript": "^5.8.3"
-  }
+  "license": "MIT"
 }

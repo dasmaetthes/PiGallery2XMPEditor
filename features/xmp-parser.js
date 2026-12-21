@@ -1,33 +1,17 @@
-import * as fs from 'fs/promises';
+'use strict';
 
-export interface ParsedXmpData {
-  flatTags: string[];
-  hierarchicalTags: string[];
-  mergedTags: string[];
-  hasKeywordSection: boolean;
-  suppressedEmbeddedTags: string[];
-  authoritativeKeywords: boolean;
-  rating?: number;
-  label?: string;
-  title?: string;
-  description?: string;
-  creatorTool?: string;
-  metadataDate?: string;
-  rawXml: string | null;
-}
+const fs = require('fs/promises');
 
 const DEFAULT_DELIM = '|';
 
-export function normalizeStarRating(
-  value: number | string | null | undefined
-): number | undefined {
+function normalizeStarRating(value) {
   if (value === undefined || value === null || value === '') return undefined;
   const num = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(num)) return undefined;
   return Math.max(0, Math.min(5, Math.round(num)));
 }
 
-export function starsToMicrosoftRating(stars: number): number {
+function starsToMicrosoftRating(stars) {
   switch (Math.max(0, Math.min(5, Math.round(stars)))) {
     case 1:
       return 1;
@@ -44,7 +28,7 @@ export function starsToMicrosoftRating(stars: number): number {
   }
 }
 
-export function microsoftRatingToStars(msRating: number): number {
+function microsoftRatingToStars(msRating) {
   if (!Number.isFinite(msRating) || msRating <= 0) return 0;
   if (msRating >= 87) return 5;
   if (msRating >= 63) return 4;
@@ -53,23 +37,20 @@ export function microsoftRatingToStars(msRating: number): number {
   return 1;
 }
 
-export function normalizeHierarchicalTag(
-  raw: string,
-  delimiter = DEFAULT_DELIM
-): string {
-  return raw
+function normalizeHierarchicalTag(raw, delimiter = DEFAULT_DELIM) {
+  return String(raw || '')
     .split(/[|/>]/)
     .map((part) => part.trim())
     .filter(Boolean)
     .join(delimiter);
 }
 
-export function getTagLeaf(fullPath: string, delimiter = DEFAULT_DELIM): string {
+function getTagLeaf(fullPath, delimiter = DEFAULT_DELIM) {
   const parts = fullPath.split(delimiter);
   return parts[parts.length - 1] || fullPath;
 }
 
-function unescapeXml(value: string): string {
+function unescapeXml(value) {
   return value
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -79,7 +60,7 @@ function unescapeXml(value: string): string {
     .trim();
 }
 
-function hasElement(xml: string, elementName: string): boolean {
+function hasElement(xml, elementName) {
   const escaped = elementName.replace(':', '\\:');
   return new RegExp(
     `<${escaped}(?:\\s[^>]*)?(?:\\/>|>[\\s\\S]*?<\\/${escaped}>)`,
@@ -87,17 +68,17 @@ function hasElement(xml: string, elementName: string): boolean {
   ).test(xml);
 }
 
-function extractRdfItems(xml: string, elementName: string): string[] {
+function extractRdfItems(xml, elementName) {
   const escaped = elementName.replace(':', '\\:');
   const blockRegex = new RegExp(
     `<${escaped}[^>]*>([\\s\\S]*?)<\\/${escaped}>`,
     'gi'
   );
-  const items: string[] = [];
-  let blockMatch: RegExpExecArray | null;
+  const items = [];
+  let blockMatch;
   while ((blockMatch = blockRegex.exec(xml)) !== null) {
     const liRegex = /<rdf:li[^>]*>([\s\S]*?)<\/rdf:li>/gi;
-    let match: RegExpExecArray | null;
+    let match;
     while ((match = liRegex.exec(blockMatch[1])) !== null) {
       const val = unescapeXml(match[1]);
       if (val) items.push(val);
@@ -106,7 +87,7 @@ function extractRdfItems(xml: string, elementName: string): string[] {
   return items;
 }
 
-function extractField(xml: string, name: string): string | undefined {
+function extractField(xml, name) {
   const escaped = name.replace(':', '\\:');
   const attr = xml.match(new RegExp(`${escaped}="([^"]*)"`, 'i'));
   if (attr && attr[1].trim()) {
@@ -124,7 +105,7 @@ function extractField(xml: string, name: string): string | undefined {
   return undefined;
 }
 
-function sliceXmpPacket(text: string): string | null {
+function sliceXmpPacket(text) {
   const start = text.indexOf('<x:xmpmeta');
   if (start !== -1) {
     const end = text.indexOf('</x:xmpmeta>', start);
@@ -146,11 +127,11 @@ function sliceXmpPacket(text: string): string | null {
  * Extracts an embedded <x:xmpmeta>...</x:xmpmeta> packet from the head or tail
  * of the original image file (JPEG, TIFF, PNG, RAW, HEIC) without loading the full file into memory.
  */
-export async function extractEmbeddedXmpFromFile(
-  filePath: string,
+async function extractEmbeddedXmpFromFile(
+  filePath,
   maxHeadBytes = 1024 * 1024,
   maxTailBytes = 512 * 1024
-): Promise<string | null> {
+) {
   const handle = await fs.open(filePath, 'r');
   try {
     const stat = await handle.stat();
@@ -175,12 +156,12 @@ export async function extractEmbeddedXmpFromFile(
   }
 }
 
-export function dedupeHierarchicalAndFlat(
-  hierarchicalTags: string[],
-  flatTags: string[],
+function dedupeHierarchicalAndFlat(
+  hierarchicalTags,
+  flatTags,
   delimiter = DEFAULT_DELIM
-): string[] {
-  const mergedSet = new Set<string>(
+) {
+  const mergedSet = new Set(
     hierarchicalTags
       .map((t) => normalizeHierarchicalTag(t, delimiter))
       .filter(Boolean)
@@ -199,10 +180,7 @@ export function dedupeHierarchicalAndFlat(
   return Array.from(mergedSet);
 }
 
-export function parseXmpXml(
-  xml: string | null,
-  delimiter = DEFAULT_DELIM
-): ParsedXmpData {
+function parseXmpXml(xml, delimiter = DEFAULT_DELIM) {
   if (!xml || !xml.trim()) {
     return {
       flatTags: [],
@@ -251,7 +229,8 @@ export function parseXmpXml(
   );
 
   const authoritativeKeywords =
-    extractField(xml, 'pg2:AuthoritativeKeywords')?.toLowerCase() === 'true';
+    (extractField(xml, 'pg2:AuthoritativeKeywords') || '').toLowerCase() ===
+    'true';
 
   const ratingRaw = extractField(xml, 'xmp:Rating');
   const msRatingRaw = extractField(xml, 'MicrosoftPhoto:Rating');
@@ -279,3 +258,14 @@ export function parseXmpXml(
     rawXml: xml,
   };
 }
+
+module.exports = {
+  normalizeStarRating,
+  starsToMicrosoftRating,
+  microsoftRatingToStars,
+  normalizeHierarchicalTag,
+  getTagLeaf,
+  extractEmbeddedXmpFromFile,
+  dedupeHierarchicalAndFlat,
+  parseXmpXml,
+};

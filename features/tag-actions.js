@@ -1,31 +1,46 @@
-import { ExtensionError, IExtensionObject } from 'pigallery2-extension-kit';
-import type {
-  ExtensionSession,
-  IExtensionMediaRepository,
-} from 'pigallery2-extension-kit/lib/backend/model/extension/IExtension';
-import type { MediaEntity } from 'pigallery2-extension-kit/lib/backend/model/database/enitites/MediaEntity';
-import { MediaDTOUtils } from 'pigallery2-extension-kit/lib/common/entities/MediaDTO';
-import { UserRoles } from 'pigallery2-extension-kit/lib/common/entities/UserDTO';
-import { XmpSidecarConfig } from '../config';
-import { readPhotoXmp, writePhotoSidecarXmp } from './xmp-sidecar';
-import { normalizeHierarchicalTag, normalizeStarRating } from './xmp-parser';
-import {
+'use strict';
+
+const {
+  createExtensionError,
+  readPhotoXmp,
+  writePhotoSidecarXmp,
+} = require('./xmp-sidecar');
+const {
+  normalizeHierarchicalTag,
+  normalizeStarRating,
+} = require('./xmp-parser');
+const {
   collectGalleryTaxonomyForSession,
   extractMediaKeywords,
   extractMediaRating,
   syncMediaMetadataToDb,
-} from './db-sync';
+} = require('./db-sync');
 
-export interface TagEditorSubmitData {
-  tags: string[];
-  newlyAdded?: string[];
-  rating?: number;
-}
+const VIDEO_EXTENSIONS = [
+  '.mp4',
+  '.webm',
+  '.ogv',
+  '.ogg',
+  '.avi',
+  '.mkv',
+  '.mov',
+  '.wmv',
+  '.flv',
+  '.mts',
+  '.m2ts',
+  '.mpg',
+  '.mpeg',
+  '.3gp',
+  '.m4v',
+  '.vob',
+  '.divx',
+  '.xvid',
+  '.ts',
+];
 
-interface TaxonomySummary {
-  allTags: string[];
-  lastFive: string[];
-  counts: Record<string, number>;
+function isPhotoMedia(media) {
+  const lower = String((media && media.name) || '').toLowerCase();
+  return !VIDEO_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
 const TAG_ICON_SVG = {
@@ -34,9 +49,9 @@ const TAG_ICON_SVG = {
   viewBox: '0 0 24 24',
 };
 
-let recentTagsHistory: string[] = [];
+let recentTagsHistory = [];
 
-function recordRecentTags(tags: string[], delimiter: string): void {
+function recordRecentTags(tags, delimiter) {
   for (const raw of tags) {
     const norm = normalizeHierarchicalTag(raw, delimiter);
     if (!norm) continue;
@@ -47,7 +62,7 @@ function recordRecentTags(tags: string[], delimiter: string): void {
   }
 }
 
-function getRelativeMediaPath(media: MediaEntity): string {
+function getRelativeMediaPath(media) {
   const rawParts = media.directory
     ? [media.directory.path || '', media.directory.name || '', media.name]
     : [media.name];
@@ -59,13 +74,8 @@ function getRelativeMediaPath(media: MediaEntity): string {
     .join('/');
 }
 
-function parseSubmitPayload(raw: unknown): {
-  tags: string[];
-  newlyAdded: string[];
-  rating?: number;
-} {
-  const obj =
-    raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+function parseSubmitPayload(raw) {
+  const obj = raw && typeof raw === 'object' ? raw : {};
   const tags = Array.isArray(obj.tags) ? obj.tags.map(String) : [];
   const newlyAdded = Array.isArray(obj.newlyAdded)
     ? obj.newlyAdded.map(String)
@@ -78,10 +88,7 @@ function parseSubmitPayload(raw: unknown): {
   return { tags, newlyAdded, rating };
 }
 
-async function collectGalleryTaxonomy(
-  extension: IExtensionObject<XmpSidecarConfig>,
-  session: ExtensionSession
-): Promise<TaxonomySummary> {
+async function collectGalleryTaxonomy(extension, session) {
   const counts = await collectGalleryTaxonomyForSession(extension, session);
 
   const sorted = Array.from(counts.entries()).sort((a, b) => {
@@ -102,17 +109,19 @@ async function collectGalleryTaxonomy(
   };
 }
 
-async function persistMetadataAndSyncDb(params: {
-  extension: IExtensionObject<XmpSidecarConfig>;
-  media: MediaEntity;
-  repository: IExtensionMediaRepository;
-  tags: string[];
-  newlyAdded: string[];
-  rating?: number;
+async function persistMetadataAndSyncDb({
+  extension,
+  media,
+  repository,
+  tags,
+  newlyAdded,
+  rating,
 }) {
-  const { extension, media, repository, tags, newlyAdded, rating } = params;
-  if (!MediaDTOUtils.isPhoto(media)) {
-    throw new ExtensionError(400, 'XMP sidecar editing is supported for photos only.');
+  if (!isPhotoMedia(media)) {
+    throw createExtensionError(
+      400,
+      'XMP sidecar editing is supported for photos only.'
+    );
   }
 
   const config = extension.config.getConfig();
@@ -150,11 +159,9 @@ async function persistMetadataAndSyncDb(params: {
   return { updated, dbSynced };
 }
 
-export const registerTagActions = (
-  extension: IExtensionObject<XmpSidecarConfig>
-): void => {
+const registerTagActions = (extension) => {
   const cfg = () => extension.config.getConfig();
-  const minRole = cfg().minEditRole as unknown as UserRoles;
+  const minRole = Number(cfg().minEditRole) || 4;
 
   // Read XMP metadata (embedded + companion sidecar) for a specific photo
   extension.RESTApi.get.mediaJsonResponse(
@@ -162,8 +169,11 @@ export const registerTagActions = (
     minRole,
     false,
     async ({ media }) => {
-      if (!MediaDTOUtils.isPhoto(media)) {
-        throw new ExtensionError(400, 'XMP sidecar reading is supported for photos only.');
+      if (!isPhotoMedia(media)) {
+        throw createExtensionError(
+          400,
+          'XMP sidecar reading is supported for photos only.'
+        );
       }
       const config = cfg();
       const delim = config.hierarchyDelimiter || '|';
@@ -245,7 +255,7 @@ export const registerTagActions = (
     { minRole }
   );
 
-  extension.ui.addAction<TagEditorSubmitData>({
+  extension.ui.addAction({
     id: 'xmp-sidecar-tags',
     label: 'Edit tags & rating',
     svgIcon: TAG_ICON_SVG,
@@ -279,3 +289,5 @@ export const registerTagActions = (
     },
   });
 };
+
+module.exports = { registerTagActions };

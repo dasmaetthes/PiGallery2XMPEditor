@@ -1,6 +1,14 @@
-# PiGallery2 XMP Sidecar Tags & Ratings Extension (v4.0)
+# PiGallery2 XMP Sidecar Tags (v4.0)
 
-PiGallery2 v4.0 extension for non-destructive XMP sidecar tagging and 0–5 star ratings, built against `pigallery2-extension-kit ^4.0.0-rc.2`.
+Fertig gepackte PiGallery2-v4-Extension in reinem JavaScript — ohne `npm install` und ohne Build-Schritt.
+
+## Installation
+
+1. ZIP-Datei (`pigallery2-xmp-sidecar-tags.zip` aus dem Repository-Root oder den GitHub Releases) in deinen PiGallery2-Ordner `config/extensions/` entpacken (ergibt `extensions/pigallery2-xmp-sidecar-tags/`).
+2. In PiGallery2 unter **Einstellungen → Erweiterungen** auf **↻** klicken und aktivieren.
+3. Für Docker/NAS sicherstellen, dass `/app/data/images` schreibbar (`:rw`) ist (Container nach Änderungen an Volumes neu erstellen) oder `sourceWriteRootOverride` setzen.
+
+*(Die ZIP-Datei `pigallery2-xmp-sidecar-tags.zip` wird automatisch über `.github/workflows/build-zip.yml` aktuell gehalten und bei Tag-Releases angehängt.)*
 
 ## PiGallery2 v4 Theme Integration (Light & Dark)
 
@@ -38,19 +46,3 @@ On **Save**, the extension:
 
 - Resolves symlinks (`followSymlinks: true`) via `fs.realpath` so sidecars land next to the real file on NAS mounts.
 - Writes temp files in the same directory (no cross-device `EXDEV`), tolerates unsupported `fsync` on CIFS/FUSE, and retries SMB overwrite locks safely.
-- **Option A (Recommended)**: Mount your NAS folder read-write at `/app/data/images:rw`.
-- **Option B (`:ro` images)**: Keep `/app/data/images:ro`, add a second writable mount of the same NAS folder (e.g. `/app/data/images-rw:rw`), and set `sourceWriteRootOverride` in the extension settings.
-
-## Installation in PiGallery2 v4.0+
-
-1. Copy the `pigallery2-xmp-sidecar-tags` folder into PiGallery2's extensions directory:
-   ```bash
-   /pigallery2/data/config/extensions/pigallery2-xmp-sidecar-tags/
-   ```
-2. Install dependencies and compile server + client bundles:
-   ```bash
-   cd /pigallery2/data/config/extensions/pigallery2-xmp-sidecar-tags
-   npm install
-   npm run build
-   ```
-3. Reload extensions (or restart PiGallery2) and enable **pigallery2-xmp-sidecar-tags** in **Settings → Extensions**.

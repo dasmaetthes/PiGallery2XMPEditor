@@ -1,21 +1,12 @@
-import type { IExtensionObject } from 'pigallery2-extension-kit';
-import type {
-  ExtensionSession,
-  IExtensionMediaRepository,
-} from 'pigallery2-extension-kit/lib/backend/model/extension/IExtension';
-import type { MediaEntity } from 'pigallery2-extension-kit/lib/backend/model/database/enitites/MediaEntity';
-import type { RatingTypes } from 'pigallery2-extension-kit/lib/common/entities/MediaDTO';
-import { XmpSidecarConfig } from '../config';
-import { normalizeHierarchicalTag, normalizeStarRating } from './xmp-parser';
+'use strict';
+
+const { normalizeHierarchicalTag, normalizeStarRating } = require('./xmp-parser');
 
 const TAXONOMY_PAGE_SIZE = 1000;
 const TAXONOMY_MAX_PAGES = 20;
 
-export function extractMediaKeywords(
-  media: MediaEntity,
-  delimiter: string
-): string[] {
-  const raw = media.metadata?.keywords;
+function extractMediaKeywords(media, delimiter) {
+  const raw = media && media.metadata && media.metadata.keywords;
   if (!Array.isArray(raw)) return [];
   return Array.from(
     new Set(
@@ -26,8 +17,8 @@ export function extractMediaKeywords(
   );
 }
 
-export function extractMediaRating(media: MediaEntity): number | undefined {
-  return normalizeStarRating(media.metadata?.rating);
+function extractMediaRating(media) {
+  return normalizeStarRating(media && media.metadata && media.metadata.rating);
 }
 
 /**
@@ -35,17 +26,17 @@ export function extractMediaRating(media: MediaEntity): number | undefined {
  * official projection-checked IExtensionMediaRepository.save() API, which also
  * automatically invalidates the affected directory cache.
  */
-export async function syncMediaMetadataToDb(
-  extension: IExtensionObject<XmpSidecarConfig>,
-  repository: IExtensionMediaRepository,
-  media: MediaEntity,
-  keywords: string[],
-  rating?: number
-): Promise<void> {
+async function syncMediaMetadataToDb(
+  extension,
+  repository,
+  media,
+  keywords,
+  rating
+) {
   const cleanKeywords = Array.from(
     new Set(
       keywords
-        .map((k) => k.replace(/,/g, ' ').trim())
+        .map((k) => String(k).replace(/,/g, ' ').trim())
         .filter(Boolean)
     )
   );
@@ -53,8 +44,7 @@ export async function syncMediaMetadataToDb(
   media.metadata.keywords = cleanKeywords;
 
   if (rating !== undefined) {
-    const normRating = normalizeStarRating(rating) ?? 0;
-    media.metadata.rating = normRating as RatingTypes;
+    media.metadata.rating = normalizeStarRating(rating) ?? 0;
   }
 
   await repository.save(media);
@@ -70,11 +60,8 @@ export async function syncMediaMetadataToDb(
  * Collects the tag taxonomy and usage counts across all media visible to the
  * requesting user's session (respecting allow/block lists and sharing projections).
  */
-export async function collectGalleryTaxonomyForSession(
-  extension: IExtensionObject<XmpSidecarConfig>,
-  session: ExtensionSession
-): Promise<Map<string, number>> {
-  const counts = new Map<string, number>();
+async function collectGalleryTaxonomyForSession(extension, session) {
+  const counts = new Map();
   const delim = extension.config.getConfig().hierarchyDelimiter || '|';
 
   try {
@@ -89,7 +76,7 @@ export async function collectGalleryTaxonomyForSession(
       for (const item of batch) {
         const keywords = extractMediaKeywords(item, delim);
         for (const tag of keywords) {
-          counts.set(tag, (counts.get(tag) ?? 0) + 1);
+          counts.set(tag, (counts.get(tag) || 0) + 1);
         }
       }
 
@@ -101,3 +88,10 @@ export async function collectGalleryTaxonomyForSession(
 
   return counts;
 }
+
+module.exports = {
+  extractMediaKeywords,
+  extractMediaRating,
+  syncMediaMetadataToDb,
+  collectGalleryTaxonomyForSession,
+};
