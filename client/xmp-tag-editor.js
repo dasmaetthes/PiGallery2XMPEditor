@@ -47,7 +47,8 @@ const I18N = {
     },
 };
 const LAST5_STORAGE_KEY = 'pg2_xmp_last5_tags';
-const CLIENT_TAXONOMY_TTL_MS = 5 * 60 * 1000;
+const CLIENT_TAXONOMY_TTL_MS = 15 * 60 * 1000;
+const CLIENT_TAXONOMY_PARTIAL_TTL_MS = 10 * 1000;
 const clientTaxonomyCache = new Map();
 function getUserCacheKey(user) {
     if (!user)
@@ -107,6 +108,66 @@ function el(tag, className, text) {
     if (text !== undefined)
         node.textContent = text;
     return node;
+}
+function getMediaSegments(media) {
+    const parts = [];
+    if (media?.directory?.path) {
+        parts.push(...String(media.directory.path).replace(/\\/g, '/').split('/'));
+    }
+    if (media?.directory?.name) {
+        parts.push(String(media.directory.name));
+    }
+    if (media?.name) {
+        parts.push(String(media.name));
+    }
+    return parts.filter((s) => s.length > 0 && s !== '.');
+}
+/**
+ * Reuses the already-loaded gallery tile or lightbox <img> from the page DOM
+ * so the popup preview paints in 0ms with zero server/thumbnail roundtrip.
+ */
+function findLoadedPreviewSrc(media) {
+    const segments = getMediaSegments(media);
+    if (segments.length === 0)
+        return null;
+    const targetPath = `/${segments.join('/')}`.toLowerCase();
+    const targetName = `/${segments[segments.length - 1]}`.toLowerCase();
+    let bestSrc = null;
+    let bestScore = -1;
+    const imgs = document.querySelectorAll('img');
+    for (const candidate of imgs) {
+        if (!candidate.complete || candidate.naturalWidth <= 16)
+            continue;
+        const rawSrc = candidate.currentSrc || candidate.src || '';
+        if (!rawSrc || rawSrc.startsWith('data:') || rawSrc.includes('/xmp/preview'))
+            continue;
+        let decoded = rawSrc;
+        try {
+            decoded = decodeURIComponent(rawSrc);
+        }
+        catch {
+            // Keep rawSrc if malformed percent encoding
+        }
+        const lower = decoded.replace(/\\/g, '/').toLowerCase();
+        const exactMatch = lower.includes(`${targetPath}/`) ||
+            lower.endsWith(targetPath) ||
+            lower.includes(`${targetPath}?`);
+        const nameMatch = !exactMatch &&
+            segments.length === 1 &&
+            (lower.includes(`${targetName}/`) ||
+                lower.endsWith(targetName) ||
+                lower.includes(`${targetName}?`));
+        if (!exactMatch && !nameMatch)
+            continue;
+        // Prefer crisp thumbnails (~320-1080px) already decoded in browser RAM
+        const w = candidate.naturalWidth;
+        const score = (exactMatch ? 10000 : 0) + Math.min(w, 1200);
+        if (score > bestScore) {
+            bestScore = score;
+            bestSrc = rawSrc;
+        }
+    }
+    return bestSrc;
 }
 const STYLES = `
 :host {
@@ -604,7 +665,10 @@ export default class XmpSidecarTagEditor {
     async loadTaxonomyCached(context) {
         const userKey = getUserCacheKey(context.user);
         const cached = clientTaxonomyCache.get(userKey);
-        if (cached && Date.now() - cached.updatedAt < CLIENT_TAXONOMY_TTL_MS) {
+        const ttl = cached?.data?.complete === false
+            ? CLIENT_TAXONOMY_PARTIAL_TTL_MS
+            : CLIENT_TAXONOMY_TTL_MS;
+        if (cached && Date.now() - cached.updatedAt < ttl) {
             return cached.data;
         }
         try {
@@ -616,7 +680,7 @@ export default class XmpSidecarTagEditor {
             return cached?.data || { allTags: [], lastFive: [] };
         }
     }
-    async onInit(context, ui) {
+    onInit(context, ui) {
         this.ctx = context;
         this.ui = ui;
         this.destroyed = false;
@@ -633,12 +697,21 @@ export default class XmpSidecarTagEditor {
         this.bindStaticHandlers();
         if (this.media) {
             const img = this.q('#photo-preview');
-            img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
+            const fallbackUrl = context.api.mediaUrl('/xmp/preview', this.media);
+            const cachedDomSrc = findLoadedPreviewSrc(this.media);
+            let usedFallback = !cachedDomSrc;
+            img.addEventListener('load', () => img.classList.add('loaded'));
             img.addEventListener('error', () => {
-                img.hidden = true;
-            }, { once: true });
-            img.src = context.api.mediaUrl('/xmp/preview', this.media);
+                if (!usedFallback) {
+                    usedFallback = true;
+                    img.src = fallbackUrl;
+                }
+                else {
+                    img.hidden = true;
+                }
+            });
             img.alt = this.media.name;
+            img.src = cachedDomSrc || fallbackUrl;
             if (img.complete && img.naturalWidth > 0) {
                 img.classList.add('loaded');
             }
@@ -650,7 +723,7 @@ export default class XmpSidecarTagEditor {
                 this.rating = Math.max(0, Math.min(5, Math.round(this.media.metadata.rating)));
             }
         }
-        // Apply cached client taxonomy immediately if available so Last 5 & autocomplete work at 0ms
+        // Apply cached client taxonomy immediately so Last 5 & autocomplete work at 0ms
         const cachedTax = clientTaxonomyCache.get(getUserCacheKey(context.user));
         if (cachedTax?.data) {
             this.applyTaxonomy(cachedTax.data);
@@ -659,35 +732,71 @@ export default class XmpSidecarTagEditor {
             this.lastFive = this.normalizeTagList(this.lastFive).slice(0, 5);
         }
         this.renderAll();
-        const [photoRes, taxRes] = await Promise.all([
-            this.media
-                ? context.api
-                    .getJson(context.api.mediaPath('/xmp/photo', this.media))
-                    .catch(() => null)
-                : Promise.resolve(null),
-            this.loadTaxonomyCached(context),
-        ]);
-        if (this.destroyed)
+        // Hydrate photo sidecar and gallery taxonomy independently in the background
+        // so onInit resolves synchronously (0ms modal open, zero blocking spinner).
+        void this.hydratePhoto(context);
+        void this.hydrateTaxonomy(context);
+    }
+    async hydratePhoto(context) {
+        if (!this.media)
             return;
-        const nextDelim = photoRes?.delimiter || taxRes?.delimiter || this.delimiter;
-        if (typeof nextDelim === 'string' && nextDelim.length > 0) {
-            this.delimiter = nextDelim;
+        const photoRes = await context.api
+            .getJson(context.api.mediaPath('/xmp/photo', this.media))
+            .catch(() => null);
+        if (this.destroyed || !photoRes)
+            return;
+        if (typeof photoRes.delimiter === 'string' && photoRes.delimiter.length > 0) {
+            this.delimiter = photoRes.delimiter;
         }
-        if (photoRes?.tags && !this.userEditedTags) {
+        if (Array.isArray(photoRes.tags) && !this.userEditedTags) {
             this.tags = this.normalizeTagList(photoRes.tags);
         }
-        else {
-            this.tags = this.normalizeTagList(this.tags);
-        }
-        if (typeof photoRes?.rating === 'number' && !this.userEditedRating) {
+        if (typeof photoRes.rating === 'number' && !this.userEditedRating) {
             this.rating = Math.max(0, Math.min(5, Math.round(photoRes.rating)));
         }
+        if (Array.isArray(photoRes.folderTags) && photoRes.folderTags.length > 0) {
+            this.mergeKnownTags(photoRes.folderTags);
+        }
+        this.renderRating();
+        this.renderAssignedPills();
+        this.renderLastFive();
+        if (this.query.trim()) {
+            this.renderSuggestions();
+        }
+    }
+    async hydrateTaxonomy(context) {
+        const taxRes = await this.loadTaxonomyCached(context);
+        if (this.destroyed || !taxRes)
+            return;
+        if (typeof taxRes.delimiter === 'string' && taxRes.delimiter.length > 0) {
+            this.delimiter = taxRes.delimiter;
+        }
         this.applyTaxonomy(taxRes);
-        this.renderAll();
+        this.renderLastFive();
+        if (this.query.trim()) {
+            this.renderSuggestions();
+        }
+    }
+    mergeKnownTags(extraTags) {
+        const merged = [...this.taxonomy.allTags];
+        for (const raw of extraTags) {
+            const norm = normalizeClientTag(raw, this.delimiter);
+            if (norm && !this.hasTag(merged, norm)) {
+                merged.push(norm);
+            }
+        }
+        this.taxonomy.allTags = merged;
     }
     applyTaxonomy(taxRes) {
+        const incoming = this.normalizeTagList(taxRes?.allTags);
+        const mergedAll = [...incoming];
+        for (const existing of this.taxonomy.allTags) {
+            if (!this.hasTag(mergedAll, existing)) {
+                mergedAll.push(existing);
+            }
+        }
         this.taxonomy = {
-            allTags: this.normalizeTagList(taxRes?.allTags),
+            allTags: mergedAll,
             lastFive: this.normalizeTagList(taxRes?.lastFive),
         };
         const mergedLast5 = this.normalizeTagList(this.lastFive);

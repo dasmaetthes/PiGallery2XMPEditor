@@ -6,13 +6,17 @@ const {
   normalizeStarRating,
 } = require('./xmp-parser');
 
-const TAXONOMY_PAGE_SIZE = 1000;
-const TAXONOMY_MAX_PAGES = 200;
-const TAXONOMY_CACHE_TTL_MS = 5 * 60 * 1000;
+const TAXONOMY_PAGE_SIZE = 500;
+const TAXONOMY_MAX_PAGES = 50;
+const TAXONOMY_INITIAL_BUDGET_MS = 180;
+const TAXONOMY_BG_DELAY_MS = 80;
+const TAXONOMY_CACHE_TTL_MS = 15 * 60 * 1000;
 const TAXONOMY_CACHE_MAX_SESSIONS = 32;
 
 const taxonomyCache = new Map();
 const taxonomyInFlight = new Map();
+const taxonomyBgTimers = new Set();
+let taxonomyGeneration = 0;
 
 function getSessionCacheKey(session, delimiter) {
   const proj =
@@ -25,6 +29,11 @@ function getSessionCacheKey(session, delimiter) {
 }
 
 function clearTaxonomyCache() {
+  taxonomyGeneration += 1;
+  for (const timer of taxonomyBgTimers) {
+    clearTimeout(timer);
+  }
+  taxonomyBgTimers.clear();
   taxonomyCache.clear();
   taxonomyInFlight.clear();
 }
@@ -115,9 +124,104 @@ async function syncMediaMetadataToDb(
   );
 }
 
+function getRelativeDirectoryPath(media) {
+  if (!media || !media.directory) return '';
+  const parts = [media.directory.path || '', media.directory.name || '']
+    .join('/')
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((seg) => seg.length > 0 && seg !== '.');
+  return parts.join('/');
+}
+
+/**
+ * Fast DB-only lookup of tags used by sibling media in the current photo's
+ * directory (~2-5ms, projection-safe).
+ */
+async function collectFolderTagsForSession(extension, session, media) {
+  try {
+    if (!extension.gallery || typeof extension.gallery.getDirectory !== 'function') {
+      return [];
+    }
+    const delim = extension.config.getConfig().hierarchyDelimiter || '|';
+    const dirPath = getRelativeDirectoryPath(media);
+    const dir = await extension.gallery.getDirectory(session, dirPath);
+    if (!dir || !Array.isArray(dir.media)) return [];
+
+    const seen = new Map();
+    for (const item of dir.media) {
+      for (const tag of extractMediaKeywords(item, delim)) {
+        const lower = tag.toLowerCase();
+        if (!seen.has(lower)) seen.set(lower, tag);
+      }
+    }
+    return Array.from(seen.values()).sort((a, b) => a.localeCompare(b));
+  } catch {
+    return [];
+  }
+}
+
+function ingestBatchIntoCounts(batch, counts, delimiter) {
+  for (const item of batch) {
+    const keywords = extractMediaKeywords(item, delimiter);
+    for (const tag of keywords) {
+      counts.set(tag, (counts.get(tag) || 0) + 1);
+    }
+  }
+}
+
+function scheduleBackgroundTaxonomyPages({
+  extension,
+  repo,
+  cacheKey,
+  counts,
+  delimiter,
+  startPage,
+  gen,
+}) {
+  let page = startPage;
+  const runNext = () => {
+    const timer = setTimeout(async () => {
+      taxonomyBgTimers.delete(timer);
+      if (gen !== taxonomyGeneration) return;
+      const entry = taxonomyCache.get(cacheKey);
+      if (!entry || entry.counts !== counts) return;
+
+      try {
+        const batch = await repo.find(undefined, {
+          skip: page * TAXONOMY_PAGE_SIZE,
+          take: TAXONOMY_PAGE_SIZE,
+        });
+        if (gen !== taxonomyGeneration) return;
+        if (batch.length === 0) {
+          entry.complete = true;
+          return;
+        }
+        ingestBatchIntoCounts(batch, counts, delimiter);
+        entry.updatedAt = Date.now();
+        page += 1;
+        if (batch.length < TAXONOMY_PAGE_SIZE || page >= TAXONOMY_MAX_PAGES) {
+          entry.complete = true;
+          return;
+        }
+        runNext();
+      } catch (err) {
+        extension.Logger.debug('Background taxonomy slice skipped:', err);
+      }
+    }, TAXONOMY_BG_DELAY_MS);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    taxonomyBgTimers.add(timer);
+  };
+  runNext();
+}
+
 /**
  * Collects known tag usage counts across media visible to the requesting user's
- * session (cached per official session.projectionKey for fast autocomplete & Last 5).
+ * session (cached per official session.projectionKey). Uses a strict initial
+ * time budget (~180ms) so requests on Raspberry Pi / NAS never stall, and
+ * finishes remaining pages gently in background slices.
  */
 async function collectGalleryTaxonomyForSession(extension, session) {
   const delim = extension.config.getConfig().hierarchyDelimiter || '|';
@@ -134,35 +238,62 @@ async function collectGalleryTaxonomyForSession(extension, session) {
     return new Map(shared);
   }
 
+  const gen = taxonomyGeneration;
   const loadPromise = (async () => {
     const counts = new Map();
     try {
       const repo = extension.gallery.getMediaRepository(session);
+      const startedAt = Date.now();
+      let nextPage = 0;
+      let complete = false;
+
       for (let page = 0; page < TAXONOMY_MAX_PAGES; page++) {
         const batch = await repo.find(undefined, {
           skip: page * TAXONOMY_PAGE_SIZE,
           take: TAXONOMY_PAGE_SIZE,
         });
-        if (batch.length === 0) break;
+        nextPage = page + 1;
 
-        for (const item of batch) {
-          const keywords = extractMediaKeywords(item, delim);
-          for (const tag of keywords) {
-            counts.set(tag, (counts.get(tag) || 0) + 1);
-          }
+        if (batch.length === 0) {
+          complete = true;
+          break;
         }
 
-        if (batch.length < TAXONOMY_PAGE_SIZE) break;
+        ingestBatchIntoCounts(batch, counts, delim);
+
+        if (batch.length < TAXONOMY_PAGE_SIZE) {
+          complete = true;
+          break;
+        }
+
+        if (Date.now() - startedAt >= TAXONOMY_INITIAL_BUDGET_MS) {
+          break;
+        }
+        await new Promise((resolve) => setImmediate(resolve));
       }
 
-      taxonomyCache.set(cacheKey, {
-        updatedAt: Date.now(),
-        counts,
-      });
-      while (taxonomyCache.size > TAXONOMY_CACHE_MAX_SESSIONS) {
-        const oldest = taxonomyCache.keys().next().value;
-        if (oldest === undefined) break;
-        taxonomyCache.delete(oldest);
+      if (gen === taxonomyGeneration) {
+        taxonomyCache.set(cacheKey, {
+          updatedAt: Date.now(),
+          counts,
+          complete,
+        });
+        while (taxonomyCache.size > TAXONOMY_CACHE_MAX_SESSIONS) {
+          const oldest = taxonomyCache.keys().next().value;
+          if (oldest === undefined) break;
+          taxonomyCache.delete(oldest);
+        }
+        if (!complete && nextPage < TAXONOMY_MAX_PAGES) {
+          scheduleBackgroundTaxonomyPages({
+            extension,
+            repo,
+            cacheKey,
+            counts,
+            delimiter: delim,
+            startPage: nextPage,
+            gen,
+          });
+        }
       }
     } catch (err) {
       extension.Logger.debug('Taxonomy lookup skipped:', err);
@@ -179,11 +310,20 @@ async function collectGalleryTaxonomyForSession(extension, session) {
   }
 }
 
+function isTaxonomyCacheComplete(extension, session) {
+  const delim = extension.config.getConfig().hierarchyDelimiter || '|';
+  const cacheKey = getSessionCacheKey(session, delim);
+  const cached = taxonomyCache.get(cacheKey);
+  return Boolean(cached && cached.complete);
+}
+
 module.exports = {
   extractMediaKeywords,
   extractMediaRating,
   syncMediaMetadataToDb,
+  collectFolderTagsForSession,
   collectGalleryTaxonomyForSession,
+  isTaxonomyCacheComplete,
   updateTaxonomyCacheOnSave,
   clearTaxonomyCache,
 };

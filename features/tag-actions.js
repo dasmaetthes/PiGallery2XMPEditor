@@ -10,9 +10,11 @@ const {
   normalizeStarRating,
 } = require('./xmp-parser');
 const {
+  collectFolderTagsForSession,
   collectGalleryTaxonomyForSession,
   extractMediaKeywords,
   extractMediaRating,
+  isTaxonomyCacheComplete,
   syncMediaMetadataToDb,
   updateTaxonomyCacheOnSave,
 } = require('./db-sync');
@@ -109,6 +111,7 @@ async function collectGalleryTaxonomy(extension, session) {
     allTags: sorted.map(([tag]) => tag),
     lastFive: lastFive.slice(0, 5),
     counts: Object.fromEntries(sorted),
+    complete: isTaxonomyCacheComplete(extension, session),
   };
 }
 
@@ -176,7 +179,7 @@ const registerTagActions = (extension) => {
     ['/xmp/photo/*mediaPath'],
     minRole,
     false,
-    async ({ media }) => {
+    async ({ media, session }) => {
       if (!isPhotoMedia(media)) {
         throw createExtensionError(
           400,
@@ -187,13 +190,16 @@ const registerTagActions = (extension) => {
       const delim = config.hierarchyDelimiter || '|';
       const mediaPath = getRelativeMediaPath(media);
 
-      const resolved = await readPhotoXmp(
-        extension.paths.ImageFolder,
-        mediaPath,
-        config,
-        extractMediaKeywords(media, delim),
-        extractMediaRating(media)
-      );
+      const [resolved, folderTags] = await Promise.all([
+        readPhotoXmp(
+          extension.paths.ImageFolder,
+          mediaPath,
+          config,
+          extractMediaKeywords(media, delim),
+          extractMediaRating(media)
+        ),
+        collectFolderTagsForSession(extension, session, media),
+      ]);
 
       return {
         delimiter: delim,
@@ -203,6 +209,7 @@ const registerTagActions = (extension) => {
         conflictStatus: resolved.conflictStatus,
         tags: resolved.activeTags,
         rating: resolved.activeRating ?? 0,
+        folderTags,
       };
     }
   );

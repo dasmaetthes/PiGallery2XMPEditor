@@ -26,6 +26,25 @@ const NS = {
 
 const EMBEDDED_XMP_CACHE_MAX = 500;
 const embeddedXmpCache = new Map();
+const DIR_REALPATH_CACHE_MAX = 256;
+const DIR_REALPATH_TTL_MS = 60 * 1000;
+const dirRealpathCache = new Map();
+
+async function getCachedDirRealpath(dirPath) {
+  const now = Date.now();
+  const cached = dirRealpathCache.get(dirPath);
+  if (cached && now - cached.ts < DIR_REALPATH_TTL_MS) {
+    return cached.real;
+  }
+  const real = await fs.realpath(dirPath).catch(() => dirPath);
+  dirRealpathCache.set(dirPath, { real, ts: now });
+  while (dirRealpathCache.size > DIR_REALPATH_CACHE_MAX) {
+    const oldest = dirRealpathCache.keys().next().value;
+    if (oldest === undefined) break;
+    dirRealpathCache.delete(oldest);
+  }
+  return real;
+}
 
 function getCachedEmbeddedXmp(cacheKey) {
   if (!embeddedXmpCache.has(cacheKey)) return undefined;
@@ -49,6 +68,7 @@ function setCachedEmbeddedXmp(cacheKey, value) {
 
 function clearEmbeddedXmpCache() {
   embeddedXmpCache.clear();
+  dirRealpathCache.clear();
 }
 
 /**
@@ -194,8 +214,15 @@ async function resolveOriginalMediaLocation(
   }
 
   let readStat;
+  let isReadSymlink = false;
   try {
-    readStat = await fs.stat(logicalReadPath);
+    const lstat = await fs.lstat(logicalReadPath);
+    if (lstat.isSymbolicLink()) {
+      isReadSymlink = true;
+      readStat = await fs.stat(logicalReadPath);
+    } else {
+      readStat = lstat;
+    }
   } catch {
     throw createExtensionError(
       404,
@@ -210,9 +237,17 @@ async function resolveOriginalMediaLocation(
     );
   }
 
-  const resolvedReadPath = config.followSymlinks
-    ? await fs.realpath(logicalReadPath).catch(() => logicalReadPath)
-    : logicalReadPath;
+  let resolvedReadPath = logicalReadPath;
+  if (config.followSymlinks) {
+    if (isReadSymlink) {
+      resolvedReadPath = await fs
+        .realpath(logicalReadPath)
+        .catch(() => logicalReadPath);
+    } else {
+      const realDir = await getCachedDirRealpath(path.dirname(logicalReadPath));
+      resolvedReadPath = path.join(realDir, path.basename(logicalReadPath));
+    }
+  }
 
   const overrideRoot =
     config.sourceWriteRootOverride && config.sourceWriteRootOverride.trim();
@@ -238,8 +273,15 @@ async function resolveOriginalMediaLocation(
   }
 
   let writeStat;
+  let isWriteSymlink = false;
   try {
-    writeStat = await fs.stat(logicalWritePath);
+    const lstat = await fs.lstat(logicalWritePath);
+    if (lstat.isSymbolicLink()) {
+      isWriteSymlink = true;
+      writeStat = await fs.stat(logicalWritePath);
+    } else {
+      writeStat = lstat;
+    }
   } catch {
     throw createExtensionError(
       400,
@@ -254,9 +296,19 @@ async function resolveOriginalMediaLocation(
     );
   }
 
-  const resolvedWritePath = config.followSymlinks
-    ? await fs.realpath(logicalWritePath).catch(() => logicalWritePath)
-    : logicalWritePath;
+  let resolvedWritePath = logicalWritePath;
+  if (config.followSymlinks) {
+    if (isWriteSymlink) {
+      resolvedWritePath = await fs
+        .realpath(logicalWritePath)
+        .catch(() => logicalWritePath);
+    } else {
+      const realDir = await getCachedDirRealpath(
+        path.dirname(logicalWritePath)
+      );
+      resolvedWritePath = path.join(realDir, path.basename(logicalWritePath));
+    }
+  }
 
   return {
     relativePath: cleanRel,

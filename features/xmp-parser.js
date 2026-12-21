@@ -297,43 +297,112 @@ async function readExact(handle, buffer, length, position) {
   return total;
 }
 
+const FAST_HEAD_BYTES = 128 * 1024;
+const FALLBACK_TAIL_BYTES = 64 * 1024;
+
+function parseJpegApp1Payload(payload, packets, extendedByGuid) {
+  if (
+    payload.length >= JPEG_XMP_HEADER.length &&
+    payload.subarray(0, JPEG_XMP_HEADER.length).equals(JPEG_XMP_HEADER)
+  ) {
+    packets.push(
+      ...extractPacketsFromBuffer(payload.subarray(JPEG_XMP_HEADER.length))
+    );
+    return;
+  }
+
+  if (
+    payload.length >= JPEG_EXT_XMP_HEADER.length + 40 &&
+    payload.subarray(0, JPEG_EXT_XMP_HEADER.length).equals(JPEG_EXT_XMP_HEADER)
+  ) {
+    const metaStart = JPEG_EXT_XMP_HEADER.length;
+    const guid = payload.subarray(metaStart, metaStart + 32).toString('ascii');
+    const fullLen = payload.readUInt32BE(metaStart + 32);
+    const offset = payload.readUInt32BE(metaStart + 36);
+    const chunkStart = metaStart + 40;
+    const chunkLen = payload.length - chunkStart;
+
+    if (
+      fullLen > 0 &&
+      fullLen <= 8 * 1024 * 1024 &&
+      chunkLen > 0 &&
+      offset + chunkLen <= fullLen
+    ) {
+      let entry = extendedByGuid.get(guid);
+      if (!entry) {
+        entry = { buf: Buffer.alloc(fullLen), received: 0 };
+        extendedByGuid.set(guid, entry);
+      }
+      payload.copy(entry.buf, offset, chunkStart, payload.length);
+      entry.received += chunkLen;
+    }
+  }
+}
+
 /**
- * Fast JPEG APP1 marker walker: jumps directly across JPEG markers without
- * reading image data or huge EXIF/ICC previews, capturing both standard XMP
- * (http://ns.adobe.com/xap/1.0/\0) and multi-chunk Adobe ExtendedXMP
- * (http://ns.adobe.com/xmp/extension/\0) used by digiKam when metadata > 64KB.
+ * Fast buffered JPEG APP1 marker walker: reads a single 128 KB head chunk in
+ * one syscall (eliminating dozens of tiny 2-byte NAS roundtrips) and walks all
+ * APP1 segments in memory. Only performs targeted file reads if a marker
+ * extends past the 128 KB head buffer (e.g. huge EXIF/ICC or ExtendedXMP).
+ * Stops cleanly at SOS (0xDA) / EOI (0xD9) without ever reading pixel data.
  */
-async function extractJpegXmpPackets(handle, fileSize) {
+async function extractJpegXmpPackets(handle, fileSize, headBuf) {
   const packets = [];
   const extendedByGuid = new Map();
-  const headerBuf = Buffer.alloc(4);
+  const smallBuf = Buffer.alloc(4);
   let pos = 2; // Skip SOI (FF D8)
 
+  const readBytes = async (offset, length) => {
+    if (offset + length <= headBuf.length) {
+      return headBuf.subarray(offset, offset + length);
+    }
+    const buf = length <= 4 ? smallBuf.subarray(0, length) : Buffer.alloc(length);
+    const n = await readExact(handle, buf, length, offset);
+    return n === length ? buf : null;
+  };
+
   while (pos + 2 <= fileSize) {
-    const n = await readExact(handle, headerBuf, 2, pos);
-    if (n < 2) break;
-
-    if (headerBuf[0] !== 0xff) {
-      break;
+    let b0;
+    let b1;
+    if (pos + 2 <= headBuf.length) {
+      b0 = headBuf[pos];
+      b1 = headBuf[pos + 1];
+    } else {
+      const hdr = await readBytes(pos, 2);
+      if (!hdr) break;
+      b0 = hdr[0];
+      b1 = hdr[1];
     }
-    // Skip fill 0xFF bytes
-    while (headerBuf[1] === 0xff && pos + 2 <= fileSize) {
+
+    if (b0 !== 0xff) break;
+
+    while (b1 === 0xff && pos + 2 <= fileSize) {
       pos += 1;
-      const r = await readExact(handle, headerBuf, 2, pos);
-      if (r < 2) return null;
+      if (pos + 2 <= headBuf.length) {
+        b1 = headBuf[pos + 1];
+      } else {
+        const hdr = await readBytes(pos, 2);
+        if (!hdr) return packets;
+        b1 = hdr[1];
+      }
     }
 
-    const marker = headerBuf[1];
+    const marker = b1;
     pos += 2;
 
-    // SOS (Start of Scan) or EOI (End of Image): stop scanning headers
+    // SOS (Start of Scan) or EOI (End of Image): headers are finished
     if (marker === 0xda || marker === 0xd9) break;
     // Standalone markers without length
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
 
-    const lenRead = await readExact(handle, headerBuf, 2, pos);
-    if (lenRead < 2) break;
-    const segLen = headerBuf.readUInt16BE(0);
+    let segLen;
+    if (pos + 2 <= headBuf.length) {
+      segLen = headBuf.readUInt16BE(pos);
+    } else {
+      const lenBuf = await readBytes(pos, 2);
+      if (!lenBuf) break;
+      segLen = lenBuf.readUInt16BE(0);
+    }
     if (segLen < 2 || pos + segLen > fileSize) break;
 
     const payloadStart = pos + 2;
@@ -342,60 +411,34 @@ async function extractJpegXmpPackets(handle, fileSize) {
 
     if (marker !== 0xe1 || payloadLen < JPEG_XMP_HEADER.length) continue;
 
+    if (payloadStart + payloadLen <= headBuf.length) {
+      parseJpegApp1Payload(
+        headBuf.subarray(payloadStart, payloadStart + payloadLen),
+        packets,
+        extendedByGuid
+      );
+      continue;
+    }
+
+    // Segment is beyond the 128 KB head buffer: probe only its header first
     const probeLen = Math.min(payloadLen, JPEG_EXT_XMP_HEADER.length);
-    const probe = Buffer.alloc(probeLen);
-    await readExact(handle, probe, probeLen, payloadStart);
+    const probe = await readBytes(payloadStart, probeLen);
+    if (!probe) continue;
 
-    if (
+    const isStd =
       payloadLen >= JPEG_XMP_HEADER.length &&
-      probe.subarray(0, JPEG_XMP_HEADER.length).equals(JPEG_XMP_HEADER)
-    ) {
-      const dataLen = payloadLen - JPEG_XMP_HEADER.length;
-      const dataBuf = Buffer.alloc(dataLen);
-      await readExact(
-        handle,
-        dataBuf,
-        dataLen,
-        payloadStart + JPEG_XMP_HEADER.length
-      );
-      packets.push(...extractPacketsFromBuffer(dataBuf));
-    } else if (
+      probe.subarray(0, JPEG_XMP_HEADER.length).equals(JPEG_XMP_HEADER);
+    const isExt =
+      !isStd &&
       payloadLen >= JPEG_EXT_XMP_HEADER.length + 40 &&
-      probe.subarray(0, JPEG_EXT_XMP_HEADER.length).equals(JPEG_EXT_XMP_HEADER)
-    ) {
-      const metaBuf = Buffer.alloc(40);
-      await readExact(
-        handle,
-        metaBuf,
-        40,
-        payloadStart + JPEG_EXT_XMP_HEADER.length
-      );
-      const guid = metaBuf.subarray(0, 32).toString('ascii');
-      const fullLen = metaBuf.readUInt32BE(32);
-      const offset = metaBuf.readUInt32BE(36);
-      const chunkLen = payloadLen - JPEG_EXT_XMP_HEADER.length - 40;
+      probe.subarray(0, JPEG_EXT_XMP_HEADER.length).equals(JPEG_EXT_XMP_HEADER);
 
-      if (
-        fullLen > 0 &&
-        fullLen <= 8 * 1024 * 1024 &&
-        chunkLen > 0 &&
-        offset + chunkLen <= fullLen
-      ) {
-        let entry = extendedByGuid.get(guid);
-        if (!entry) {
-          entry = { buf: Buffer.alloc(fullLen), received: 0 };
-          extendedByGuid.set(guid, entry);
-        }
-        const chunkBuf = Buffer.alloc(chunkLen);
-        await readExact(
-          handle,
-          chunkBuf,
-          chunkLen,
-          payloadStart + JPEG_EXT_XMP_HEADER.length + 40
-        );
-        chunkBuf.copy(entry.buf, offset);
-        entry.received += chunkLen;
-      }
+    if (!isStd && !isExt) continue;
+
+    const fullPayload = Buffer.alloc(payloadLen);
+    const n = await readExact(handle, fullPayload, payloadLen, payloadStart);
+    if (n === payloadLen) {
+      parseJpegApp1Payload(fullPayload, packets, extendedByGuid);
     }
   }
 
@@ -408,44 +451,63 @@ async function extractJpegXmpPackets(handle, fileSize) {
 
 /**
  * Extracts all embedded <x:xmpmeta>...</x:xmpmeta> packets from the original
- * image file (JPEG, TIFF, PNG, RAW, HEIC, WEBP) without loading the full file into memory.
+ * image file (JPEG, TIFF, PNG, RAW, HEIC, WEBP) with minimal NAS I/O.
  */
 async function extractEmbeddedXmpFromFile(
   filePath,
-  maxHeadBytes = 1024 * 1024,
-  maxTailBytes = 512 * 1024
+  maxHeadBytes = FAST_HEAD_BYTES,
+  maxTailBytes = FALLBACK_TAIL_BYTES
 ) {
   const handle = await fs.open(filePath, 'r');
   try {
     const stat = await handle.stat();
     if (stat.size < 20) return null;
 
-    const magic = Buffer.alloc(2);
-    await readExact(handle, magic, 2, 0);
+    const headSize = Math.min(stat.size, maxHeadBytes);
+    const headBuf = Buffer.alloc(headSize);
+    const headRead = await readExact(handle, headBuf, headSize, 0);
+    if (headRead < 20) return null;
+    const headSlice =
+      headRead === headSize ? headBuf : headBuf.subarray(0, headRead);
 
-    // Fast path for JPEG: walk APP1 markers (also captures Adobe ExtendedXMP)
-    if (magic[0] === 0xff && magic[1] === 0xd8) {
-      const jpegPackets = await extractJpegXmpPackets(handle, stat.size);
-      if (jpegPackets && jpegPackets.length > 0) {
-        return Array.from(new Set(jpegPackets)).join('\n');
+    // Fast path for JPEG: walk APP1 markers in memory and NEVER fall back to
+    // reading megabytes of compressed image scan data when no XMP exists.
+    if (headSlice[0] === 0xff && headSlice[1] === 0xd8) {
+      const jpegPackets = await extractJpegXmpPackets(
+        handle,
+        stat.size,
+        headSlice
+      );
+      if (jpegPackets.length === 0) return null;
+      return Array.from(new Set(jpegPackets)).join('\n');
+    }
+
+    const foundPackets = extractPacketsFromBuffer(headSlice);
+    if (foundPackets.length > 0) {
+      return Array.from(new Set(foundPackets)).join('\n');
+    }
+
+    // Non-JPEG fallback (e.g. HEIC/PNG/TIFF/WEBP with trailing XMP box)
+    if (stat.size > headSize && maxTailBytes > 0) {
+      const tailSize = Math.min(stat.size - headSize, maxTailBytes);
+      const tailBuf = Buffer.alloc(tailSize);
+      const tailRead = await readExact(
+        handle,
+        tailBuf,
+        tailSize,
+        stat.size - tailSize
+      );
+      if (tailRead > 0) {
+        const tailPackets = extractPacketsFromBuffer(
+          tailRead === tailSize ? tailBuf : tailBuf.subarray(0, tailRead)
+        );
+        if (tailPackets.length > 0) {
+          return Array.from(new Set(tailPackets)).join('\n');
+        }
       }
     }
 
-    const foundPackets = [];
-    const headSize = Math.min(stat.size, maxHeadBytes);
-    const headBuf = Buffer.alloc(headSize);
-    await readExact(handle, headBuf, headSize, 0);
-    foundPackets.push(...extractPacketsFromBuffer(headBuf));
-
-    if (stat.size > maxHeadBytes) {
-      const tailSize = Math.min(stat.size - maxHeadBytes, maxTailBytes);
-      const tailBuf = Buffer.alloc(tailSize);
-      await readExact(handle, tailBuf, tailSize, stat.size - tailSize);
-      foundPackets.push(...extractPacketsFromBuffer(tailBuf));
-    }
-
-    if (foundPackets.length === 0) return null;
-    return Array.from(new Set(foundPackets)).join('\n');
+    return null;
   } catch {
     return null;
   } finally {
