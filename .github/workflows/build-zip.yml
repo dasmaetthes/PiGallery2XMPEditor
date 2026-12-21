@@ -32,7 +32,13 @@ jobs:
           node-version: '24'
 
       - name: Validate JS & build extension ZIP
-        run: npm run build
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -v
+          npm -v
+          python3 --version
+          npm run build
 
       - name: Upload ZIP artifact
         uses: actions/upload-artifact@v7
@@ -55,7 +61,7 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
           branch="${GITHUB_REF_NAME}"
-          git fetch origin "$branch"
+          git fetch origin "+refs/heads/$branch:refs/remotes/origin/$branch"
           if ! git merge-base --is-ancestor "origin/$branch" HEAD; then
             echo "Remote branch $branch advanced; syncing and rebuilding ZIP..."
             git reset --hard "origin/$branch"
@@ -78,7 +84,7 @@ jobs:
           cat "$push_log"
           if grep -qiE 'fetch first|non-fast-forward|failed to push some refs' "$push_log"; then
             echo "Retrying push after syncing with origin/$branch..."
-            git fetch origin "$branch"
+            git fetch origin "+refs/heads/$branch:refs/remotes/origin/$branch"
             git reset --hard "origin/$branch"
             npm run build
             git add pigallery2-xmp-sidecar-tags.zip
