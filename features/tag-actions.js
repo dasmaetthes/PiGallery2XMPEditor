@@ -267,7 +267,7 @@ const registerTagActions = (extension) => {
   );
 
   extension.ui.addAction({
-    id: 'xmp-sidecar-tags',
+    id: 'PiGallery2XMPEditor',
     label: 'Edit tags & rating',
     svgIcon: TAG_ICON_SVG,
     target: 'media',

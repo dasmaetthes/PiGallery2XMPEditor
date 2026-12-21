@@ -799,7 +799,7 @@ function buildXmpSidecarXml(tags, current, config, rating) {
     extraAttrs.length > 0 ? `\n${extraAttrs.join('\n')}` : '';
 
   return `<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?>
-<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="XMP Core 6.0.0 (PiGallery2 XMP Sidecar 4.0)">
+<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="XMP Core 6.0.0 (PiGallery2XMPEditor)">
   <rdf:RDF xmlns:rdf="${NS.rdf}">
     <rdf:Description rdf:about=""
       xmlns:dc="${NS.dc}"
@@ -807,7 +807,7 @@ function buildXmpSidecarXml(tags, current, config, rating) {
       xmlns:lr="${NS.lr}"
       xmlns:digiKam="${NS.digiKam}"
       xmlns:MicrosoftPhoto="${NS.MicrosoftPhoto}"
-      xmp:CreatorTool="PiGallery2 XMP Sidecar Tags v4.0"
+      xmp:CreatorTool="PiGallery2XMPEditor"
       xmp:MetadataDate="${escapeXml(nowIso)}"${extraAttrsStr}>
 ${blocks.join('\n')}
     </rdf:Description>
