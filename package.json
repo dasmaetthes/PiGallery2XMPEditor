@@ -1,0 +1,39 @@
+{
+  "name": "pigallery2-xmp-sidecar-tags",
+  "version": "1.2.0",
+  "description": "PiGallery2 v4.0 Extension: Lightroom/digiKam/MWG-compliant XMP sidecar tags & star ratings, embedded-vs-sidecar conflict reconciliation, Docker/NAS-safe atomic writes, and immediate PiGallery2 DB sync.",
+  "main": "server.js",
+  "engines": {
+    "node": ">=20.0.0",
+    "pigallery2": ">=4.0.0-0 <5"
+  },
+  "scripts": {
+    "build": "npm run build:server && npm run build:client",
+    "build:server": "tsc -p tsconfig.json",
+    "build:client": "tsc -p client/tsconfig.json",
+    "lint": "tsc -p tsconfig.json --noEmit && tsc -p client/tsconfig.json --noEmit",
+    "watch": "tsc -p tsconfig.json --watch",
+    "clean": "rm -rf server.js config.js features/*.js client/*.js *.d.ts features/*.d.ts"
+  },
+  "keywords": [
+    "pigallery2",
+    "pigallery2-extension",
+    "xmp",
+    "sidecar",
+    "digikam",
+    "lightroom",
+    "hierarchical-tags",
+    "star-rating"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "pigallery2-extension-kit": "^4.0.0-rc.2"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.14.0",
+    "typeconfig": "^2.3.1",
+    "typeorm": "^1.0.0",
+    "typescript": "^5.8.3"
+  }
+}

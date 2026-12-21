@@ -1,0 +1,9 @@
+# AGENTS.md — PiGallery2 v4.0 Extension Guidelines
+
+Aligned with the official PiGallery2 v4.0-rc.2 extension architecture (`pigallery2-extension-kit ^4.0.0-rc.2`, `migrate-to-4`, and `ai-agents` docs):
+
+1. **Extension Kit & Config**: `config.ts` exports `initConfig(extension)` using only app packages (`typeconfig/common`) at runtime (`config.js` is loaded before `npm install`). Server code uses `IExtensionObject`, `ExtensionError`, `extension.paths.ImageFolder`, `extension.gallery`, and `UserRoles` / `MediaDTOUtils` from `pigallery2-extension-kit`.
+2. **Express 5 Media & JSON Routes**: Every `RESTApi.<method>.*` callback takes a single object argument (`mediaJsonResponse` / `mediaRawResponse` with `*mediaPath`, plus session-checked `jsonResponse`).
+3. **Projection-Safe Immediate DB Sync**: `features/db-sync.ts` writes `media.metadata.keywords` and `media.metadata.rating` through `repository.save(media)` (`IExtensionMediaRepository`), which enforces user projections and automatically invalidates the affected directory cache.
+4. **Official Action Overlay & Client Element**: Register UI via `extension.ui.addAction` (`placements` object: `mediaTile`, `infoPanel`, `lightbox`, `action.handler`) + `extension.ui.addClientElement('client/xmp-tag-editor.js')`. The client module exports an `ExtensionElement<UIActionElementEnvironment<TagEditorSubmitData>>` class (no `customElements.define`, no `innerHTML` with user data) styled with PiGallery2's Bootstrap 5.3.8 + `modern` light/dark theme tokens.
+5. **Non-Destructive XMP Standards**: Never modify original image files. Surgically patch existing `.xmp` sidecars to preserve foreign XMP (`crs:*`, `darktable:*`, `mwg-rs:Regions`), write synchronized `dc:subject`, `lr:hierarchicalSubject`, `digiKam:TagsList`, `MicrosoftPhoto:LastKeywordXMP`, `xmp:Rating`, `MicrosoftPhoto:Rating`, and `xmp:MetadataDate`, and reconcile embedded vs. sidecar tags via `pg2:SuppressedEmbeddedTags`.
