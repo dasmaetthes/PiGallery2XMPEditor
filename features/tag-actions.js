@@ -13,8 +13,8 @@ const {
   collectGalleryTaxonomyForSession,
   extractMediaKeywords,
   extractMediaRating,
-  invalidateMediaTaxonomyCache,
   syncMediaMetadataToDb,
+  updateTaxonomyCacheOnSave,
 } = require('./db-sync');
 
 const VIDEO_EXTENSIONS = [
@@ -90,8 +90,7 @@ function parseSubmitPayload(raw) {
 }
 
 async function collectGalleryTaxonomy(extension, session) {
-  const { counts, complete, pendingCount } =
-    await collectGalleryTaxonomyForSession(extension, session);
+  const counts = await collectGalleryTaxonomyForSession(extension, session);
 
   const sorted = Array.from(counts.entries()).sort((a, b) => {
     if (b[1] !== a[1]) return b[1] - a[1];
@@ -110,8 +109,6 @@ async function collectGalleryTaxonomy(extension, session) {
     allTags: sorted.map(([tag]) => tag),
     lastFive: lastFive.slice(0, 5),
     counts: Object.fromEntries(sorted),
-    complete,
-    pendingCount,
   };
 }
 
@@ -119,6 +116,7 @@ async function persistMetadataAndSyncDb({
   extension,
   media,
   repository,
+  session,
   tags,
   newlyAdded,
   rating,
@@ -150,8 +148,6 @@ async function persistMetadataAndSyncDb({
     existingRating
   );
 
-  invalidateMediaTaxonomyCache(updated.sidecarPath, updated.originalPath);
-
   let dbSynced = false;
   if (config.immediateDbSync) {
     await syncMediaMetadataToDb(
@@ -162,6 +158,10 @@ async function persistMetadataAndSyncDb({
       normalizedRating !== undefined ? normalizedRating : updated.activeRating
     );
     dbSynced = true;
+  }
+
+  if (session) {
+    updateTaxonomyCacheOnSave(session, delim, existingKeywords, updated.activeTags);
   }
 
   return { updated, dbSynced };
@@ -207,17 +207,18 @@ const registerTagActions = (extension) => {
     }
   );
 
-  // Stream a gallery thumbnail for the tag editor popup preview
+  // Stream a pre-generated gallery thumbnail for instant tag editor popup preview
   extension.RESTApi.get.mediaRawResponse(
     ['/xmp/preview/*mediaPath'],
     minRole,
     async ({ media, session, res }) => {
       const mediaPath = getRelativeMediaPath(media);
+      // Omit minSize to hit the smallest thumbnail already cached by the gallery grid
       const thumbPath = await extension.gallery.getThumbnail(
         session,
-        mediaPath,
-        1080
+        mediaPath
       );
+      res.setHeader('Cache-Control', 'private, max-age=86400');
       res.sendFile(thumbPath);
     }
   );
@@ -241,6 +242,7 @@ const registerTagActions = (extension) => {
         extension,
         media,
         repository,
+        session,
         tags,
         newlyAdded,
         rating,
@@ -284,12 +286,13 @@ const registerTagActions = (extension) => {
       element: popupEditorElement,
       after: 'reloadContent',
       invalidateDirectory: false,
-      handler: async ({ media, data, repository }) => {
+      handler: async ({ media, data, repository, session }) => {
         const { tags, newlyAdded, rating } = parseSubmitPayload(data);
         await persistMetadataAndSyncDb({
           extension,
           media,
           repository,
+          session,
           tags,
           newlyAdded,
           rating,

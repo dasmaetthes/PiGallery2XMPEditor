@@ -2,12 +2,11 @@
 
 const { registerMetadataHook } = require('./features/metadata-hook');
 const { registerTagActions } = require('./features/tag-actions');
-const { diagnoseImageMount } = require('./features/xmp-sidecar');
 const {
-  resetTaxonomyCacheState,
-  startBackgroundTaxonomyWarmup,
-  stopAndFlushTaxonomyCaches,
-} = require('./features/db-sync');
+  clearEmbeddedXmpCache,
+  diagnoseImageMount,
+} = require('./features/xmp-sidecar');
+const { clearTaxonomyCache } = require('./features/db-sync');
 
 /**
  * PiGallery2 v4.0 Extension Entry Point (Zero-build, zero-dependency JavaScript)
@@ -21,17 +20,16 @@ const {
 const init = async (extension) => {
   extension.Logger.info('Initializing XMP Sidecar Tags Extension (v4.0)...');
 
-  resetTaxonomyCacheState();
   await diagnoseImageMount(extension);
   registerMetadataHook(extension);
   registerTagActions(extension);
-  startBackgroundTaxonomyWarmup(extension);
 
   extension.Logger.info('XMP Sidecar Tags Extension loaded.');
 };
 
 const cleanUp = async (extension) => {
-  await stopAndFlushTaxonomyCaches();
+  clearTaxonomyCache();
+  clearEmbeddedXmpCache();
   extension.Logger.info('Unloading XMP Sidecar Tags Extension.');
 };
 

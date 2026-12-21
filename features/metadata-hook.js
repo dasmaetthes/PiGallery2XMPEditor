@@ -2,15 +2,16 @@
 
 const path = require('path');
 const { readPhotoXmp } = require('./xmp-sidecar');
+const { clearTaxonomyCache } = require('./db-sync');
 
 const registerMetadataHook = (extension) => {
   extension.events.gallery.MetadataLoader.loadPhotoMetadata.after(
     async ({ input, output }) => {
       try {
-        const fullPath = input[0];
-        const imageFolder = extension.paths.ImageFolder;
+        const fullPath = path.resolve(input[0]);
+        const imageFolder = path.resolve(extension.paths.ImageFolder);
         const relPath = path.relative(imageFolder, fullPath);
-        if (!relPath || relPath.startsWith('..')) {
+        if (!relPath || relPath.startsWith('..') || path.isAbsolute(relPath)) {
           return output;
         }
 
@@ -50,6 +51,15 @@ const registerMetadataHook = (extension) => {
       return output;
     }
   );
+
+  if (
+    extension.events.gallery.IndexingManager &&
+    extension.events.gallery.IndexingManager.directoryIndexed
+  ) {
+    extension.events.gallery.IndexingManager.directoryIndexed.after(() => {
+      clearTaxonomyCache();
+    });
+  }
 };
 
 module.exports = { registerMetadataHook };

@@ -1,14 +1,13 @@
 /**
  * PiGallery2 v4.0 Custom Action Pop-up Element (xmp-sidecar-tag-editor)
  *
- * Implements PiGallery2 v4.0-rc.2 ExtensionElement<UIActionElementEnvironment<TagEditorSubmitData>>:
+ * Implements PiGallery2 v4.0 ExtensionElement<UIActionElementEnvironment<TagEditorSubmitData>>:
  * - Styled natively for PiGallery2's default "modern" theme (Bootstrap 5.3.8 light & dark modes)
  *   plus automatic CSS variable inheritance for "classic" and custom user themes
  * - Live data-bs-theme sync via MutationObserver on <html> (works in Firefox, Chrome & Safari)
  * - German (when PiGallery2 locale starts with "de") and default English
- * - Photo preview right below PiGallery2's modal Close header, 0-5 star rating, assigned tag pills,
- *   autocomplete input, Last 5, collapsible hierarchical tag tree with inline "+" sub-tag creation,
- *   and a single Save button in the footer
+ * - Fast pre-cached thumbnail preview, 0-5 star rating, assigned tag pills, keyboard-friendly
+ *   autocomplete with module-level taxonomy cache, Last 5, and a single Save button
  * - Strictly DOM/textContent rendering (no innerHTML with user data)
  */
 const I18N = {
@@ -25,21 +24,9 @@ const I18N = {
         placeholder: 'Tag eingeben oder auswählen…',
         createNew: (t) => `+ Neu anlegen: „${t}“`,
         lastFive: 'Last 5',
-        treeTitle: 'Hierarchischer Tag-Baum',
-        treeSearchPlaceholder: 'Baum durchsuchen…',
-        treeAddTitle: 'Neuen Tag im Baum anlegen',
-        treeAddSubtagTitle: (p) => `Unter-Tag unter „${p}“ hinzufügen`,
-        treeSubtagPlaceholder: (p) => `Neuer Unter-Tag unter „${p}“…`,
-        treeRootPlaceholder: 'Neuer Tag-Name…',
-        treeTopLevelOption: 'Oberste Ebene (kein Über-Tag)',
-        addButton: 'Hinzufügen',
-        cancel: 'Abbrechen',
-        tagsCount: (n) => `${n} Tags`,
-        tagsCountScanning: (n) => `${n} Tags (lädt…)`,
         save: 'Speichern',
         saving: 'Speichere…',
         savedToast: 'Sidecar & PiGallery2-DB gespeichert',
-        saveErrorToast: (err) => `Fehler beim Speichern: ${err}`,
     },
     en: {
         ratingLabel: 'Rating',
@@ -54,24 +41,19 @@ const I18N = {
         placeholder: 'Type or choose a tag…',
         createNew: (t) => `+ Create new: "${t}"`,
         lastFive: 'Last 5',
-        treeTitle: 'Hierarchical tag tree',
-        treeSearchPlaceholder: 'Filter tree…',
-        treeAddTitle: 'Add new tag to tree',
-        treeAddSubtagTitle: (p) => `Add sub-tag under "${p}"`,
-        treeSubtagPlaceholder: (p) => `New sub-tag under "${p}"…`,
-        treeRootPlaceholder: 'New tag name…',
-        treeTopLevelOption: 'Top level (no parent)',
-        addButton: 'Add',
-        cancel: 'Cancel',
-        tagsCount: (n) => `${n} tags`,
-        tagsCountScanning: (n) => `${n} tags (scanning…)`,
         save: 'Save',
         saving: 'Saving…',
         savedToast: 'Sidecar & PiGallery2 DB saved',
-        saveErrorToast: (err) => `Failed to save: ${err}`,
     },
 };
 const LAST5_STORAGE_KEY = 'pg2_xmp_last5_tags';
+const CLIENT_TAXONOMY_TTL_MS = 5 * 60 * 1000;
+const clientTaxonomyCache = new Map();
+function getUserCacheKey(user) {
+    if (!user)
+        return 'anon';
+    return `${user.name || ''}:${user.role ?? ''}`;
+}
 function resolveLang(ctxLocale) {
     const raw = (ctxLocale ||
         document.documentElement.lang ||
@@ -118,97 +100,6 @@ function saveLocalLastFive(tags) {
         // Ignore storage errors in restricted contexts
     }
 }
-function buildTree(allTags, activeTags, counts, delimiter = '|') {
-    const activeLowerSet = new Set(activeTags.map((t) => t.toLowerCase()));
-    const map = new Map();
-    const countsByLower = new Map();
-    for (const [k, v] of Object.entries(counts || {})) {
-        const lower = k.toLowerCase();
-        countsByLower.set(lower, (countsByLower.get(lower) || 0) + Number(v || 0));
-    }
-    const ensure = (fullPath) => {
-        const key = fullPath.toLowerCase();
-        const existing = map.get(key);
-        if (existing) {
-            if (activeLowerSet.has(key))
-                existing.checked = true;
-            return existing;
-        }
-        const parts = fullPath.split(delimiter);
-        const parent = parts.length > 1
-            ? ensure(parts.slice(0, -1).join(delimiter))
-            : null;
-        const canonicalFullPath = parent
-            ? `${parent.fullPath}${delimiter}${parts[parts.length - 1]}`
-            : parts[0];
-        const node = {
-            name: parts[parts.length - 1],
-            fullPath: canonicalFullPath,
-            depth: parts.length - 1,
-            checked: activeLowerSet.has(key),
-            hasSelectedDescendant: false,
-            count: countsByLower.get(key) ?? 0,
-            children: [],
-        };
-        map.set(key, node);
-        if (parent && !parent.children.some((c) => c.fullPath.toLowerCase() === key)) {
-            parent.children.push(node);
-        }
-        return node;
-    };
-    for (const tag of [...allTags, ...activeTags]) {
-        if (tag)
-            ensure(tag);
-    }
-    const finalize = (node) => {
-        node.children.sort((a, b) => a.name.localeCompare(b.name));
-        let anyDesc = false;
-        for (const child of node.children) {
-            if (finalize(child))
-                anyDesc = true;
-        }
-        node.hasSelectedDescendant = anyDesc;
-        return node.checked || anyDesc;
-    };
-    const roots = Array.from(map.values())
-        .filter((n) => n.depth === 0)
-        .sort((a, b) => a.name.localeCompare(b.name));
-    roots.forEach(finalize);
-    return roots;
-}
-function filterTree(nodes, query) {
-    const q = query.trim().toLowerCase();
-    if (!q)
-        return nodes;
-    const walk = (list) => {
-        const out = [];
-        for (const n of list) {
-            const kids = walk(n.children);
-            if (n.name.toLowerCase().includes(q) ||
-                n.fullPath.toLowerCase().includes(q) ||
-                kids.length > 0) {
-                out.push({ ...n, children: kids });
-            }
-        }
-        return out;
-    };
-    return walk(nodes);
-}
-function flattenOptions(nodes) {
-    const out = [];
-    const walk = (list) => {
-        for (const n of list) {
-            out.push({
-                fullPath: n.fullPath,
-                label: `${'  '.repeat(n.depth)}${n.depth > 0 ? '↳ ' : ''}${n.name}`,
-            });
-            if (n.children.length > 0)
-                walk(n.children);
-        }
-    };
-    walk(nodes);
-    return out;
-}
 function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className)
@@ -217,17 +108,6 @@ function el(tag, className, text) {
         node.textContent = text;
     return node;
 }
-/**
- * PiGallery2 v4 Default Theme ("modern" + Bootstrap 5.3.8) Stylesheet.
- *
- * Inherits live CSS custom properties from PiGallery2's <html> / .modal-content:
- *   Light ("modern"): --bs-body-bg:#ffffff, --bs-tertiary-bg:#f8f9fa, --bs-secondary-bg:#e9ecef,
- *                     --bs-border-color:#d4d4d8, --item-background:#e4e4e7, --bs-body-color:#212529
- *   Dark  ("modern"): --bs-body-bg:#18181b, --bs-tertiary-bg:#1f1f23, --bs-secondary-bg:#27272a,
- *                     --bs-border-color:#495057, --item-background:#2a2a2e, --bs-body-color:#dee2e6
- * Also respects PiGallery2's "classic" theme and any custom user theme variables (--item-radius,
- * --popover-border, --popover-shadow, --separator-color, --transition-easing, --bs-primary).
- */
 const STYLES = `
 :host {
   display: block;
@@ -245,7 +125,6 @@ const STYLES = `
   box-sizing: border-box;
 }
 
-/* PiGallery2 default "modern" Light theme tokens (Bootstrap 5.3.8 + modern overrides) */
 .xmp-editor {
   --pg-bg: var(--bs-body-bg, #ffffff);
   --pg-surface: var(--bs-tertiary-bg, #f8f9fa);
@@ -279,7 +158,6 @@ const STYLES = `
   background: transparent;
 }
 
-/* PiGallery2 default "modern" Dark theme tokens (Bootstrap 5.3.8 dark + Zinc palette #18181b/#1f1f23/#27272a) */
 .xmp-editor[data-bs-theme="dark"] {
   --pg-bg: var(--bs-body-bg, #18181b);
   --pg-surface: var(--bs-tertiary-bg, #1f1f23);
@@ -346,6 +224,12 @@ const STYLES = `
   max-height: 240px;
   object-fit: contain;
   border-radius: var(--pg-radius-sm);
+  opacity: 0;
+  transition: opacity 0.14s var(--pg-ease);
+}
+
+.photo-stage img.loaded {
+  opacity: 1;
 }
 
 @container (min-width: 640px) {
@@ -509,8 +393,7 @@ const STYLES = `
   position: relative;
 }
 
-.form-control,
-.form-select {
+.form-control {
   display: block;
   width: 100%;
   background: var(--pg-bg);
@@ -529,8 +412,7 @@ const STYLES = `
   opacity: 0.8;
 }
 
-.form-control:focus,
-.form-select:focus {
+.form-control:focus {
   outline: none;
   border-color: var(--pg-primary);
   box-shadow: 0 0 0 0.2rem var(--pg-focus-ring);
@@ -563,7 +445,8 @@ const STYLES = `
   border-bottom: none;
 }
 
-.suggestion-item:hover {
+.suggestion-item:hover,
+.suggestion-item.highlighted {
   background: var(--pg-row-hover);
 }
 
@@ -602,239 +485,6 @@ const STYLES = `
   font-weight: 500;
 }
 
-.accordion {
-  border: 1px solid var(--pg-border);
-  border-radius: var(--pg-radius);
-  background: var(--pg-surface);
-  overflow: hidden;
-}
-
-.accordion-btn {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  background: transparent;
-  border: none;
-  color: var(--pg-fg);
-  padding: 0.6rem 0.75rem;
-  font-family: inherit;
-  font-size: 0.875rem;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background-color 0.15s var(--pg-ease);
-}
-
-.accordion-btn:hover {
-  background: var(--pg-row-hover);
-}
-
-.accordion-count {
-  font-size: 0.75rem;
-  font-weight: 500;
-  color: var(--pg-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.tree-wrap {
-  border-top: 1px solid var(--pg-separator);
-  padding: 0.6rem;
-  background: var(--pg-bg);
-}
-
-.tree-tools {
-  display: flex;
-  gap: 0.4rem;
-  margin-bottom: 0.55rem;
-}
-
-.tree-top-add {
-  width: 2.15rem;
-  height: 2.15rem;
-  flex-shrink: 0;
-  font-size: 1.05rem;
-  font-weight: 600;
-}
-
-.tree-top-add.active {
-  background: var(--pg-primary);
-  border-color: var(--pg-primary);
-  color: #ffffff;
-}
-
-.top-create-box {
-  display: flex;
-  flex-direction: column;
-  gap: 0.45rem;
-  padding: 0.55rem;
-  margin-bottom: 0.55rem;
-  border: 1px solid var(--pg-border);
-  border-radius: var(--pg-radius);
-  background: var(--pg-surface);
-}
-
-.top-create-row {
-  display: flex;
-  gap: 0.4rem;
-}
-
-.tree {
-  max-height: 220px;
-  overflow-y: auto;
-}
-
-.tree-node {
-  display: flex;
-  align-items: center;
-  gap: 0.25rem;
-  margin: 0.1rem 0;
-}
-
-.chevron {
-  width: 1.35rem;
-  height: 1.35rem;
-  background: transparent;
-  border: none;
-  color: var(--pg-muted);
-  cursor: pointer;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: var(--pg-radius-sm);
-}
-
-.chevron:disabled {
-  cursor: default;
-  opacity: 0.4;
-}
-
-.chevron:not(:disabled):hover {
-  background: var(--pg-row-hover);
-  color: var(--pg-fg);
-}
-
-.check-row {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 0.45rem;
-  background: transparent;
-  border: none;
-  color: var(--pg-fg);
-  padding: 0.25rem 0.4rem;
-  border-radius: var(--pg-radius-sm);
-  cursor: pointer;
-  text-align: left;
-  font-family: inherit;
-  font-size: 0.8125rem;
-}
-
-.check-row:hover {
-  background: var(--pg-row-hover);
-}
-
-.check-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.box {
-  width: 1rem;
-  height: 1rem;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--pg-border);
-  border-radius: var(--pg-radius-sm);
-  font-size: 0.7rem;
-  font-weight: 700;
-  color: #ffffff;
-  background: var(--pg-bg);
-}
-
-.check-row.is-checked .box {
-  background: var(--pg-primary);
-  border-color: var(--pg-primary);
-}
-
-.check-row.is-indeterminate .box {
-  color: var(--pg-primary);
-  border-color: var(--pg-primary);
-}
-
-.node-add-btn {
-  width: 1.35rem;
-  height: 1.35rem;
-  flex-shrink: 0;
-  border: none;
-  border-radius: var(--pg-radius-sm);
-  background: transparent;
-  color: var(--pg-muted);
-  cursor: pointer;
-  font-size: 0.9rem;
-  line-height: 1;
-  opacity: 0.55;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.tree-node:hover .node-add-btn,
-.node-add-btn.active {
-  opacity: 1;
-  background: var(--pg-pill-bg);
-  color: var(--pg-pill-fg);
-}
-
-.count {
-  min-width: 1.5rem;
-  text-align: right;
-  font-size: 0.75rem;
-  color: var(--pg-muted);
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
-}
-
-.inline-child-row {
-  display: flex;
-  align-items: center;
-  gap: 0.35rem;
-  margin: 0.25rem 0 0.35rem 0;
-}
-
-.branch-arrow {
-  color: var(--pg-primary);
-  font-size: 0.85rem;
-  flex-shrink: 0;
-}
-
-.mini-ok {
-  width: 1.75rem;
-  height: 1.75rem;
-  flex-shrink: 0;
-  border: none;
-  border-radius: var(--pg-radius-sm);
-  background: var(--pg-primary);
-  color: #ffffff;
-  cursor: pointer;
-  font-size: 0.8rem;
-}
-
-.mini-ok:hover {
-  background: var(--pg-primary-hover);
-}
-
-.mini-cancel {
-  width: 1.75rem;
-  height: 1.75rem;
-  flex-shrink: 0;
-  font-size: 0.9rem;
-}
-
 .footer {
   display: flex;
   justify-content: flex-end;
@@ -866,18 +516,13 @@ const STYLES = `
   opacity: 0.65;
   cursor: wait;
 }
-
-.btn-sm {
-  padding: 0.35rem 0.75rem;
-  font-size: 0.8125rem;
-}
 `;
 const TEMPLATE = `
 <div class="xmp-editor" id="editor-root">
   <div class="layout">
     <div class="photo-card">
       <div class="photo-stage">
-        <img id="photo-preview" alt="" />
+        <img id="photo-preview" alt="" decoding="async" loading="eager" />
       </div>
       <div class="photo-caption" id="photo-name"></div>
     </div>
@@ -908,27 +553,6 @@ const TEMPLATE = `
         <div class="section-label" id="lbl-last5"></div>
         <div class="last5" id="last5-list"></div>
       </div>
-
-      <div class="accordion">
-        <button type="button" class="accordion-btn" id="accordion-toggle">
-          <span id="accordion-label"></span>
-          <span class="accordion-count" id="accordion-count"></span>
-        </button>
-        <div class="tree-wrap" id="tree-wrap" hidden>
-          <div class="tree-tools">
-            <input type="text" class="form-control" id="tree-search" autocomplete="off" />
-            <button type="button" class="btn-tertiary tree-top-add" id="top-create-toggle">+</button>
-          </div>
-          <div class="top-create-box" id="top-create-box" hidden>
-            <select class="form-select" id="top-parent-select"></select>
-            <div class="top-create-row">
-              <input type="text" class="form-control" id="top-tag-name" autocomplete="off" />
-              <button type="button" class="btn-primary btn-sm" id="top-create-submit"></button>
-            </div>
-          </div>
-          <div class="tree" id="tree-container"></div>
-        </div>
-      </div>
     </div>
   </div>
 
@@ -946,105 +570,58 @@ export default class XmpSidecarTagEditor {
     media = null;
     lang = 'en';
     themeObserver = null;
+    destroyed = false;
     tags = [];
     newlyAdded = [];
     rating = 0;
     delimiter = '|';
-    taxonomy = { allTags: [], lastFive: [], counts: {} };
-    taxonomyScanning = false;
-    taxonomyPollTimer = null;
-    destroyed = false;
+    taxonomy = { allTags: [], lastFive: [] };
     lastFive = loadLocalLastFive();
-    accordionOpen = false;
-    expanded = new Set();
     query = '';
-    treeSearch = '';
-    addingUnderParent = null;
-    inlineChildName = '';
-    showTopCreate = false;
-    selectedParentPath = '';
-    topTagName = '';
+    highlightedIndex = -1;
+    userEditedTags = false;
+    userEditedRating = false;
     saving = false;
     normalizeTagList(list) {
-        return Array.from(new Set((Array.isArray(list) ? list : [])
-            .map((t) => normalizeClientTag(t, this.delimiter))
-            .filter(Boolean)));
+        const seen = new Set();
+        const out = [];
+        for (const raw of Array.isArray(list) ? list : []) {
+            const norm = normalizeClientTag(raw, this.delimiter);
+            if (!norm)
+                continue;
+            const lower = norm.toLowerCase();
+            if (seen.has(lower))
+                continue;
+            seen.add(lower);
+            out.push(norm);
+        }
+        return out;
     }
-    applyTaxonomyResponse(taxRes, isInitial) {
-        const nextDelim = taxRes?.delimiter;
-        if (typeof nextDelim === 'string' && nextDelim.length > 0 && isInitial) {
-            this.delimiter = nextDelim;
-        }
-        const normalizedCounts = {};
-        if (taxRes?.counts && typeof taxRes.counts === 'object') {
-            for (const [rawTag, count] of Object.entries(taxRes.counts)) {
-                const norm = normalizeClientTag(rawTag, this.delimiter);
-                if (!norm)
-                    continue;
-                normalizedCounts[norm] = (normalizedCounts[norm] || 0) + Number(count || 0);
-            }
-        }
-        const nextAllTags = this.normalizeTagList([
-            ...(Array.isArray(taxRes?.allTags) ? taxRes.allTags : []),
-            ...this.newlyAdded,
-        ]);
-        const nextLastFive = this.normalizeTagList(taxRes?.lastFive);
-        this.taxonomy = {
-            allTags: nextAllTags,
-            lastFive: nextLastFive,
-            counts: normalizedCounts,
-        };
-        this.taxonomyScanning = taxRes?.complete === false;
-        const mergedLast5 = this.normalizeTagList(this.lastFive);
-        for (const t of this.taxonomy.lastFive) {
-            if (mergedLast5.length >= 5)
-                break;
-            if (!mergedLast5.includes(t))
-                mergedLast5.push(t);
-        }
-        this.lastFive = mergedLast5.slice(0, 5);
-        if (isInitial) {
-            for (const tag of this.taxonomy.allTags) {
-                const root = tag.split(this.delimiter)[0];
-                if (root)
-                    this.expanded.add(root);
-            }
-            for (const tag of this.tags) {
-                this.expandAncestors(tag);
-            }
-        }
+    hasTag(list, tag) {
+        const lower = tag.toLowerCase();
+        return list.some((t) => t.toLowerCase() === lower);
     }
-    scheduleTaxonomyPoll() {
-        if (this.destroyed || !this.taxonomyScanning || this.taxonomyPollTimer) {
-            return;
+    async loadTaxonomyCached(context) {
+        const userKey = getUserCacheKey(context.user);
+        const cached = clientTaxonomyCache.get(userKey);
+        if (cached && Date.now() - cached.updatedAt < CLIENT_TAXONOMY_TTL_MS) {
+            return cached.data;
         }
-        this.taxonomyPollTimer = setTimeout(async () => {
-            this.taxonomyPollTimer = null;
-            if (this.destroyed)
-                return;
-            try {
-                const taxRes = await this.ctx.api.getJson('/xmp/taxonomy');
-                if (this.destroyed)
-                    return;
-                this.applyTaxonomyResponse(taxRes, false);
-                this.renderSuggestions();
-                this.renderLastFive();
-                this.renderTreeSection();
-                if (this.taxonomyScanning) {
-                    this.scheduleTaxonomyPoll();
-                }
-            }
-            catch {
-                this.taxonomyScanning = false;
-                if (!this.destroyed)
-                    this.renderTreeSection();
-            }
-        }, 2000);
+        try {
+            const data = await context.api.getJson('/xmp/taxonomy');
+            clientTaxonomyCache.set(userKey, { updatedAt: Date.now(), data });
+            return data;
+        }
+        catch {
+            return cached?.data || { allTags: [], lastFive: [] };
+        }
     }
     async onInit(context, ui) {
         this.ctx = context;
         this.ui = ui;
         this.destroyed = false;
+        this.userEditedTags = false;
+        this.userEditedRating = false;
         this.media = ui.items[0] ?? null;
         this.lang = resolveLang(context.locale);
         this.syncTheme();
@@ -1056,8 +633,15 @@ export default class XmpSidecarTagEditor {
         this.bindStaticHandlers();
         if (this.media) {
             const img = this.q('#photo-preview');
+            img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
+            img.addEventListener('error', () => {
+                img.hidden = true;
+            }, { once: true });
             img.src = context.api.mediaUrl('/xmp/preview', this.media);
             img.alt = this.media.name;
+            if (img.complete && img.naturalWidth > 0) {
+                img.classList.add('loaded');
+            }
             this.q('#photo-name').textContent = this.media.name;
             if (Array.isArray(this.media.metadata?.keywords)) {
                 this.tags = this.normalizeTagList(this.media.metadata.keywords);
@@ -1066,7 +650,14 @@ export default class XmpSidecarTagEditor {
                 this.rating = Math.max(0, Math.min(5, Math.round(this.media.metadata.rating)));
             }
         }
-        this.lastFive = this.normalizeTagList(this.lastFive).slice(0, 5);
+        // Apply cached client taxonomy immediately if available so Last 5 & autocomplete work at 0ms
+        const cachedTax = clientTaxonomyCache.get(getUserCacheKey(context.user));
+        if (cachedTax?.data) {
+            this.applyTaxonomy(cachedTax.data);
+        }
+        else {
+            this.lastFive = this.normalizeTagList(this.lastFive).slice(0, 5);
+        }
         this.renderAll();
         const [photoRes, taxRes] = await Promise.all([
             this.media
@@ -1074,9 +665,7 @@ export default class XmpSidecarTagEditor {
                     .getJson(context.api.mediaPath('/xmp/photo', this.media))
                     .catch(() => null)
                 : Promise.resolve(null),
-            context.api
-                .getJson('/xmp/taxonomy')
-                .catch(() => ({ allTags: [], lastFive: [], counts: {}, complete: true })),
+            this.loadTaxonomyCached(context),
         ]);
         if (this.destroyed)
             return;
@@ -1084,27 +673,34 @@ export default class XmpSidecarTagEditor {
         if (typeof nextDelim === 'string' && nextDelim.length > 0) {
             this.delimiter = nextDelim;
         }
-        if (photoRes?.tags) {
+        if (photoRes?.tags && !this.userEditedTags) {
             this.tags = this.normalizeTagList(photoRes.tags);
         }
         else {
             this.tags = this.normalizeTagList(this.tags);
         }
-        if (typeof photoRes?.rating === 'number') {
+        if (typeof photoRes?.rating === 'number' && !this.userEditedRating) {
             this.rating = Math.max(0, Math.min(5, Math.round(photoRes.rating)));
         }
-        this.applyTaxonomyResponse(taxRes, true);
+        this.applyTaxonomy(taxRes);
         this.renderAll();
-        if (this.taxonomyScanning) {
-            this.scheduleTaxonomyPoll();
+    }
+    applyTaxonomy(taxRes) {
+        this.taxonomy = {
+            allTags: this.normalizeTagList(taxRes?.allTags),
+            lastFive: this.normalizeTagList(taxRes?.lastFive),
+        };
+        const mergedLast5 = this.normalizeTagList(this.lastFive);
+        for (const t of this.taxonomy.lastFive) {
+            if (mergedLast5.length >= 5)
+                break;
+            if (!this.hasTag(mergedLast5, t))
+                mergedLast5.push(t);
         }
+        this.lastFive = mergedLast5.slice(0, 5);
     }
     onDestroy() {
         this.destroyed = true;
-        if (this.taxonomyPollTimer) {
-            clearTimeout(this.taxonomyPollTimer);
-            this.taxonomyPollTimer = null;
-        }
         this.themeObserver?.disconnect();
         this.themeObserver = null;
     }
@@ -1118,98 +714,98 @@ export default class XmpSidecarTagEditor {
         }
     }
     bindStaticHandlers() {
+        const root = this.q('#editor-root');
+        root.addEventListener('keydown', (e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                e.preventDefault();
+                void this.saveSidecar();
+            }
+        });
         const tagInput = this.q('#tag-input');
         tagInput.addEventListener('input', () => {
             this.query = tagInput.value;
+            this.highlightedIndex = -1;
             this.renderSuggestions();
         });
         tagInput.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter' && this.query.trim()) {
+            const trimmed = this.query.trim();
+            if (!trimmed)
+                return;
+            const suggestions = this.getSuggestions();
+            if (e.key === 'ArrowDown') {
                 e.preventDefault();
-                const suggestions = this.getSuggestions();
-                const picked = suggestions[0] || this.query.trim();
+                if (suggestions.length > 0) {
+                    this.highlightedIndex = (this.highlightedIndex + 1) % suggestions.length;
+                    this.renderSuggestions();
+                }
+                return;
+            }
+            if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                if (suggestions.length > 0) {
+                    this.highlightedIndex =
+                        this.highlightedIndex <= 0
+                            ? suggestions.length - 1
+                            : this.highlightedIndex - 1;
+                    this.renderSuggestions();
+                }
+                return;
+            }
+            if (e.key === 'Escape') {
+                e.stopPropagation();
                 this.query = '';
+                this.highlightedIndex = -1;
+                tagInput.value = '';
+                this.renderSuggestions();
+                return;
+            }
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                const exactMatch = suggestions.find((s) => s.toLowerCase() === trimmed.toLowerCase());
+                const picked = this.highlightedIndex >= 0 && suggestions[this.highlightedIndex]
+                    ? suggestions[this.highlightedIndex]
+                    : exactMatch || trimmed;
+                this.query = '';
+                this.highlightedIndex = -1;
                 tagInput.value = '';
                 this.addTag(picked);
             }
-        });
-        this.q('#accordion-toggle').addEventListener('click', () => {
-            this.accordionOpen = !this.accordionOpen;
-            this.renderTreeSection();
-        });
-        const treeSearch = this.q('#tree-search');
-        treeSearch.addEventListener('input', () => {
-            this.treeSearch = treeSearch.value;
-            this.renderTreeNodesOnly();
-        });
-        this.q('#top-create-toggle').addEventListener('click', () => {
-            this.addingUnderParent = null;
-            this.showTopCreate = !this.showTopCreate;
-            this.renderTreeSection();
-            if (this.showTopCreate) {
-                this.q('#top-tag-name').focus();
-            }
-        });
-        const parentSelect = this.q('#top-parent-select');
-        parentSelect.addEventListener('change', () => {
-            this.selectedParentPath = parentSelect.value;
-        });
-        const topName = this.q('#top-tag-name');
-        topName.addEventListener('input', () => {
-            this.topTagName = topName.value;
-        });
-        topName.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') {
-                e.preventDefault();
-                this.createInHierarchy(this.selectedParentPath, this.topTagName);
-            }
-        });
-        this.q('#top-create-submit').addEventListener('click', () => {
-            this.createInHierarchy(this.selectedParentPath, this.topTagName);
         });
         this.q('#save-btn').addEventListener('click', () => {
             void this.saveSidecar();
         });
     }
-    expandAncestors(fullPath) {
-        const parts = String(fullPath || '').split(this.delimiter);
-        let prefix = '';
-        for (const p of parts) {
-            prefix = prefix ? `${prefix}${this.delimiter}${p}` : p;
-            this.expanded.add(prefix);
-        }
-    }
     addTag(rawTag) {
         const tag = normalizeClientTag(rawTag, this.delimiter);
         if (!tag)
             return;
-        if (!this.tags.includes(tag)) {
+        this.userEditedTags = true;
+        if (!this.hasTag(this.tags, tag)) {
             this.tags = [...this.tags, tag];
-            this.newlyAdded.push(tag);
+            if (!this.hasTag(this.newlyAdded, tag)) {
+                this.newlyAdded.push(tag);
+            }
         }
-        if (!this.taxonomy.allTags.includes(tag)) {
+        if (!this.hasTag(this.taxonomy.allTags, tag)) {
             this.taxonomy.allTags = [...this.taxonomy.allTags, tag];
+            const userKey = getUserCacheKey(this.ctx?.user);
+            const cached = clientTaxonomyCache.get(userKey);
+            if (cached?.data && Array.isArray(cached.data.allTags)) {
+                cached.data.allTags = [...cached.data.allTags, tag];
+            }
         }
-        this.expandAncestors(tag);
-        this.lastFive = [tag, ...this.lastFive.filter((t) => t !== tag)].slice(0, 5);
+        this.lastFive = [
+            tag,
+            ...this.lastFive.filter((t) => t.toLowerCase() !== tag.toLowerCase()),
+        ].slice(0, 5);
         saveLocalLastFive(this.lastFive);
         this.renderAll();
     }
-    createInHierarchy(parentPath, rawName) {
-        const cleanName = normalizeClientTag(rawName, this.delimiter);
-        if (!cleanName)
-            return;
-        const fullPath = parentPath ? `${parentPath}${this.delimiter}${cleanName}` : cleanName;
-        this.addingUnderParent = null;
-        this.inlineChildName = '';
-        this.showTopCreate = false;
-        this.topTagName = '';
-        this.q('#top-tag-name').value = '';
-        this.addTag(fullPath);
-    }
     toggleTag(tag) {
-        if (this.tags.includes(tag)) {
-            this.tags = this.tags.filter((t) => t !== tag);
+        this.userEditedTags = true;
+        if (this.hasTag(this.tags, tag)) {
+            const lower = tag.toLowerCase();
+            this.tags = this.tags.filter((t) => t.toLowerCase() !== lower);
             this.renderAll();
         }
         else {
@@ -1217,6 +813,7 @@ export default class XmpSidecarTagEditor {
         }
     }
     setRating(stars) {
+        this.userEditedRating = true;
         const next = Math.max(0, Math.min(5, Math.round(stars)));
         this.rating = this.rating === next ? 0 : next;
         this.renderRating();
@@ -1225,9 +822,21 @@ export default class XmpSidecarTagEditor {
         const q = this.query.trim().toLowerCase();
         if (!q)
             return [];
-        return this.taxonomy.allTags
-            .filter((tag) => !this.tags.includes(tag) && tag.toLowerCase().includes(q))
-            .slice(0, 6);
+        const prefixMatches = [];
+        const otherMatches = [];
+        for (const tag of this.taxonomy.allTags) {
+            if (this.hasTag(this.tags, tag))
+                continue;
+            const lower = tag.toLowerCase();
+            const leafLower = getLeaf(tag, this.delimiter).toLowerCase();
+            if (lower.startsWith(q) || leafLower.startsWith(q)) {
+                prefixMatches.push(tag);
+            }
+            else if (lower.includes(q)) {
+                otherMatches.push(tag);
+            }
+        }
+        return [...prefixMatches, ...otherMatches].slice(0, 6);
     }
     async saveSidecar() {
         if (this.saving)
@@ -1235,20 +844,28 @@ export default class XmpSidecarTagEditor {
         const t = I18N[this.lang];
         this.saving = true;
         this.renderFooter();
+        const activeNewlyAdded = this.newlyAdded.filter((tag) => this.hasTag(this.tags, tag));
         try {
             await this.ui.submit({
                 tags: this.tags,
-                newlyAdded: this.newlyAdded,
+                newlyAdded: activeNewlyAdded,
                 rating: this.rating,
             });
+            const userKey = getUserCacheKey(this.ctx?.user);
+            const cached = clientTaxonomyCache.get(userKey);
+            if (cached?.data) {
+                cached.data.lastFive = this.lastFive;
+            }
             this.ctx.toast.success(t.savedToast);
         }
-        catch (err) {
-            this.ctx.toast.error(t.saveErrorToast(String(err)));
+        catch {
+            // PiGallery2's modal already displays the server error when ui.submit() rejects
         }
         finally {
-            this.saving = false;
-            this.renderFooter();
+            if (!this.destroyed) {
+                this.saving = false;
+                this.renderFooter();
+            }
         }
     }
     renderAll() {
@@ -1257,15 +874,10 @@ export default class XmpSidecarTagEditor {
         this.q('#lbl-add-tag').textContent = t.addNewTag;
         this.q('#tag-input').placeholder = t.placeholder;
         this.q('#lbl-last5').textContent = t.lastFive;
-        this.q('#tree-search').placeholder = t.treeSearchPlaceholder;
-        this.q('#top-create-toggle').title = t.treeAddTitle;
-        this.q('#top-tag-name').placeholder = t.treeRootPlaceholder;
-        this.q('#top-create-submit').textContent = t.addButton;
         this.renderRating();
         this.renderAssignedPills();
         this.renderSuggestions();
         this.renderLastFive();
-        this.renderTreeSection();
         this.renderFooter();
     }
     renderRating() {
@@ -1294,6 +906,7 @@ export default class XmpSidecarTagEditor {
             clearBtn.setAttribute('aria-label', t.clearRating);
             clearBtn.title = t.clearRating;
             clearBtn.addEventListener('click', () => {
+                this.userEditedRating = true;
                 this.rating = 0;
                 this.renderRating();
             });
@@ -1333,169 +946,44 @@ export default class XmpSidecarTagEditor {
         box.hidden = false;
         box.replaceChildren();
         const suggestions = this.getSuggestions();
-        for (const s of suggestions) {
-            const btn = el('button', 'suggestion-item', formatTagPath(s, this.delimiter));
+        suggestions.forEach((s, idx) => {
+            const cls = idx === this.highlightedIndex
+                ? 'suggestion-item highlighted'
+                : 'suggestion-item';
+            const btn = el('button', cls, formatTagPath(s, this.delimiter));
             btn.type = 'button';
             btn.addEventListener('click', () => {
                 this.query = '';
+                this.highlightedIndex = -1;
                 this.q('#tag-input').value = '';
                 this.addTag(s);
             });
             box.appendChild(btn);
-        }
-        const createBtn = el('button', 'suggestion-item suggestion-create', t.createNew(trimmed));
-        createBtn.type = 'button';
-        createBtn.addEventListener('click', () => {
-            this.query = '';
-            this.q('#tag-input').value = '';
-            this.addTag(trimmed);
         });
-        box.appendChild(createBtn);
+        const exactExists = this.hasTag(this.tags, trimmed) ||
+            suggestions.some((s) => s.toLowerCase() === trimmed.toLowerCase());
+        if (!exactExists) {
+            const createBtn = el('button', 'suggestion-item suggestion-create', t.createNew(trimmed));
+            createBtn.type = 'button';
+            createBtn.addEventListener('click', () => {
+                this.query = '';
+                this.highlightedIndex = -1;
+                this.q('#tag-input').value = '';
+                this.addTag(trimmed);
+            });
+            box.appendChild(createBtn);
+        }
     }
     renderLastFive() {
         const container = this.q('#last5-list');
         container.replaceChildren();
         for (const tag of this.lastFive) {
-            const active = this.tags.includes(tag);
+            const active = this.hasTag(this.tags, tag);
             const btn = el('button', `last5-btn${active ? ' active' : ''}`, `${active ? '✓ ' : '+ '}${getLeaf(tag, this.delimiter)}`);
             btn.type = 'button';
             btn.title = formatTagPath(tag, this.delimiter);
             btn.addEventListener('click', () => this.toggleTag(tag));
             container.appendChild(btn);
-        }
-    }
-    renderTreeSection() {
-        const t = I18N[this.lang];
-        this.q('#accordion-label').textContent = `${this.accordionOpen ? '▾' : '▸'} ${t.treeTitle}`;
-        this.q('#accordion-count').textContent = this.taxonomyScanning
-            ? t.tagsCountScanning(this.taxonomy.allTags.length)
-            : t.tagsCount(this.taxonomy.allTags.length);
-        const wrap = this.q('#tree-wrap');
-        wrap.hidden = !this.accordionOpen;
-        if (!this.accordionOpen)
-            return;
-        const topBtn = this.q('#top-create-toggle');
-        topBtn.classList.toggle('active', this.showTopCreate);
-        const createBox = this.q('#top-create-box');
-        createBox.hidden = !this.showTopCreate;
-        if (this.showTopCreate) {
-            const fullTree = buildTree(this.taxonomy.allTags, this.tags, this.taxonomy.counts, this.delimiter);
-            const parentSelect = this.q('#top-parent-select');
-            parentSelect.replaceChildren();
-            const rootOpt = el('option', undefined, t.treeTopLevelOption);
-            rootOpt.value = '';
-            parentSelect.appendChild(rootOpt);
-            for (const opt of flattenOptions(fullTree)) {
-                const o = el('option', undefined, opt.label);
-                o.value = opt.fullPath;
-                if (this.selectedParentPath === opt.fullPath)
-                    o.selected = true;
-                parentSelect.appendChild(o);
-            }
-        }
-        this.renderTreeNodesOnly();
-    }
-    renderTreeNodesOnly() {
-        const container = this.q('#tree-container');
-        container.replaceChildren();
-        const fullTree = buildTree(this.taxonomy.allTags, this.tags, this.taxonomy.counts, this.delimiter);
-        const visibleTree = filterTree(fullTree, this.treeSearch);
-        this.appendTreeNodes(container, visibleTree);
-    }
-    appendTreeNodes(parentEl, nodes) {
-        const t = I18N[this.lang];
-        for (const node of nodes) {
-            const hasChildren = node.children.length > 0;
-            const isAddingHere = this.addingUnderParent === node.fullPath;
-            const isOpen = this.treeSearch.trim().length > 0 ||
-                this.expanded.has(node.fullPath) ||
-                isAddingHere;
-            const row = el('div', 'tree-node');
-            row.style.paddingLeft = `${node.depth * 16}px`;
-            const chev = el('button', 'chevron', hasChildren || isAddingHere ? (isOpen ? '▾' : '▸') : '·');
-            chev.type = 'button';
-            chev.disabled = !(hasChildren || isAddingHere);
-            chev.addEventListener('click', () => {
-                if (this.expanded.has(node.fullPath))
-                    this.expanded.delete(node.fullPath);
-                else
-                    this.expanded.add(node.fullPath);
-                this.renderTreeNodesOnly();
-            });
-            row.appendChild(chev);
-            const stateClass = node.checked
-                ? ' is-checked'
-                : node.hasSelectedDescendant
-                    ? ' is-indeterminate'
-                    : '';
-            const checkRow = el('button', `check-row${stateClass}`);
-            checkRow.type = 'button';
-            checkRow.title = formatTagPath(node.fullPath, this.delimiter);
-            checkRow.appendChild(el('span', 'box', node.checked ? '✓' : node.hasSelectedDescendant ? '−' : ''));
-            checkRow.appendChild(el('span', 'check-label', node.name));
-            checkRow.addEventListener('click', () => this.toggleTag(node.fullPath));
-            row.appendChild(checkRow);
-            const addChildBtn = el('button', `node-add-btn${isAddingHere ? ' active' : ''}`, '+');
-            addChildBtn.type = 'button';
-            addChildBtn.title = t.treeAddSubtagTitle(node.name);
-            addChildBtn.setAttribute('aria-label', t.treeAddSubtagTitle(node.name));
-            addChildBtn.addEventListener('click', () => {
-                this.showTopCreate = false;
-                this.addingUnderParent = node.fullPath;
-                this.inlineChildName = '';
-                this.expandAncestors(node.fullPath);
-                this.renderTreeSection();
-                this.ui.root.querySelector('#inline-child-input')?.focus();
-            });
-            row.appendChild(addChildBtn);
-            row.appendChild(el('span', 'count', String(node.count)));
-            parentEl.appendChild(row);
-            if (isAddingHere) {
-                const inlineRow = el('div', 'inline-child-row');
-                inlineRow.style.paddingLeft = `${(node.depth + 1) * 16 + 8}px`;
-                inlineRow.appendChild(el('span', 'branch-arrow', '↳'));
-                const inlineInput = el('input', 'form-control');
-                inlineInput.type = 'text';
-                inlineInput.id = 'inline-child-input';
-                inlineInput.placeholder = t.treeSubtagPlaceholder(node.name);
-                inlineInput.value = this.inlineChildName;
-                inlineInput.addEventListener('input', () => {
-                    this.inlineChildName = inlineInput.value;
-                });
-                inlineInput.addEventListener('keydown', (e) => {
-                    if (e.key === 'Enter') {
-                        e.preventDefault();
-                        this.createInHierarchy(node.fullPath, this.inlineChildName);
-                    }
-                    else if (e.key === 'Escape') {
-                        e.stopPropagation();
-                        this.addingUnderParent = null;
-                        this.inlineChildName = '';
-                        this.renderTreeNodesOnly();
-                    }
-                });
-                inlineRow.appendChild(inlineInput);
-                const okBtn = el('button', 'mini-ok', '✓');
-                okBtn.type = 'button';
-                okBtn.title = t.addButton;
-                okBtn.addEventListener('click', () => {
-                    this.createInHierarchy(node.fullPath, this.inlineChildName);
-                });
-                inlineRow.appendChild(okBtn);
-                const cancelBtn = el('button', 'btn-tertiary mini-cancel', '×');
-                cancelBtn.type = 'button';
-                cancelBtn.title = t.cancel;
-                cancelBtn.addEventListener('click', () => {
-                    this.addingUnderParent = null;
-                    this.inlineChildName = '';
-                    this.renderTreeNodesOnly();
-                });
-                inlineRow.appendChild(cancelBtn);
-                parentEl.appendChild(inlineRow);
-            }
-            if (hasChildren && isOpen) {
-                this.appendTreeNodes(parentEl, node.children);
-            }
         }
     }
     renderFooter() {

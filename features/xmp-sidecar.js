@@ -24,6 +24,33 @@ const NS = {
   pg2: 'https://pigallery2.org/ns/xmp-sidecar/1.0/',
 };
 
+const EMBEDDED_XMP_CACHE_MAX = 500;
+const embeddedXmpCache = new Map();
+
+function getCachedEmbeddedXmp(cacheKey) {
+  if (!embeddedXmpCache.has(cacheKey)) return undefined;
+  const value = embeddedXmpCache.get(cacheKey);
+  embeddedXmpCache.delete(cacheKey);
+  embeddedXmpCache.set(cacheKey, value);
+  return value;
+}
+
+function setCachedEmbeddedXmp(cacheKey, value) {
+  if (embeddedXmpCache.has(cacheKey)) {
+    embeddedXmpCache.delete(cacheKey);
+  }
+  embeddedXmpCache.set(cacheKey, value);
+  while (embeddedXmpCache.size > EMBEDDED_XMP_CACHE_MAX) {
+    const oldest = embeddedXmpCache.keys().next().value;
+    if (oldest === undefined) break;
+    embeddedXmpCache.delete(oldest);
+  }
+}
+
+function clearEmbeddedXmpCache() {
+  embeddedXmpCache.clear();
+}
+
 /**
  * Official PiGallery2 v4.0 plain-JS ExtensionError pattern (no npm dependency needed).
  */
@@ -194,6 +221,7 @@ async function resolveOriginalMediaLocation(
       relativePath: cleanRel,
       readImagePath: resolvedReadPath,
       writeImagePath: resolvedReadPath,
+      readStat,
     };
   }
 
@@ -234,6 +262,7 @@ async function resolveOriginalMediaLocation(
     relativePath: cleanRel,
     readImagePath: resolvedReadPath,
     writeImagePath: resolvedWritePath,
+    readStat,
   };
 }
 
@@ -359,8 +388,6 @@ async function readPhotoXmp(
   const altSidecarPath = resolveSidecarPath(targetImagePath, altMode);
   const delim = config.hierarchyDelimiter || '|';
 
-  let effectiveSidecarPath = preferredSidecarPath;
-  let sidecarRaw = null;
   const candidateSidecars = [
     preferredSidecarPath,
     altSidecarPath,
@@ -368,17 +395,33 @@ async function readPhotoXmp(
     altSidecarPath.replace(/\.xmp$/, '.XMP'),
   ];
 
-  for (const candidate of candidateSidecars) {
-    try {
-      sidecarRaw = await fs.readFile(candidate, 'utf8');
-      effectiveSidecarPath = candidate;
+  const embedCacheKey = `${location.readImagePath}|${location.readStat.size}|${location.readStat.mtimeMs}`;
+  const cachedEmbedded = getCachedEmbeddedXmp(embedCacheKey);
+
+  const [sidecarResults, embeddedRaw] = await Promise.all([
+    Promise.all(
+      candidateSidecars.map((candidate) =>
+        fs.readFile(candidate, 'utf8').catch(() => null)
+      )
+    ),
+    cachedEmbedded !== undefined
+      ? Promise.resolve(cachedEmbedded)
+      : extractEmbeddedXmpFromFile(location.readImagePath).then((raw) => {
+          setCachedEmbeddedXmp(embedCacheKey, raw);
+          return raw;
+        }),
+  ]);
+
+  let effectiveSidecarPath = preferredSidecarPath;
+  let sidecarRaw = null;
+  for (let i = 0; i < candidateSidecars.length; i++) {
+    if (sidecarResults[i] !== null) {
+      sidecarRaw = sidecarResults[i];
+      effectiveSidecarPath = candidateSidecars[i];
       break;
-    } catch {
-      // Check next candidate
     }
   }
 
-  const embeddedRaw = await extractEmbeddedXmpFromFile(location.readImagePath);
   const embedded = parseXmpXml(embeddedRaw, delim);
   const sidecar = parseXmpXml(sidecarRaw, delim);
 
@@ -540,20 +583,35 @@ ${supItems}
 
 function ensureNamespace(openTag, prefix, uri) {
   if (new RegExp(`xmlns:${prefix}\\s*=`, 'i').test(openTag)) return openTag;
-  return openTag.replace(/>$/, `\n      xmlns:${prefix}="${uri}">`);
+  return openTag.replace(/>$/, () => `\n      xmlns:${prefix}="${uri}">`);
 }
 
 function upsertAttr(openTag, attr, value) {
   const escapedAttr = attr.replace(':', '\\:');
   const re = new RegExp(`${escapedAttr}="[^"]*"`, 'i');
   const next = `${attr}="${escapeXml(value)}"`;
-  if (re.test(openTag)) return openTag.replace(re, next);
-  return openTag.replace(/>$/, `\n      ${next}>`);
+  if (re.test(openTag)) return openTag.replace(re, () => next);
+  return openTag.replace(/>$/, () => `\n      ${next}>`);
 }
 
 function removeAttr(openTag, attr) {
   const escapedAttr = attr.replace(':', '\\:');
   return openTag.replace(new RegExp(`\\s*${escapedAttr}="[^"]*"`, 'gi'), '');
+}
+
+function stripElements(body, elementNames) {
+  let out = body;
+  for (const el of elementNames) {
+    const escaped = el.replace(':', '\\:');
+    out = out.replace(
+      new RegExp(
+        `\\s*<${escaped}(?:\\s[^>]*)?(?:\\/>|>[\\s\\S]*?<\\/${escaped}>)`,
+        'gi'
+      ),
+      ''
+    );
+  }
+  return out;
 }
 
 function patchExistingSidecarXml(
@@ -569,6 +627,16 @@ function patchExistingSidecarXml(
     /(<rdf:Description\b[^>]*?)(?:\/>|>([\s\S]*?)<\/rdf:Description>)/i;
   const match = existingXml.match(descRegex);
   if (!match) return null;
+
+  const replaceElements = [
+    'dc:subject',
+    'lr:hierarchicalSubject',
+    'digiKam:TagsList',
+    'MicrosoftPhoto:LastKeywordXMP',
+    'MicrosoftPhoto:LastKeywordIPTC',
+    'pg2:SuppressedEmbeddedTags',
+  ];
+  const ratingElements = ['xmp:Rating', 'MicrosoftPhoto:Rating'];
 
   let openTag = match[1].endsWith('>') ? match[1] : `${match[1]}>`;
   let innerBody = match[2] || '';
@@ -588,16 +656,7 @@ function patchExistingSidecarXml(
 
   if (rating !== undefined) {
     const normRating = normalizeStarRating(rating) ?? 0;
-    for (const ratingEl of ['xmp:Rating', 'MicrosoftPhoto:Rating']) {
-      const escaped = ratingEl.replace(':', '\\:');
-      innerBody = innerBody.replace(
-        new RegExp(
-          `\\s*<${escaped}(?:\\s[^>]*)?(?:\\/>|>[\\s\\S]*?<\\/${escaped}>)`,
-          'gi'
-        ),
-        ''
-      );
-    }
+    innerBody = stripElements(innerBody, ratingElements);
 
     if (normRating > 0) {
       openTag = upsertAttr(openTag, 'xmp:Rating', String(normRating));
@@ -620,31 +679,38 @@ function patchExistingSidecarXml(
   }
 
   openTag = upsertAttr(openTag, 'xmp:MetadataDate', nowIso);
-
-  const replaceElements = [
-    'dc:subject',
-    'lr:hierarchicalSubject',
-    'digiKam:TagsList',
-    'MicrosoftPhoto:LastKeywordXMP',
-    'pg2:SuppressedEmbeddedTags',
-  ];
-  for (const el of replaceElements) {
-    const escaped = el.replace(':', '\\:');
-    innerBody = innerBody.replace(
-      new RegExp(
-        `\\s*<${escaped}(?:\\s[^>]*)?(?:\\/>|>[\\s\\S]*?<\\/${escaped}>)`,
-        'gi'
-      ),
-      ''
-    );
-  }
+  innerBody = stripElements(innerBody, replaceElements);
 
   const trimmed = innerBody.trimEnd();
   const nextInner = `${trimmed ? `${trimmed}\n` : '\n'}${keywordBlocks.join('\n')}\n    `;
-  let patched = existingXml.replace(
-    descRegex,
-    `${openTag}${nextInner}</rdf:Description>`
-  );
+
+  // Also clean replaced keyword/rating elements from any secondary <rdf:Description> blocks
+  const matchIdx = match.index;
+  const matchEnd = matchIdx + match[0].length;
+  const before = existingXml.slice(0, matchIdx);
+  let after = existingXml.slice(matchEnd);
+  if (/<rdf:Description\b/i.test(after)) {
+    after = after.replace(
+      /(<rdf:Description\b[^>]*?)(?:\/>|>([\s\S]*?)<\/rdf:Description>)/gi,
+      (full, secOpen, secBody) => {
+        let cleanedOpen = removeAttr(secOpen, 'pg2:AuthoritativeKeywords');
+        if (rating !== undefined) {
+          cleanedOpen = removeAttr(cleanedOpen, 'xmp:Rating');
+          cleanedOpen = removeAttr(cleanedOpen, 'MicrosoftPhoto:Rating');
+        }
+        if (secBody === undefined) {
+          return `${cleanedOpen}/>`;
+        }
+        let cleanedBody = stripElements(secBody, replaceElements);
+        if (rating !== undefined) {
+          cleanedBody = stripElements(cleanedBody, ratingElements);
+        }
+        return `${cleanedOpen}>${cleanedBody}</rdf:Description>`;
+      }
+    );
+  }
+
+  let patched = `${before}${openTag}${nextInner}</rdf:Description>${after}`;
 
   if (!patched.includes('<?xpacket')) {
     const clean = patched.replace(/^<\?xml[^>]*\?>\s*/i, '');
@@ -799,26 +865,8 @@ async function writeSidecarNasSafe(targetSidecarPath, xml) {
 
   let tempCreated = false;
   try {
-    const fh = await fs.open(tempPath, 'w');
+    await fs.writeFile(tempPath, xml, 'utf8');
     tempCreated = true;
-    try {
-      await fh.writeFile(xml, 'utf8');
-      try {
-        await fh.sync();
-      } catch (syncErr) {
-        const syncCode = syncErr && syncErr.code;
-        if (
-          syncCode !== 'EINVAL' &&
-          syncCode !== 'EOPNOTSUPP' &&
-          syncCode !== 'ENOSYS' &&
-          syncCode !== 'ENOTSUP'
-        ) {
-          throw syncErr;
-        }
-      }
-    } finally {
-      await fh.close();
-    }
 
     try {
       await fs.rename(tempPath, targetSidecarPath);
@@ -831,7 +879,7 @@ async function writeSidecarNasSafe(targetSidecarPath, xml) {
         code === 'EEXIST' ||
         code === 'EBUSY'
       ) {
-        await new Promise((r) => setTimeout(r, 120));
+        await new Promise((r) => setTimeout(r, 80));
         try {
           await fs.rename(tempPath, targetSidecarPath);
           tempCreated = false;
@@ -871,13 +919,36 @@ async function writePhotoSidecarXmp(
   const xml = buildXmpSidecarXml(tags, current, config, rating);
   await writeSidecarNasSafe(current.sidecarPath, xml);
 
-  return readPhotoXmp(
-    imageFolder,
-    relativeMediaPath,
-    config,
-    extraEmbeddedKeywords,
-    extraEmbeddedRating
-  );
+  const delim = config.hierarchyDelimiter || '|';
+  const nextSidecar = parseXmpXml(xml, delim);
+  const reconciled = reconcileTags({
+    embeddedTags: current.embeddedTags,
+    sidecar: nextSidecar,
+    strategy: config.conflictStrategy,
+    delimiter: delim,
+  });
+  const nextActiveRating =
+    nextSidecar.rating !== undefined
+      ? nextSidecar.rating
+      : current.embeddedRating;
+  const hasEmbedded =
+    Boolean(current.embedded.rawXml) || current.embeddedTags.length > 0;
+
+  return {
+    relativePath: current.relativePath,
+    originalPath: current.originalPath,
+    sidecarPath: current.sidecarPath,
+    origin: hasEmbedded ? 'merged' : 'sidecar',
+    conflictStatus: reconciled.conflictStatus,
+    embedded: current.embedded,
+    sidecar: nextSidecar,
+    embeddedTags: current.embeddedTags,
+    suppressedEmbeddedTags: reconciled.suppressedEmbeddedTags,
+    activeTags: reconciled.activeTags,
+    activeRating: nextActiveRating,
+    embeddedRating: current.embeddedRating,
+    activeXml: xml,
+  };
 }
 
 module.exports = {
@@ -890,4 +961,5 @@ module.exports = {
   readPhotoXmp,
   buildXmpSidecarXml,
   writePhotoSidecarXmp,
+  clearEmbeddedXmpCache,
 };
