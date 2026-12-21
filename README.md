@@ -2,6 +2,6 @@
 
 ## Installation
 
-1. ZIP-Datei (`pigallery2-xmp-sidecar-tags.zip` aus dem Repository-Root oder den GitHub Releases) in deinen PiGallery2-Ordner `config/extensions/` entpacken (ergibt `extensions/pigallery2-xmp-sidecar-tags/`).
-2. In PiGallery2 unter **Einstellungen → Erweiterungen** auf **↻** klicken und aktivieren.
-3. Für Docker/NAS sicherstellen, dass `/app/data/images` schreibbar (`:rw`) ist (Container nach Änderungen an Volumes neu erstellen) oder `sourceWriteRootOverride` setzen.
+1. Extract the ZIP file (pigallery2-xmp-sidecar-tags.zip from the repository root) into your PiGallery2 config/extensions/ folder (this creates extensions/pigallery2-xmp-sidecar-tags/).
+2. In PiGallery2, go to Settings → Extensions, click ↻, and enable it.
+3. For Docker/NAS, ensure that /app/data/images is writable (:rw) (recreate the container after making changes to volumes), or set sourceWriteRootOverride.
