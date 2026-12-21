@@ -5,8 +5,6 @@ on:
     branches:
       - main
       - master
-    paths-ignore:
-      - 'pigallery2-xmp-sidecar-tags.zip'
     tags:
       - 'v*'
   workflow_dispatch:
@@ -19,20 +17,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
 
       - name: Validate JS & build extension ZIP
         run: npm run build
 
       - name: Upload ZIP artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pigallery2-xmp-sidecar-tags
           path: pigallery2-xmp-sidecar-tags.zip
@@ -50,7 +48,7 @@ jobs:
 
       - name: Attach ZIP to GitHub Release (on tag push)
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: pigallery2-xmp-sidecar-tags.zip
           generate_release_notes: true
