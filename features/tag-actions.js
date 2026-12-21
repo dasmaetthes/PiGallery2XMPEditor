@@ -90,7 +90,8 @@ function parseSubmitPayload(raw) {
 }
 
 async function collectGalleryTaxonomy(extension, session) {
-  const counts = await collectGalleryTaxonomyForSession(extension, session);
+  const { counts, complete, pendingCount } =
+    await collectGalleryTaxonomyForSession(extension, session);
 
   const sorted = Array.from(counts.entries()).sort((a, b) => {
     if (b[1] !== a[1]) return b[1] - a[1];
@@ -109,6 +110,8 @@ async function collectGalleryTaxonomy(extension, session) {
     allTags: sorted.map(([tag]) => tag),
     lastFive: lastFive.slice(0, 5),
     counts: Object.fromEntries(sorted),
+    complete,
+    pendingCount,
   };
 }
 

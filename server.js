@@ -4,8 +4,9 @@ const { registerMetadataHook } = require('./features/metadata-hook');
 const { registerTagActions } = require('./features/tag-actions');
 const { diagnoseImageMount } = require('./features/xmp-sidecar');
 const {
-  clearTaxonomyCaches,
   resetTaxonomyCacheState,
+  startBackgroundTaxonomyWarmup,
+  stopAndFlushTaxonomyCaches,
 } = require('./features/db-sync');
 
 /**
@@ -24,12 +25,13 @@ const init = async (extension) => {
   await diagnoseImageMount(extension);
   registerMetadataHook(extension);
   registerTagActions(extension);
+  startBackgroundTaxonomyWarmup(extension);
 
   extension.Logger.info('XMP Sidecar Tags Extension loaded.');
 };
 
 const cleanUp = async (extension) => {
-  clearTaxonomyCaches();
+  await stopAndFlushTaxonomyCaches();
   extension.Logger.info('Unloading XMP Sidecar Tags Extension.');
 };
 

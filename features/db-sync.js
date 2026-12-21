@@ -2,7 +2,7 @@
 
 const fs = require('fs/promises');
 const path = require('path');
-const { SidecarNamingMode } = require('../config');
+const { SidecarNamingMode, XmpConflictStrategy } = require('../config');
 const {
   dedupeHierarchicalAndFlat,
   extractEmbeddedXmpFromFile,
@@ -13,11 +13,19 @@ const {
 const { reconcileTags } = require('./xmp-sidecar');
 
 const TAXONOMY_PAGE_SIZE = 1000;
-const TAXONOMY_MAX_PAGES = 20;
-const EMBEDDED_BUDGET_PER_REQUEST = 40;
-const EMBEDDED_TIME_BUDGET_MS = 350;
-const EMBEDDED_CONCURRENCY = 6;
-const MAX_CACHE_ENTRIES = 20000;
+const TAXONOMY_MAX_PAGES = 200;
+const EMBEDDED_BUDGET_PER_REQUEST = 300;
+const EMBEDDED_TIME_BUDGET_MS = 1200;
+const EMBEDDED_CONCURRENCY = 8;
+const WARMUP_CONCURRENCY = 4;
+const MAX_CACHE_ENTRIES = 100000;
+const CACHE_SCHEMA_VERSION = 2;
+const CACHE_FILE_PATH = path.join(
+  __dirname,
+  '..',
+  'data',
+  'xmp-taxonomy-cache.json'
+);
 
 const VIDEO_EXTENSIONS = [
   '.mp4',
@@ -44,7 +52,11 @@ const VIDEO_EXTENSIONS = [
 const sidecarCache = new Map();
 const embeddedCache = new Map();
 let disposed = false;
+let diskCacheLoaded = false;
+let diskCacheDirty = false;
+let flushTimer = null;
 let warmupRunning = false;
+let warmupQueuePending = 0;
 
 function isPhotoFilename(name) {
   const lower = String(name || '').toLowerCase();
@@ -78,10 +90,92 @@ function capCache(map) {
   }
 }
 
-function clearTaxonomyCaches() {
+async function loadDiskCacheOnce() {
+  if (diskCacheLoaded) return;
+  diskCacheLoaded = true;
+  try {
+    const raw = await fs.readFile(CACHE_FILE_PATH, 'utf8');
+    const json = JSON.parse(raw);
+    if (!json || json.version !== CACHE_SCHEMA_VERSION) return;
+    if (json.embedded && typeof json.embedded === 'object') {
+      for (const [filePath, entry] of Object.entries(json.embedded)) {
+        if (!entry || typeof entry !== 'object') continue;
+        embeddedCache.set(filePath, {
+          delim: entry.d || '|',
+          fileSize: entry.s ?? null,
+          parsed: {
+            hierarchicalTags: Array.isArray(entry.h) ? entry.h : [],
+            flatTags: Array.isArray(entry.f) ? entry.f : [],
+          },
+        });
+      }
+      capCache(embeddedCache);
+    }
+  } catch {
+    // Cache file may not exist yet on first run
+  }
+}
+
+async function flushDiskCacheNow() {
+  if (!diskCacheDirty) return;
+  diskCacheDirty = false;
+  try {
+    await fs.mkdir(path.dirname(CACHE_FILE_PATH), { recursive: true });
+    const embeddedObj = {};
+    for (const [filePath, entry] of embeddedCache.entries()) {
+      embeddedObj[filePath] = {
+        d: entry.delim,
+        s: entry.fileSize,
+        h: entry.parsed.hierarchicalTags,
+        f: entry.parsed.flatTags,
+      };
+    }
+    const payload = JSON.stringify({
+      version: CACHE_SCHEMA_VERSION,
+      embedded: embeddedObj,
+    });
+    const tmpPath = `${CACHE_FILE_PATH}.tmp.${process.pid}`;
+    await fs.writeFile(tmpPath, payload, 'utf8');
+    await fs.rename(tmpPath, CACHE_FILE_PATH);
+  } catch {
+    // Non-fatal: cache remains in memory if extension folder is read-only
+  }
+}
+
+function scheduleDiskCacheFlush() {
+  diskCacheDirty = true;
+  if (disposed || flushTimer) return;
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    void flushDiskCacheNow();
+  }, 3000);
+  if (flushTimer.unref) flushTimer.unref();
+}
+
+async function stopAndFlushTaxonomyCaches() {
   disposed = true;
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  await flushDiskCacheNow();
   sidecarCache.clear();
   embeddedCache.clear();
+  diskCacheLoaded = false;
+  warmupQueuePending = 0;
+}
+
+function clearTaxonomyCaches() {
+  disposed = true;
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  sidecarCache.clear();
+  embeddedCache.clear();
+  diskCacheLoaded = false;
+  diskCacheDirty = false;
+  warmupQueuePending = 0;
 }
 
 function resetTaxonomyCacheState() {
@@ -90,7 +184,11 @@ function resetTaxonomyCacheState() {
 
 function invalidateMediaTaxonomyCache(absSidecarPath, absImagePath) {
   if (absSidecarPath) sidecarCache.delete(absSidecarPath);
-  if (absImagePath) embeddedCache.delete(absImagePath);
+  if (absImagePath) {
+    if (embeddedCache.delete(absImagePath)) {
+      scheduleDiskCacheFlush();
+    }
+  }
 }
 
 function extractMediaKeywords(media, delimiter) {
@@ -215,8 +313,8 @@ async function readEmbeddedXmpCached(absImagePath, fileSize, delim) {
   }
   const raw = await extractEmbeddedXmpFromFile(
     absImagePath,
-    256 * 1024,
-    128 * 1024
+    512 * 1024,
+    256 * 1024
   );
   const parsed = parseXmpXml(raw, delim);
   const compact = {
@@ -229,6 +327,7 @@ async function readEmbeddedXmpCached(absImagePath, fileSize, delim) {
     parsed: compact,
   });
   capCache(embeddedCache);
+  scheduleDiskCacheFlush();
   return compact;
 }
 
@@ -245,26 +344,243 @@ function splitHierAndFlat(tags, delim) {
 function scheduleBackgroundEmbeddedWarmup(tasks, delim) {
   if (disposed || warmupRunning || tasks.length === 0) return;
   warmupRunning = true;
+  warmupQueuePending = tasks.length;
   setImmediate(async () => {
     try {
       let idx = 0;
+      let scannedSinceFlush = 0;
       const worker = async () => {
         while (!disposed && idx < tasks.length) {
           const task = tasks[idx++];
           try {
             await readEmbeddedXmpCached(task.absImagePath, task.fileSize, delim);
+            scannedSinceFlush++;
+            if (scannedSinceFlush >= 500) {
+              scannedSinceFlush = 0;
+              await flushDiskCacheNow();
+            }
           } catch {
             // Skip unreadable file
+          } finally {
+            warmupQueuePending = Math.max(0, tasks.length - idx);
           }
         }
       };
       await Promise.all(
-        Array.from({ length: Math.min(3, tasks.length) }, () => worker())
+        Array.from(
+          { length: Math.min(WARMUP_CONCURRENCY, tasks.length) },
+          () => worker()
+        )
       );
+      if (!disposed) {
+        await flushDiskCacheNow();
+      }
     } finally {
+      warmupQueuePending = 0;
       warmupRunning = false;
     }
   });
+}
+
+/**
+ * Starts a gentle background warmup of the file-keyed XMP taxonomy cache on
+ * extension startup so large digiKam galleries have their complete hierarchy
+ * ready immediately when a user opens the tag editor.
+ */
+function startBackgroundTaxonomyWarmup(extension) {
+  if (disposed) return;
+  setTimeout(async () => {
+    if (disposed || warmupRunning) return;
+    try {
+      await loadDiskCacheOnce();
+      if (disposed) return;
+      const cfg = extension.config.getConfig();
+      const delim = cfg.hierarchyDelimiter || '|';
+      const readRoot = path.resolve(extension.paths.ImageFolder);
+      const repo = extension.gallery.getMediaRepository(
+        extension.gallery.systemSession()
+      );
+      const taggedTasks = [];
+      const untaggedTasks = [];
+
+      for (let page = 0; page < TAXONOMY_MAX_PAGES; page++) {
+        if (disposed) return;
+        const batch = await repo.find(undefined, {
+          skip: page * TAXONOMY_PAGE_SIZE,
+          take: TAXONOMY_PAGE_SIZE,
+        });
+        if (batch.length === 0) break;
+
+        for (const item of batch) {
+          if (!isPhotoFilename(item.name)) continue;
+          const relDir = normalizeRelativeDir(item.directory);
+          const absReadDir = resolveInsideRoot(readRoot, relDir);
+          if (!absReadDir) continue;
+          const absImagePath = path.join(absReadDir, item.name);
+          const fileSize =
+            item.metadata && typeof item.metadata.fileSize === 'number'
+              ? item.metadata.fileSize
+              : null;
+          const cached = embeddedCache.get(absImagePath);
+          if (
+            cached &&
+            cached.delim === delim &&
+            cached.fileSize === fileSize
+          ) {
+            continue;
+          }
+          const hasKeywords =
+            Array.isArray(item.metadata && item.metadata.keywords) &&
+            item.metadata.keywords.length > 0;
+          if (hasKeywords) {
+            taggedTasks.push({ absImagePath, fileSize });
+          } else {
+            untaggedTasks.push({ absImagePath, fileSize });
+          }
+        }
+
+        if (batch.length < TAXONOMY_PAGE_SIZE) break;
+      }
+
+      const allTasks = [...taggedTasks, ...untaggedTasks];
+      if (allTasks.length > 0 && !disposed) {
+        extension.Logger.info(
+          `XMP taxonomy background warmup queued: ${taggedTasks.length} tagged + ${untaggedTasks.length} other photos.`
+        );
+        scheduleBackgroundEmbeddedWarmup(allTasks, delim);
+      }
+    } catch (err) {
+      extension.Logger.debug('Background XMP taxonomy warmup skipped:', err);
+    }
+  }, 1500).unref?.();
+}
+
+/**
+ * Canonicalizes tag casing across the gallery and folds unambiguous flat tags
+ * (e.g. from IPTC/dc:subject on flat-only or video items) into their matching
+ * hierarchical paths so they do not duplicate or float outside their hierarchy.
+ */
+function reconcileGalleryTaxonomyCounts(rawCounts, delimiter) {
+  // 1. Canonicalize case-insensitive paths, preferring the highest-count spelling
+  const byLowerPath = new Map();
+  for (const [tag, count] of rawCounts.entries()) {
+    const key = tag.toLowerCase();
+    const existing = byLowerPath.get(key);
+    if (!existing) {
+      byLowerPath.set(key, { canonical: tag, bestCount: count, total: count });
+    } else {
+      existing.total += count;
+      if (count > existing.bestCount) {
+        existing.canonical = tag;
+        existing.bestCount = count;
+      }
+    }
+  }
+
+  // Build canonical segment spelling from hierarchical paths so parent nodes share casing
+  const canonicalSegmentByPath = new Map();
+  const hierEntries = [];
+  const flatEntries = [];
+
+  for (const entry of byLowerPath.values()) {
+    if (entry.canonical.includes(delimiter)) {
+      hierEntries.push(entry);
+    } else {
+      flatEntries.push(entry);
+    }
+  }
+
+  // Sort by highest total count first so most common casing wins for shared ancestors
+  hierEntries.sort((a, b) => b.total - a.total);
+
+  const normalizedHierCounts = new Map();
+  for (const entry of hierEntries) {
+    const parts = entry.canonical.split(delimiter);
+    const rebuilt = [];
+    let prefixLower = '';
+    for (const part of parts) {
+      prefixLower = prefixLower
+        ? `${prefixLower}${delimiter}${part.toLowerCase()}`
+        : part.toLowerCase();
+      let seg = canonicalSegmentByPath.get(prefixLower);
+      if (!seg) {
+        seg = part;
+        canonicalSegmentByPath.set(prefixLower, seg);
+      }
+      rebuilt.push(seg);
+    }
+    const finalPath = rebuilt.join(delimiter);
+    normalizedHierCounts.set(
+      finalPath,
+      (normalizedHierCounts.get(finalPath) || 0) + entry.total
+    );
+  }
+
+  // 2. Index every leaf and ancestor path of all hierarchical tags
+  const leafToHierPaths = new Map();
+  const ancestorToHierPaths = new Map();
+  const rootNamesLower = new Map();
+
+  for (const hPath of normalizedHierCounts.keys()) {
+    const parts = hPath.split(delimiter);
+    rootNamesLower.set(parts[0].toLowerCase(), parts[0]);
+
+    const leafLower = parts[parts.length - 1].toLowerCase();
+    if (!leafToHierPaths.has(leafLower)) {
+      leafToHierPaths.set(leafLower, new Set());
+    }
+    leafToHierPaths.get(leafLower).add(hPath);
+
+    for (let i = 1; i < parts.length - 1; i++) {
+      const segLower = parts[i].toLowerCase();
+      const ancestorPath = parts.slice(0, i + 1).join(delimiter);
+      if (!ancestorToHierPaths.has(segLower)) {
+        ancestorToHierPaths.set(segLower, new Set());
+      }
+      ancestorToHierPaths.get(segLower).add(ancestorPath);
+    }
+  }
+
+  // 3. Reconcile flat tags against the known hierarchy
+  const finalCounts = new Map(normalizedHierCounts);
+
+  for (const flat of flatEntries) {
+    const lower = flat.canonical.toLowerCase();
+
+    // Exact match to a root node name: merge into that root node's canonical casing
+    if (rootNamesLower.has(lower)) {
+      const canonicalRoot = rootNamesLower.get(lower);
+      finalCounts.set(
+        canonicalRoot,
+        (finalCounts.get(canonicalRoot) || 0) + flat.total
+      );
+      continue;
+    }
+
+    // Unique leaf match (e.g. flat "Dasha" when only "Personen|Familie|Dasha" exists)
+    const leafMatches = leafToHierPaths.get(lower);
+    if (leafMatches && leafMatches.size === 1) {
+      const target = Array.from(leafMatches)[0];
+      finalCounts.set(target, (finalCounts.get(target) || 0) + flat.total);
+      continue;
+    }
+
+    // Unique non-root ancestor match (e.g. flat "Familie" when only "Personen|Familie" exists)
+    const ancMatches = ancestorToHierPaths.get(lower);
+    if (ancMatches && ancMatches.size === 1) {
+      const target = Array.from(ancMatches)[0];
+      finalCounts.set(target, (finalCounts.get(target) || 0) + flat.total);
+      continue;
+    }
+
+    // Otherwise keep as standalone top-level tag (never guess when ambiguous)
+    finalCounts.set(
+      flat.canonical,
+      (finalCounts.get(flat.canonical) || 0) + flat.total
+    );
+  }
+
+  return finalCounts;
 }
 
 /**
@@ -272,11 +588,14 @@ function scheduleBackgroundEmbeddedWarmup(tasks, delim) {
  * requesting user's session (respecting allow/block lists and sharing projections).
  *
  * Reads .xmp sidecars on disk (via per-directory readdir + mtime cache) and
- * embedded hierarchical XMP packets so existing gallery tags reflect their full
- * Lightroom/digiKam hierarchy even before PiGallery2 re-indexes folders.
+ * embedded hierarchical XMP packets (with fast JPEG APP1/ExtendedXMP marker
+ * reading and persistent cache) so existing digiKam/Lightroom hierarchies are
+ * accurately represented for the entire gallery.
  */
 async function collectGalleryTaxonomyForSession(extension, session) {
-  const counts = new Map();
+  await loadDiskCacheOnce();
+
+  const rawCounts = new Map();
   const cfg = extension.config.getConfig();
   const delim = cfg.hierarchyDelimiter || '|';
   const readRoot = path.resolve(extension.paths.ImageFolder);
@@ -286,7 +605,8 @@ async function collectGalleryTaxonomyForSession(extension, session) {
       : readRoot;
 
   const requestDirCache = new Map();
-  const pendingEmbedded = [];
+  const pendingTagged = [];
+  const pendingUntagged = [];
   const itemsToResolve = [];
 
   try {
@@ -301,7 +621,13 @@ async function collectGalleryTaxonomyForSession(extension, session) {
       for (const item of batch) {
         const dbKeywords = extractMediaKeywords(item, delim);
         if (!isPhotoFilename(item.name)) {
-          itemsToResolve.push({ item, dbKeywords, sidecar: null, absImagePath: null });
+          itemsToResolve.push({
+            item,
+            dbKeywords,
+            sidecar: null,
+            absImagePath: null,
+            embedded: null,
+          });
           continue;
         }
 
@@ -312,7 +638,10 @@ async function collectGalleryTaxonomyForSession(extension, session) {
 
         let sidecar = null;
         if (absSidecarDir) {
-          const xmpLookup = await readDirEntryLookup(absSidecarDir, requestDirCache);
+          const xmpLookup = await readDirEntryLookup(
+            absSidecarDir,
+            requestDirCache
+          );
           const sidecarName = findMatchingSidecarName(
             item.name,
             xmpLookup,
@@ -336,7 +665,10 @@ async function collectGalleryTaxonomyForSession(extension, session) {
           absReadDir &&
           absReadDir !== absSidecarDir
         ) {
-          const xmpLookup = await readDirEntryLookup(absReadDir, requestDirCache);
+          const xmpLookup = await readDirEntryLookup(
+            absReadDir,
+            requestDirCache
+          );
           const sidecarName = findMatchingSidecarName(
             item.name,
             xmpLookup,
@@ -366,7 +698,14 @@ async function collectGalleryTaxonomyForSession(extension, session) {
           embedded: null,
         };
 
-        if (absImagePath && (!sidecar || !sidecar.hasKeywordSection)) {
+        const sidecarFullyAuthoritative =
+          sidecar &&
+          sidecar.hasKeywordSection &&
+          (sidecar.authoritativeKeywords ||
+            cfg.conflictStrategy === XmpConflictStrategy.SidecarWins) &&
+          sidecar.hierarchicalTags.length > 0;
+
+        if (absImagePath && !sidecarFullyAuthoritative) {
           const cachedEmb = embeddedCache.get(absImagePath);
           if (
             cachedEmb &&
@@ -374,8 +713,10 @@ async function collectGalleryTaxonomyForSession(extension, session) {
             cachedEmb.fileSize === entry.fileSize
           ) {
             entry.embedded = cachedEmb.parsed;
-          } else if (dbKeywords.some((k) => !k.includes(delim))) {
-            pendingEmbedded.push(entry);
+          } else if (dbKeywords.length > 0) {
+            pendingTagged.push(entry);
+          } else if (!sidecar) {
+            pendingUntagged.push(entry);
           }
         }
 
@@ -388,14 +729,17 @@ async function collectGalleryTaxonomyForSession(extension, session) {
     extension.Logger.warn('Taxonomy lookup failed:', err);
   }
 
-  if (pendingEmbedded.length > 0) {
+  const pendingAll = [...pendingTagged, ...pendingUntagged];
+  let remainingPending = pendingAll.length;
+
+  if (pendingAll.length > 0) {
     const startMs = Date.now();
     let idx = 0;
-    const limit = Math.min(pendingEmbedded.length, EMBEDDED_BUDGET_PER_REQUEST);
+    const limit = Math.min(pendingAll.length, EMBEDDED_BUDGET_PER_REQUEST);
 
     const worker = async () => {
       while (idx < limit && Date.now() - startMs < EMBEDDED_TIME_BUDGET_MS) {
-        const entry = pendingEmbedded[idx++];
+        const entry = pendingAll[idx++];
         try {
           entry.embedded = await readEmbeddedXmpCached(
             entry.absImagePath,
@@ -409,12 +753,15 @@ async function collectGalleryTaxonomyForSession(extension, session) {
     };
 
     await Promise.all(
-      Array.from({ length: Math.min(EMBEDDED_CONCURRENCY, limit) }, () => worker())
+      Array.from({ length: Math.min(EMBEDDED_CONCURRENCY, limit) }, () =>
+        worker()
+      )
     );
 
-    if (idx < pendingEmbedded.length) {
+    remainingPending = Math.max(0, pendingAll.length - idx);
+    if (idx < pendingAll.length) {
       scheduleBackgroundEmbeddedWarmup(
-        pendingEmbedded
+        pendingAll
           .slice(idx)
           .map((e) => ({ absImagePath: e.absImagePath, fileSize: e.fileSize })),
         delim
@@ -444,11 +791,18 @@ async function collectGalleryTaxonomyForSession(extension, session) {
     }
 
     for (const tag of resolvedTags) {
-      counts.set(tag, (counts.get(tag) || 0) + 1);
+      rawCounts.set(tag, (rawCounts.get(tag) || 0) + 1);
     }
   }
 
-  return counts;
+  const counts = reconcileGalleryTaxonomyCounts(rawCounts, delim);
+  const pendingCount = Math.max(remainingPending, warmupQueuePending);
+
+  return {
+    counts,
+    complete: pendingCount === 0,
+    pendingCount,
+  };
 }
 
 module.exports = {
@@ -456,6 +810,9 @@ module.exports = {
   extractMediaRating,
   syncMediaMetadataToDb,
   collectGalleryTaxonomyForSession,
+  reconcileGalleryTaxonomyCounts,
+  startBackgroundTaxonomyWarmup,
+  stopAndFlushTaxonomyCaches,
   clearTaxonomyCaches,
   resetTaxonomyCacheState,
   invalidateMediaTaxonomyCache,

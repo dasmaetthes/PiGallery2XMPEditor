@@ -35,6 +35,7 @@ const I18N = {
         addButton: 'Hinzufügen',
         cancel: 'Abbrechen',
         tagsCount: (n) => `${n} Tags`,
+        tagsCountScanning: (n) => `${n} Tags (lädt…)`,
         save: 'Speichern',
         saving: 'Speichere…',
         savedToast: 'Sidecar & PiGallery2-DB gespeichert',
@@ -63,6 +64,7 @@ const I18N = {
         addButton: 'Add',
         cancel: 'Cancel',
         tagsCount: (n) => `${n} tags`,
+        tagsCountScanning: (n) => `${n} tags (scanning…)`,
         save: 'Save',
         saving: 'Saving…',
         savedToast: 'Sidecar & PiGallery2 DB saved',
@@ -117,32 +119,44 @@ function saveLocalLastFive(tags) {
     }
 }
 function buildTree(allTags, activeTags, counts, delimiter = '|') {
-    const activeSet = new Set(activeTags);
+    const activeLowerSet = new Set(activeTags.map((t) => t.toLowerCase()));
     const map = new Map();
+    const countsByLower = new Map();
+    for (const [k, v] of Object.entries(counts || {})) {
+        const lower = k.toLowerCase();
+        countsByLower.set(lower, (countsByLower.get(lower) || 0) + Number(v || 0));
+    }
     const ensure = (fullPath) => {
-        const existing = map.get(fullPath);
-        if (existing)
+        const key = fullPath.toLowerCase();
+        const existing = map.get(key);
+        if (existing) {
+            if (activeLowerSet.has(key))
+                existing.checked = true;
             return existing;
+        }
         const parts = fullPath.split(delimiter);
+        const parent = parts.length > 1
+            ? ensure(parts.slice(0, -1).join(delimiter))
+            : null;
+        const canonicalFullPath = parent
+            ? `${parent.fullPath}${delimiter}${parts[parts.length - 1]}`
+            : parts[0];
         const node = {
             name: parts[parts.length - 1],
-            fullPath,
+            fullPath: canonicalFullPath,
             depth: parts.length - 1,
-            checked: activeSet.has(fullPath),
+            checked: activeLowerSet.has(key),
             hasSelectedDescendant: false,
-            count: counts[fullPath] ?? 0,
+            count: countsByLower.get(key) ?? 0,
             children: [],
         };
-        map.set(fullPath, node);
-        if (parts.length > 1) {
-            const parent = ensure(parts.slice(0, -1).join(delimiter));
-            if (!parent.children.some((c) => c.fullPath === fullPath)) {
-                parent.children.push(node);
-            }
+        map.set(key, node);
+        if (parent && !parent.children.some((c) => c.fullPath.toLowerCase() === key)) {
+            parent.children.push(node);
         }
         return node;
     };
-    for (const tag of new Set([...allTags, ...activeTags])) {
+    for (const tag of [...allTags, ...activeTags]) {
         if (tag)
             ensure(tag);
     }
@@ -937,6 +951,9 @@ export default class XmpSidecarTagEditor {
     rating = 0;
     delimiter = '|';
     taxonomy = { allTags: [], lastFive: [], counts: {} };
+    taxonomyScanning = false;
+    taxonomyPollTimer = null;
+    destroyed = false;
     lastFive = loadLocalLastFive();
     accordionOpen = false;
     expanded = new Set();
@@ -953,9 +970,81 @@ export default class XmpSidecarTagEditor {
             .map((t) => normalizeClientTag(t, this.delimiter))
             .filter(Boolean)));
     }
+    applyTaxonomyResponse(taxRes, isInitial) {
+        const nextDelim = taxRes?.delimiter;
+        if (typeof nextDelim === 'string' && nextDelim.length > 0 && isInitial) {
+            this.delimiter = nextDelim;
+        }
+        const normalizedCounts = {};
+        if (taxRes?.counts && typeof taxRes.counts === 'object') {
+            for (const [rawTag, count] of Object.entries(taxRes.counts)) {
+                const norm = normalizeClientTag(rawTag, this.delimiter);
+                if (!norm)
+                    continue;
+                normalizedCounts[norm] = (normalizedCounts[norm] || 0) + Number(count || 0);
+            }
+        }
+        const nextAllTags = this.normalizeTagList([
+            ...(Array.isArray(taxRes?.allTags) ? taxRes.allTags : []),
+            ...this.newlyAdded,
+        ]);
+        const nextLastFive = this.normalizeTagList(taxRes?.lastFive);
+        this.taxonomy = {
+            allTags: nextAllTags,
+            lastFive: nextLastFive,
+            counts: normalizedCounts,
+        };
+        this.taxonomyScanning = taxRes?.complete === false;
+        const mergedLast5 = this.normalizeTagList(this.lastFive);
+        for (const t of this.taxonomy.lastFive) {
+            if (mergedLast5.length >= 5)
+                break;
+            if (!mergedLast5.includes(t))
+                mergedLast5.push(t);
+        }
+        this.lastFive = mergedLast5.slice(0, 5);
+        if (isInitial) {
+            for (const tag of this.taxonomy.allTags) {
+                const root = tag.split(this.delimiter)[0];
+                if (root)
+                    this.expanded.add(root);
+            }
+            for (const tag of this.tags) {
+                this.expandAncestors(tag);
+            }
+        }
+    }
+    scheduleTaxonomyPoll() {
+        if (this.destroyed || !this.taxonomyScanning || this.taxonomyPollTimer) {
+            return;
+        }
+        this.taxonomyPollTimer = setTimeout(async () => {
+            this.taxonomyPollTimer = null;
+            if (this.destroyed)
+                return;
+            try {
+                const taxRes = await this.ctx.api.getJson('/xmp/taxonomy');
+                if (this.destroyed)
+                    return;
+                this.applyTaxonomyResponse(taxRes, false);
+                this.renderSuggestions();
+                this.renderLastFive();
+                this.renderTreeSection();
+                if (this.taxonomyScanning) {
+                    this.scheduleTaxonomyPoll();
+                }
+            }
+            catch {
+                this.taxonomyScanning = false;
+                if (!this.destroyed)
+                    this.renderTreeSection();
+            }
+        }, 2000);
+    }
     async onInit(context, ui) {
         this.ctx = context;
         this.ui = ui;
+        this.destroyed = false;
         this.media = ui.items[0] ?? null;
         this.lang = resolveLang(context.locale);
         this.syncTheme();
@@ -987,8 +1076,10 @@ export default class XmpSidecarTagEditor {
                 : Promise.resolve(null),
             context.api
                 .getJson('/xmp/taxonomy')
-                .catch(() => ({ allTags: [], lastFive: [], counts: {} })),
+                .catch(() => ({ allTags: [], lastFive: [], counts: {}, complete: true })),
         ]);
+        if (this.destroyed)
+            return;
         const nextDelim = photoRes?.delimiter || taxRes?.delimiter || this.delimiter;
         if (typeof nextDelim === 'string' && nextDelim.length > 0) {
             this.delimiter = nextDelim;
@@ -1002,39 +1093,18 @@ export default class XmpSidecarTagEditor {
         if (typeof photoRes?.rating === 'number') {
             this.rating = Math.max(0, Math.min(5, Math.round(photoRes.rating)));
         }
-        const normalizedCounts = {};
-        if (taxRes?.counts && typeof taxRes.counts === 'object') {
-            for (const [rawTag, count] of Object.entries(taxRes.counts)) {
-                const norm = normalizeClientTag(rawTag, this.delimiter);
-                if (!norm)
-                    continue;
-                normalizedCounts[norm] = (normalizedCounts[norm] || 0) + Number(count || 0);
-            }
-        }
-        this.taxonomy = {
-            allTags: this.normalizeTagList(taxRes?.allTags),
-            lastFive: this.normalizeTagList(taxRes?.lastFive),
-            counts: normalizedCounts,
-        };
-        const mergedLast5 = this.normalizeTagList(this.lastFive);
-        for (const t of this.taxonomy.lastFive) {
-            if (mergedLast5.length >= 5)
-                break;
-            if (!mergedLast5.includes(t))
-                mergedLast5.push(t);
-        }
-        this.lastFive = mergedLast5.slice(0, 5);
-        for (const tag of this.taxonomy.allTags) {
-            const root = tag.split(this.delimiter)[0];
-            if (root)
-                this.expanded.add(root);
-        }
-        for (const tag of this.tags) {
-            this.expandAncestors(tag);
-        }
+        this.applyTaxonomyResponse(taxRes, true);
         this.renderAll();
+        if (this.taxonomyScanning) {
+            this.scheduleTaxonomyPoll();
+        }
     }
     onDestroy() {
+        this.destroyed = true;
+        if (this.taxonomyPollTimer) {
+            clearTimeout(this.taxonomyPollTimer);
+            this.taxonomyPollTimer = null;
+        }
         this.themeObserver?.disconnect();
         this.themeObserver = null;
     }
@@ -1297,7 +1367,9 @@ export default class XmpSidecarTagEditor {
     renderTreeSection() {
         const t = I18N[this.lang];
         this.q('#accordion-label').textContent = `${this.accordionOpen ? '▾' : '▸'} ${t.treeTitle}`;
-        this.q('#accordion-count').textContent = t.tagsCount(this.taxonomy.allTags.length);
+        this.q('#accordion-count').textContent = this.taxonomyScanning
+            ? t.tagsCountScanning(this.taxonomy.allTags.length)
+            : t.tagsCount(this.taxonomy.allTags.length);
         const wrap = this.q('#tree-wrap');
         wrap.hidden = !this.accordionOpen;
         if (!this.accordionOpen)
