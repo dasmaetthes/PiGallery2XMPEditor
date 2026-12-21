@@ -959,15 +959,18 @@ async function writePhotoSidecarXmp(
   config,
   extraEmbeddedKeywords = [],
   rating = undefined,
-  extraEmbeddedRating = undefined
+  extraEmbeddedRating = undefined,
+  preloadedCurrent = null
 ) {
-  const current = await readPhotoXmp(
-    imageFolder,
-    relativeMediaPath,
-    config,
-    extraEmbeddedKeywords,
-    extraEmbeddedRating
-  );
+  const current =
+    preloadedCurrent ||
+    (await readPhotoXmp(
+      imageFolder,
+      relativeMediaPath,
+      config,
+      extraEmbeddedKeywords,
+      extraEmbeddedRating
+    ));
   const xml = buildXmpSidecarXml(tags, current, config, rating);
   await writeSidecarNasSafe(current.sidecarPath, xml);
 
