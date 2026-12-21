@@ -1,6 +1,6 @@
 # PiGallery2XMPEditor
 
-A zero-dependency PiGallery2 v4.0 extension for editing photo tags and star ratings directly in the gallery using non-destructive `.xmp` sidecar files. Original image files are never modified, changes sync immediately to the PiGallery2 database, and written sidecars stay compatible with digiKam, Lightroom, Darktable, and Windows while preserving existing XMP data.
+A zero-dependency PiGallery2 v4.0 extension for editing photo tags and star ratings directly in the gallery using non-destructive `.xmp` sidecar files. Original image files are never modified, changes sync immediately to the PiGallery2 database, and written sidecars stay compatible with digiKam, Lightroom and Darktable while preserving existing XMP data.
 
 ## Installation
 
