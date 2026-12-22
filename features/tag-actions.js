@@ -22,6 +22,7 @@ const {
   syncMediaMetadataToDb,
   updateTaxonomyCacheOnSave,
 } = require('./db-sync');
+const { getLocalizedMap, getMessagesForLocale } = require('./xliff-i18n');
 
 const VIDEO_EXTENSIONS = [
   '.mp4',
@@ -679,6 +680,17 @@ const registerTagActions = (extension, options = {}) => {
       collectGalleryTaxonomy(extension, session, query)
   );
 
+  // Return resolved XLIFF 1.2 translation catalog (translate/messages.<locale>.xlf)
+  extension.RESTApi.get.jsonResponse(
+    ['/xmp/i18n'],
+    minRole,
+    async ({ query }) => {
+      const requestedLocale =
+        query && typeof query.locale === 'string' ? query.locale : 'en';
+      return getMessagesForLocale(requestedLocale);
+    }
+  );
+
   // Return known people (projection-safe) for face autocomplete in web & Android clients.
   extension.RESTApi.get.jsonResponse(
     ['/xmp/people'],
@@ -1303,6 +1315,13 @@ const registerTagActions = (extension, options = {}) => {
     },
   });
 
+  if (
+    extension.ui &&
+    typeof extension.ui.addClientAssets === 'function'
+  ) {
+    extension.ui.addClientAssets('translate', { minRole });
+  }
+
   // Dedicated PiGallery2 navigation page for confirming newly recognized & unknown faces.
   // Registered unconditionally so it stays discoverable without requiring an extension reload.
   if (
@@ -1317,7 +1336,7 @@ const registerTagActions = (extension, options = {}) => {
       id: 'face-review',
       element: faceReviewPageElement,
       navLink: {
-        name: { en: 'Face Review', de: 'Gesichter prüfen' },
+        name: getLocalizedMap('page.faceReview', 'Face Review'),
         svgIcon: FACE_REVIEW_ICON_SVG,
       },
       when: { minRole },

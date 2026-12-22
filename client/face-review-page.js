@@ -11,103 +11,106 @@
  * - Confirm-first: only writes standard MWG-RS XMP sidecars & syncs DB on explicit action
  * - Strictly DOM/textContent rendering (zero innerHTML with user data)
  */
-const I18N = {
-    de: {
-        title: 'Gesichter prüfen',
-        subtitle: (matched, unknown) => {
-            const parts = [];
-            if (matched > 0)
-                parts.push(`${matched} bekannte ${matched === 1 ? 'Vorschlag' : 'Vorschläge'}`);
-            if (unknown > 0)
-                parts.push(`${unknown} ${unknown === 1 ? 'unbekanntes Gesicht' : 'unbekannte Gesichter'}`);
-            return parts.length > 0 ? parts.join(' · ') : 'Alles geprüft';
-        },
-        openPersonsBtn: 'Zu Personen',
-        refreshBtn: 'Aktualisieren',
-        loading: 'Lade offene Gesichter…',
-        disabledTitle: 'Gesichtserkennung ist deaktiviert',
-        disabledHint: 'Aktiviere „Enable face recognition“ unter Einstellungen → Erweiterungen → PiGallery2XMPEditor und starte dann den Job „Scan and Learn Faces“.',
-        emptyTitle: 'Keine offenen Gesichter zur Bestätigung',
-        emptyHint: 'Alle erkannten Gesichter wurden geprüft. Starte den Job „Scan and Learn Faces“ unter Einstellungen → Jobs, um neue Fotos zu scannen.',
-        sectionKnown: (n) => `Bekannte Personen mit neuen Fotos (${n})`,
-        sectionUnknown: (n) => `Neue unbekannte Gesichter (${n})`,
-        waitingPhotos: (n) => `${n} neue${n === 1 ? 's Foto wartet' : ' Fotos warten'} auf Bestätigung`,
-        confirmedTotal: (n) => `${n} bereits bestätigt`,
-        clusterTitle: (idx) => `Unbekannte Person #${idx}`,
-        clusterCount: (n) => `${n} ähnliche Fotos`,
-        singlesTitle: 'Einzelne unbekannte Gesichter',
-        singlesCount: (n) => `${n} ${n === 1 ? 'Gesicht' : 'Gesichter'} ohne Zuordnung`,
-        backBtn: '← Übersicht',
-        confirmAllPerson: (n, name) => `Alle ${n} als „${name}“ bestätigen`,
-        confirmOne: '✓ Bestätigen',
-        otherPerson: 'Andere Person',
-        dismissOne: 'Verwerfen',
-        assignBtn: 'Zuweisen',
-        personPlaceholder: 'Person eingeben oder auswählen…',
-        createNewPerson: (name) => `+ Neue Person: „${name}“`,
-        clusterAssignBtn: (n) => `Ausgewählte (${n}) zuweisen & bestätigen`,
-        clusterDismissAll: 'Alle verwerfen',
-        showFullPhoto: 'Ganzes Foto',
-        showFaceCrop: 'Gesicht',
-        toastConfirmed: (n, name) => n === 1
-            ? `1 Gesicht als „${name}“ gespeichert`
-            : `${n} Gesichter als „${name}“ gespeichert`,
-        toastDismissed: (n) => n === 1 ? '1 Vorschlag verworfen' : `${n} Vorschläge verworfen`,
-        toastError: 'Aktion fehlgeschlagen',
-        selectFaceAria: 'Für Sammelaktion auswählen',
-    },
-    en: {
-        title: 'Face Review',
-        subtitle: (matched, unknown) => {
-            const parts = [];
-            if (matched > 0)
-                parts.push(`${matched} known ${matched === 1 ? 'suggestion' : 'suggestions'}`);
-            if (unknown > 0)
-                parts.push(`${unknown} unknown ${unknown === 1 ? 'face' : 'faces'}`);
-            return parts.length > 0 ? parts.join(' · ') : 'All caught up';
-        },
-        openPersonsBtn: 'Open Faces',
-        refreshBtn: 'Refresh',
-        loading: 'Loading pending faces…',
-        disabledTitle: 'Face recognition is disabled',
-        disabledHint: 'Turn on "Enable face recognition" under Settings → Extensions → PiGallery2XMPEditor, save settings, and run the "Scan and Learn Faces" job.',
-        emptyTitle: 'No faces waiting for confirmation',
-        emptyHint: 'All detected faces have been reviewed. Run the "Scan and Learn Faces" job under Settings → Jobs to scan new photos.',
-        sectionKnown: (n) => `Known people waiting for confirmation (${n})`,
-        sectionUnknown: (n) => `New unknown faces (${n})`,
-        waitingPhotos: (n) => `${n} new ${n === 1 ? 'photo waiting' : 'photos waiting'}`,
-        confirmedTotal: (n) => `${n} confirmed`,
-        clusterTitle: (idx) => `Unknown person #${idx}`,
-        clusterCount: (n) => `${n} similar photos`,
-        singlesTitle: 'Individual unknown faces',
-        singlesCount: (n) => `${n} unassigned ${n === 1 ? 'face' : 'faces'}`,
-        backBtn: '← Overview',
-        confirmAllPerson: (n, name) => `Confirm all ${n} as "${name}"`,
-        confirmOne: '✓ Confirm',
-        otherPerson: 'Other person',
-        dismissOne: 'Dismiss',
-        assignBtn: 'Assign',
-        personPlaceholder: 'Type or pick a person…',
-        createNewPerson: (name) => `+ New person: "${name}"`,
-        clusterAssignBtn: (n) => `Assign & confirm selected (${n})`,
-        clusterDismissAll: 'Dismiss all',
-        showFullPhoto: 'Full photo',
-        showFaceCrop: 'Face crop',
-        toastConfirmed: (n, name) => n === 1
-            ? `Saved 1 face as "${name}"`
-            : `Saved ${n} faces as "${name}"`,
-        toastDismissed: (n) => n === 1 ? 'Dismissed 1 suggestion' : `Dismissed ${n} suggestions`,
-        toastError: 'Action failed',
-        selectFaceAria: 'Select for batch action',
-    },
+/**
+ * Default English fallback messages (matches translate/messages.en.xlf).
+ * At runtime, PiGallery2XMPEditor loads `translate/messages.<locale>.xlf`
+ * via `/xmp/i18n?locale=<locale>` (and caches it per locale in localStorage),
+ * using the exact same XLIFF 1.2 format as PiGallery2 (`messages.<lang>.xlf`).
+ */
+const DEFAULT_MESSAGES = {
+    'faceReview.title': 'Face Review',
+    'faceReview.knownSuggestion.one': '{count} known suggestion',
+    'faceReview.knownSuggestion.other': '{count} known suggestions',
+    'faceReview.unknownFace.one': '{count} unknown face',
+    'faceReview.unknownFace.other': '{count} unknown faces',
+    'faceReview.allCaughtUp': 'All caught up',
+    'faceReview.openPersonsBtn': 'Open Faces',
+    'faceReview.refreshBtn': 'Refresh',
+    'faceReview.loading': 'Loading pending faces…',
+    'faceReview.disabledTitle': 'Face recognition is disabled',
+    'faceReview.disabledHint': 'Turn on "Enable face recognition" under Settings → Extensions → PiGallery2XMPEditor, save settings, and run the "Scan and Learn Faces" job.',
+    'faceReview.emptyTitle': 'No faces waiting for confirmation',
+    'faceReview.emptyHint': 'All detected faces have been reviewed. Run the "Scan and Learn Faces" job under Settings → Jobs to scan new photos.',
+    'faceReview.sectionKnown': 'Known people waiting for confirmation ({count})',
+    'faceReview.sectionUnknown': 'New unknown faces ({count})',
+    'faceReview.waitingPhotos.one': '{count} new photo waiting',
+    'faceReview.waitingPhotos.other': '{count} new photos waiting',
+    'faceReview.confirmedTotal': '{count} confirmed',
+    'faceReview.clusterTitle': 'Unknown person #{index}',
+    'faceReview.clusterCount': '{count} similar photos',
+    'faceReview.singlesTitle': 'Individual unknown faces',
+    'faceReview.singlesCount.one': '{count} unassigned face',
+    'faceReview.singlesCount.other': '{count} unassigned faces',
+    'faceReview.backBtn': '← Overview',
+    'faceReview.confirmAllPerson': 'Confirm all {count} as "{name}"',
+    'faceReview.confirmOne': '✓ Confirm',
+    'faceReview.otherPerson': 'Other person',
+    'faceReview.dismissOne': 'Dismiss',
+    'faceReview.assignBtn': 'Assign',
+    'faceReview.personPlaceholder': 'Type or pick a person…',
+    'faceReview.createNewPerson': '+ New person: "{name}"',
+    'faceReview.clusterAssignBtn': 'Assign & confirm selected ({count})',
+    'faceReview.clusterDismissAll': 'Dismiss all',
+    'faceReview.showFullPhoto': 'Full photo',
+    'faceReview.showFaceCrop': 'Face crop',
+    'faceReview.toastConfirmed.one': 'Saved 1 face as "{name}"',
+    'faceReview.toastConfirmed.other': 'Saved {count} faces as "{name}"',
+    'faceReview.toastDismissed.one': 'Dismissed 1 suggestion',
+    'faceReview.toastDismissed.other': 'Dismissed {count} suggestions',
+    'faceReview.toastError': 'Action failed',
+    'faceReview.selectFaceAria': 'Select for batch action',
 };
 
-function resolveLang(ctxLocale) {
-    const raw = (ctxLocale ||
-        document.documentElement.lang ||
-        navigator.language ||
-        'en').toLowerCase();
-    return raw.startsWith('de') ? 'de' : 'en';
+const I18N_CACHE_PREFIX = 'pg2_xmp_i18n_v1_';
+const memoryCatalogCache = new Map();
+
+function resolveLocale(ctxLocale) {
+    return String(
+        ctxLocale ||
+            document.documentElement.lang ||
+            navigator.language ||
+            'en'
+    )
+        .trim()
+        .toLowerCase();
+}
+
+function readCachedCatalog(locale) {
+    if (memoryCatalogCache.has(locale)) {
+        return memoryCatalogCache.get(locale);
+    }
+    try {
+        const raw = localStorage.getItem(I18N_CACHE_PREFIX + locale);
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object') {
+                memoryCatalogCache.set(locale, parsed);
+                return parsed;
+            }
+        }
+    }
+    catch {
+        // Ignore restricted storage
+    }
+    return null;
+}
+
+function writeCachedCatalog(locale, messages) {
+    memoryCatalogCache.set(locale, messages);
+    try {
+        localStorage.setItem(I18N_CACHE_PREFIX + locale, JSON.stringify(messages));
+    }
+    catch {
+        // Ignore restricted storage
+    }
+}
+
+function formatMessage(template, vars) {
+    if (!vars)
+        return template;
+    return String(template).replace(/\{(\w+)\}/g, (_, k) =>
+        Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : `{${k}}`
+    );
 }
 
 function detectThemeMode() {
@@ -546,8 +549,13 @@ const STYLES = `
 
 .autocomplete-wrap {
   position: relative;
+  flex: 1 1 120px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cluster-assign-bar .autocomplete-wrap {
   flex: 1 1 220px;
-  min-width: 180px;
 }
 
 .form-control {
@@ -610,13 +618,15 @@ const STYLES = `
 
 .review-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(265px, 100%), 1fr));
   gap: 0.9rem;
 }
 
 .face-card {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
   background: var(--pg-surface);
   border: 1px solid var(--pg-border);
   border-radius: var(--pg-item-radius);
@@ -715,6 +725,7 @@ const STYLES = `
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
+  min-width: 0;
   padding: 0.65rem 0.75rem 0.75rem;
 }
 
@@ -746,16 +757,26 @@ const STYLES = `
   display: flex;
   flex-wrap: wrap;
   gap: 0.35rem;
+  min-width: 0;
 }
 
 .card-actions .btn {
   flex: 1 1 auto;
+  min-width: 0;
 }
 
 .inline-assign {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.35rem;
-  align-items: flex-start;
+  align-items: stretch;
+  min-width: 0;
+  width: 100%;
+}
+
+.inline-assign .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 `;
 
@@ -782,7 +803,8 @@ export default class FaceReviewPage {
     styles = STYLES;
     ctx;
     env;
-    lang = 'en';
+    locale = 'en';
+    messages = { ...DEFAULT_MESSAGES };
     themeObserver = null;
     destroyed = false;
     loading = true;
@@ -794,11 +816,59 @@ export default class FaceReviewPage {
     fullPhotoIds = new Set();
     reassignOpenIds = new Set();
 
+    tr(key, vars) {
+        const tmpl = this.messages[key] ?? DEFAULT_MESSAGES[key] ?? key;
+        return formatMessage(tmpl, vars);
+    }
+
+    trCount(baseKey, count, vars) {
+        const suffix = count === 1 ? '.one' : '.other';
+        return this.tr(baseKey + suffix, { count, ...(vars || {}) });
+    }
+
+    formatSubtitle(matched, unknown) {
+        const parts = [];
+        if (matched > 0) {
+            parts.push(this.trCount('faceReview.knownSuggestion', matched));
+        }
+        if (unknown > 0) {
+            parts.push(this.trCount('faceReview.unknownFace', unknown));
+        }
+        return parts.length > 0 ? parts.join(' · ') : this.tr('faceReview.allCaughtUp');
+    }
+
+    renderHeaderLabels() {
+        this.q('#page-title').textContent = this.tr('faceReview.title');
+        this.q('#open-persons-btn').textContent = this.tr('faceReview.openPersonsBtn');
+        this.q('#refresh-btn').textContent = this.tr('faceReview.refreshBtn');
+    }
+
+    async loadLocaleCatalog() {
+        try {
+            const res = await this.ctx.api.getJson('/xmp/i18n', {
+                locale: this.locale,
+            });
+            if (this.destroyed || !res || typeof res.messages !== 'object')
+                return;
+            this.messages = { ...DEFAULT_MESSAGES, ...res.messages };
+            writeCachedCatalog(this.locale, this.messages);
+            this.renderHeaderLabels();
+            this.render();
+        }
+        catch {
+            // Keep default/cached messages on transient network errors
+        }
+    }
+
     onInit(context, env) {
         this.ctx = context;
         this.env = env;
         this.destroyed = false;
-        this.lang = resolveLang(context.locale);
+        this.locale = resolveLocale(context.locale);
+        const cached = readCachedCatalog(this.locale);
+        if (cached) {
+            this.messages = { ...DEFAULT_MESSAGES, ...cached };
+        }
         this.syncTheme();
         this.themeObserver = new MutationObserver(() => this.syncTheme());
         this.themeObserver.observe(document.documentElement, {
@@ -806,10 +876,7 @@ export default class FaceReviewPage {
             attributeFilter: ['data-bs-theme'],
         });
 
-        const t = I18N[this.lang];
-        this.q('#page-title').textContent = t.title;
-        this.q('#open-persons-btn').textContent = t.openPersonsBtn;
-        this.q('#refresh-btn').textContent = t.refreshBtn;
+        this.renderHeaderLabels();
 
         this.q('#open-persons-btn').addEventListener('click', () => {
             void this.ctx.navigate('/faces');
@@ -818,6 +885,7 @@ export default class FaceReviewPage {
             void this.loadReviewData();
         });
 
+        void this.loadLocaleCatalog();
         void this.loadReviewData();
     }
 
@@ -891,7 +959,7 @@ export default class FaceReviewPage {
         }
         catch (err) {
             if (!this.destroyed) {
-                this.ctx.toast.error(err?.message || I18N[this.lang].toastError);
+                this.ctx.toast.error(err?.message || this.tr('faceReview.toastError'));
             }
         }
         finally {
@@ -905,7 +973,6 @@ export default class FaceReviewPage {
     async submitDecisions(decisions, toastName = null) {
         if (this.busy || !Array.isArray(decisions) || decisions.length === 0)
             return;
-        const t = I18N[this.lang];
         this.busy = true;
         this.render();
         try {
@@ -915,10 +982,14 @@ export default class FaceReviewPage {
             if (this.destroyed)
                 return;
             if (res.confirmed > 0 && toastName) {
-                this.ctx.toast.success(t.toastConfirmed(res.confirmed, toastName));
+                this.ctx.toast.success(
+                    this.trCount('faceReview.toastConfirmed', res.confirmed, { name: toastName })
+                );
             }
             else if (res.dismissed > 0) {
-                this.ctx.toast.info(t.toastDismissed(res.dismissed));
+                this.ctx.toast.info(
+                    this.trCount('faceReview.toastDismissed', res.dismissed)
+                );
             }
             // Reload so newly confirmed prototypes immediately improve remaining suggestions!
             this.busy = false;
@@ -927,7 +998,7 @@ export default class FaceReviewPage {
         catch (err) {
             if (!this.destroyed) {
                 this.busy = false;
-                this.ctx.toast.error(err?.message || t.toastError);
+                this.ctx.toast.error(err?.message || this.tr('faceReview.toastError'));
                 this.render();
             }
         }
@@ -948,12 +1019,11 @@ export default class FaceReviewPage {
     }
 
     buildPersonAutocomplete(initialValue, onSubmit) {
-        const t = I18N[this.lang];
         const wrap = el('div', 'autocomplete-wrap');
         const input = el('input', 'form-control');
         input.type = 'text';
         input.autocomplete = 'off';
-        input.placeholder = t.personPlaceholder;
+        input.placeholder = this.tr('faceReview.personPlaceholder');
         input.value = initialValue || '';
 
         const listEl = el('div', 'suggestions-list');
@@ -991,7 +1061,11 @@ export default class FaceReviewPage {
             const exact = trimmed &&
                 matches.some((p) => p.name.toLowerCase() === trimmed.toLowerCase());
             if (trimmed && !exact) {
-                const createBtn = el('button', 'suggestion-item suggestion-create', t.createNewPerson(trimmed));
+                const createBtn = el(
+                    'button',
+                    'suggestion-item suggestion-create',
+                    this.tr('faceReview.createNewPerson', { name: trimmed })
+                );
                 createBtn.type = 'button';
                 createBtn.addEventListener('mousedown', (e) => {
                     e.preventDefault();
@@ -1029,7 +1103,6 @@ export default class FaceReviewPage {
     }
 
     render() {
-        const t = I18N[this.lang];
         const subtitle = this.q('#page-subtitle');
         const problemBanner = this.q('#problem-banner');
         const content = this.q('#content');
@@ -1037,24 +1110,27 @@ export default class FaceReviewPage {
         content.replaceChildren();
 
         if (this.loading && !this.data) {
-            subtitle.textContent = t.loading;
+            subtitle.textContent = this.tr('faceReview.loading');
             problemBanner.hidden = true;
-            content.appendChild(el('div', 'empty-state', t.loading));
+            content.appendChild(el('div', 'empty-state', this.tr('faceReview.loading')));
             return;
         }
 
         const data = this.data;
         if (!data || !data.enabled) {
-            subtitle.textContent = t.disabledTitle;
+            subtitle.textContent = this.tr('faceReview.disabledTitle');
             problemBanner.hidden = true;
             const box = el('div', 'empty-state');
-            box.appendChild(el('h2', undefined, t.disabledTitle));
-            box.appendChild(el('p', undefined, t.disabledHint));
+            box.appendChild(el('h2', undefined, this.tr('faceReview.disabledTitle')));
+            box.appendChild(el('p', undefined, this.tr('faceReview.disabledHint')));
             content.appendChild(box);
             return;
         }
 
-        subtitle.textContent = t.subtitle(data.totalMatchedPending || 0, data.totalUnknownPending || 0);
+        subtitle.textContent = this.formatSubtitle(
+            data.totalMatchedPending || 0,
+            data.totalUnknownPending || 0
+        );
         if (data.problem) {
             problemBanner.hidden = false;
             problemBanner.textContent = data.problem;
@@ -1065,8 +1141,8 @@ export default class FaceReviewPage {
 
         if ((data.totalPending || 0) === 0) {
             const box = el('div', 'empty-state');
-            box.appendChild(el('h2', undefined, t.emptyTitle));
-            box.appendChild(el('p', undefined, t.emptyHint));
+            box.appendChild(el('h2', undefined, this.tr('faceReview.emptyTitle')));
+            box.appendChild(el('p', undefined, this.tr('faceReview.emptyHint')));
             content.appendChild(box);
             return;
         }
@@ -1086,14 +1162,15 @@ export default class FaceReviewPage {
     }
 
     renderOverview(container) {
-        const t = I18N[this.lang];
         const people = this.data.people || [];
         const clusters = this.data.unknownClusters || [];
         const singles = this.data.unknownSingles || [];
 
         if (people.length > 0) {
             const sec = el('section', 'section');
-            sec.appendChild(el('h2', 'section-title', t.sectionKnown(people.length)));
+            sec.appendChild(
+                el('h2', 'section-title', this.tr('faceReview.sectionKnown', { count: people.length }))
+            );
             const grid = el('div', 'people-grid');
             for (const p of people) {
                 const card = el('button', 'person-card');
@@ -1103,9 +1180,17 @@ export default class FaceReviewPage {
                     card.appendChild(this.buildFaceCropElement(sample, 'avatar-viewport'));
                 }
                 card.appendChild(el('div', 'person-name', p.name));
-                card.appendChild(el('span', 'waiting-badge', t.waitingPhotos(p.photoCount || p.pendingCount)));
+                card.appendChild(
+                    el(
+                        'span',
+                        'waiting-badge',
+                        this.trCount('faceReview.waitingPhotos', p.photoCount || p.pendingCount)
+                    )
+                );
                 if (p.confirmedCount > 0) {
-                    card.appendChild(el('div', 'person-meta', t.confirmedTotal(p.confirmedCount)));
+                    card.appendChild(
+                        el('div', 'person-meta', this.tr('faceReview.confirmedTotal', { count: p.confirmedCount }))
+                    );
                 }
                 card.addEventListener('click', () => {
                     this.view = { mode: 'person', name: p.name };
@@ -1121,7 +1206,9 @@ export default class FaceReviewPage {
         const totalUnknown = this.data.totalUnknownPending || 0;
         if (totalUnknown > 0) {
             const sec = el('section', 'section');
-            sec.appendChild(el('h2', 'section-title', t.sectionUnknown(totalUnknown)));
+            sec.appendChild(
+                el('h2', 'section-title', this.tr('faceReview.sectionUnknown', { count: totalUnknown }))
+            );
             const grid = el('div', 'people-grid');
 
             clusters.forEach((cluster, idx) => {
@@ -1132,8 +1219,10 @@ export default class FaceReviewPage {
                     collage.appendChild(this.buildFaceCropElement(sample, 'collage-cell'));
                 }
                 card.appendChild(collage);
-                card.appendChild(el('div', 'person-name', t.clusterTitle(idx + 1)));
-                card.appendChild(el('span', 'waiting-badge', t.clusterCount(cluster.count)));
+                card.appendChild(el('div', 'person-name', this.tr('faceReview.clusterTitle', { index: idx + 1 })));
+                card.appendChild(
+                    el('span', 'waiting-badge', this.tr('faceReview.clusterCount', { count: cluster.count }))
+                );
                 card.addEventListener('click', () => {
                     this.view = { mode: 'cluster', clusterId: cluster.clusterId };
                     this.selectedIds = new Set(cluster.items.map((i) => i.id));
@@ -1150,8 +1239,10 @@ export default class FaceReviewPage {
                     collage.appendChild(this.buildFaceCropElement(sample, 'collage-cell'));
                 }
                 card.appendChild(collage);
-                card.appendChild(el('div', 'person-name', t.singlesTitle));
-                card.appendChild(el('span', 'waiting-badge', t.singlesCount(singles.length)));
+                card.appendChild(el('div', 'person-name', this.tr('faceReview.singlesTitle')));
+                card.appendChild(
+                    el('span', 'waiting-badge', this.trCount('faceReview.singlesCount', singles.length))
+                );
                 card.addEventListener('click', () => {
                     this.view = { mode: 'singles' };
                     this.render();
@@ -1165,7 +1256,6 @@ export default class FaceReviewPage {
     }
 
     renderReviewCard(item, options) {
-        const t = I18N[this.lang];
         const card = el('div', 'face-card');
         const mediaWrap = el('div', 'face-card-media');
         const showFull = this.fullPhotoIds.has(item.id);
@@ -1195,7 +1285,7 @@ export default class FaceReviewPage {
             cb.type = 'checkbox';
             cb.className = 'select-check';
             cb.checked = this.selectedIds.has(item.id);
-            cb.setAttribute('aria-label', t.selectFaceAria);
+            cb.setAttribute('aria-label', this.tr('faceReview.selectFaceAria'));
             cb.addEventListener('change', () => {
                 if (cb.checked)
                     this.selectedIds.add(item.id);
@@ -1213,7 +1303,11 @@ export default class FaceReviewPage {
             mediaWrap.appendChild(topLeft);
         }
 
-        const toggleBtn = el('button', 'view-toggle-btn', showFull ? t.showFaceCrop : t.showFullPhoto);
+        const toggleBtn = el(
+            'button',
+            'view-toggle-btn',
+            showFull ? this.tr('faceReview.showFaceCrop') : this.tr('faceReview.showFullPhoto')
+        );
         toggleBtn.type = 'button';
         toggleBtn.addEventListener('click', () => {
             if (this.fullPhotoIds.has(item.id))
@@ -1238,7 +1332,7 @@ export default class FaceReviewPage {
 
         if (options.suggestedName) {
             const actions = el('div', 'card-actions');
-            const confirmBtn = el('button', 'btn btn-success btn-sm', t.confirmOne);
+            const confirmBtn = el('button', 'btn btn-success btn-sm', this.tr('faceReview.confirmOne'));
             confirmBtn.type = 'button';
             confirmBtn.disabled = this.busy;
             confirmBtn.addEventListener('click', () => {
@@ -1252,7 +1346,7 @@ export default class FaceReviewPage {
                 ], options.suggestedName);
             });
 
-            const otherBtn = el('button', 'btn btn-sm', t.otherPerson);
+            const otherBtn = el('button', 'btn btn-sm', this.tr('faceReview.otherPerson'));
             otherBtn.type = 'button';
             otherBtn.disabled = this.busy;
             otherBtn.addEventListener('click', () => {
@@ -1263,7 +1357,7 @@ export default class FaceReviewPage {
                 this.render();
             });
 
-            const dismissBtn = el('button', 'btn btn-danger-outline btn-sm', t.dismissOne);
+            const dismissBtn = el('button', 'btn btn-danger-outline btn-sm', this.tr('faceReview.dismissOne'));
             dismissBtn.type = 'button';
             dismissBtn.disabled = this.busy;
             dismissBtn.addEventListener('click', () => {
@@ -1293,7 +1387,7 @@ export default class FaceReviewPage {
                         },
                     ], picked);
                 });
-                const goBtn = el('button', 'btn btn-primary btn-sm', t.assignBtn);
+                const goBtn = el('button', 'btn btn-primary btn-sm', this.tr('faceReview.assignBtn'));
                 goBtn.type = 'button';
                 goBtn.disabled = this.busy;
                 goBtn.addEventListener('click', () => {
@@ -1327,7 +1421,7 @@ export default class FaceReviewPage {
                     },
                 ], picked);
             });
-            const goBtn = el('button', 'btn btn-primary btn-sm', t.assignBtn);
+            const goBtn = el('button', 'btn btn-primary btn-sm', this.tr('faceReview.assignBtn'));
             goBtn.type = 'button';
             goBtn.disabled = this.busy;
             goBtn.addEventListener('click', () => {
@@ -1347,7 +1441,7 @@ export default class FaceReviewPage {
             row.appendChild(goBtn);
             body.appendChild(row);
 
-            const dismissBtn = el('button', 'btn btn-danger-outline btn-sm', t.dismissOne);
+            const dismissBtn = el('button', 'btn btn-danger-outline btn-sm', this.tr('faceReview.dismissOne'));
             dismissBtn.type = 'button';
             dismissBtn.disabled = this.busy;
             dismissBtn.addEventListener('click', () => {
@@ -1367,7 +1461,6 @@ export default class FaceReviewPage {
     }
 
     renderPersonDetail(container, personName) {
-        const t = I18N[this.lang];
         const group = (this.data.people || []).find((p) => p.name.toLowerCase() === personName.toLowerCase());
         if (!group) {
             this.view = { mode: 'overview' };
@@ -1377,17 +1470,27 @@ export default class FaceReviewPage {
 
         const bar = el('div', 'detail-bar');
         const left = el('div', 'detail-bar-left');
-        const backBtn = el('button', 'btn btn-sm', t.backBtn);
+        const backBtn = el('button', 'btn btn-sm', this.tr('faceReview.backBtn'));
         backBtn.type = 'button';
         backBtn.addEventListener('click', () => {
             this.view = { mode: 'overview' };
             this.render();
         });
         left.appendChild(backBtn);
-        left.appendChild(el('h2', 'detail-title', `${group.name} · ${t.waitingPhotos(group.photoCount || group.pendingCount)}`));
+        left.appendChild(
+            el(
+                'h2',
+                'detail-title',
+                `${group.name} · ${this.trCount('faceReview.waitingPhotos', group.photoCount || group.pendingCount)}`
+            )
+        );
         bar.appendChild(left);
 
-        const confirmAllBtn = el('button', 'btn btn-primary', t.confirmAllPerson(group.items.length, group.name));
+        const confirmAllBtn = el(
+            'button',
+            'btn btn-primary',
+            this.tr('faceReview.confirmAllPerson', { count: group.items.length, name: group.name })
+        );
         confirmAllBtn.type = 'button';
         confirmAllBtn.disabled = this.busy;
         confirmAllBtn.addEventListener('click', () => {
@@ -1414,7 +1517,6 @@ export default class FaceReviewPage {
     }
 
     renderClusterDetail(container, clusterId) {
-        const t = I18N[this.lang];
         const clusters = this.data.unknownClusters || [];
         const idx = clusters.findIndex((c) => c.clusterId === clusterId);
         const cluster = clusters[idx];
@@ -1426,17 +1528,23 @@ export default class FaceReviewPage {
 
         const bar = el('div', 'detail-bar');
         const left = el('div', 'detail-bar-left');
-        const backBtn = el('button', 'btn btn-sm', t.backBtn);
+        const backBtn = el('button', 'btn btn-sm', this.tr('faceReview.backBtn'));
         backBtn.type = 'button';
         backBtn.addEventListener('click', () => {
             this.view = { mode: 'overview' };
             this.render();
         });
         left.appendChild(backBtn);
-        left.appendChild(el('h2', 'detail-title', `${t.clusterTitle(idx + 1)} · ${t.clusterCount(cluster.count)}`));
+        left.appendChild(
+            el(
+                'h2',
+                'detail-title',
+                `${this.tr('faceReview.clusterTitle', { index: idx + 1 })} · ${this.tr('faceReview.clusterCount', { count: cluster.count })}`
+            )
+        );
         bar.appendChild(left);
 
-        const dismissAllBtn = el('button', 'btn btn-danger-outline btn-sm', t.clusterDismissAll);
+        const dismissAllBtn = el('button', 'btn btn-danger-outline btn-sm', this.tr('faceReview.clusterDismissAll'));
         dismissAllBtn.type = 'button';
         dismissAllBtn.disabled = this.busy;
         dismissAllBtn.addEventListener('click', () => {
@@ -1452,7 +1560,11 @@ export default class FaceReviewPage {
 
         // Batch assign bar for naming the entire cluster in one click
         const assignBar = el('div', 'cluster-assign-bar');
-        const assignBtn = el('button', 'btn btn-primary', t.clusterAssignBtn(this.selectedIds.size));
+        const assignBtn = el(
+            'button',
+            'btn btn-primary',
+            this.tr('faceReview.clusterAssignBtn', { count: this.selectedIds.size })
+        );
         assignBtn.type = 'button';
 
         const doAssignSelected = (name) => {
@@ -1488,7 +1600,7 @@ export default class FaceReviewPage {
                 showConfidence: false,
                 selectable: true,
                 onSelectionChange: () => {
-                    assignBtn.textContent = t.clusterAssignBtn(this.selectedIds.size);
+                    assignBtn.textContent = this.tr('faceReview.clusterAssignBtn', { count: this.selectedIds.size });
                     assignBtn.disabled = this.busy || this.selectedIds.size === 0;
                 },
             }));
@@ -1497,19 +1609,18 @@ export default class FaceReviewPage {
     }
 
     renderSinglesDetail(container) {
-        const t = I18N[this.lang];
         const singles = this.data.unknownSingles || [];
 
         const bar = el('div', 'detail-bar');
         const left = el('div', 'detail-bar-left');
-        const backBtn = el('button', 'btn btn-sm', t.backBtn);
+        const backBtn = el('button', 'btn btn-sm', this.tr('faceReview.backBtn'));
         backBtn.type = 'button';
         backBtn.addEventListener('click', () => {
             this.view = { mode: 'overview' };
             this.render();
         });
         left.appendChild(backBtn);
-        left.appendChild(el('h2', 'detail-title', `${t.singlesTitle} (${singles.length})`));
+        left.appendChild(el('h2', 'detail-title', `${this.tr('faceReview.singlesTitle')} (${singles.length})`));
         bar.appendChild(left);
         container.appendChild(bar);
 

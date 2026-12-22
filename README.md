@@ -21,6 +21,10 @@ Face recognition is **off by default** (`enableFaceRecognition = false`) so the 
   4. You can also open any photo in the XMP editor to review interactive face boxes (solid blue = confirmed, dashed amber = suggested match `Name · %`, dashed grey = unknown) or click **+ Add face** to draw a new box manually.
   5. **Confirm-first guarantee**: Recognized faces are **never** written to `.xmp` sidecars automatically. Only confirmed face regions are saved as standard MWG-RS `mwg-rs:Regions` (compatible with Adobe Lightroom, digiKam, and PiGallery2) and synced immediately to PiGallery2's database.
 
+## Translations (`translate/*.xlf`)
+
+PiGallery2XMPEditor uses the same **XLIFF 1.2 (`messages.<locale>.xlf`)** translation system as PiGallery2 itself (`translate/messages.en.xlf`, `translate/messages.de.xlf`). To add another language (for example French or Spanish), copy `translate/messages.en.xlf` to `translate/messages.fr.xlf` (or `messages.es.xlf`), translate the `<target>` entries, and reload the extension in PiGallery2 — both the UI and the navigation tab title update automatically.
+
 ## REST API (for Android / External Clients)
 
 All endpoints are served under your PiGallery2 instance's extension base path:

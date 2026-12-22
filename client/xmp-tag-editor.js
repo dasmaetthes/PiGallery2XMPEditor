@@ -11,96 +11,51 @@
  *   with module-level taxonomy & people caches, Last 5, and a single Save button
  * - Strictly DOM/textContent rendering (no innerHTML with user data)
  */
-const I18N = {
-    de: {
-        modalTitle: 'Metadaten bearbeiten',
-        ratingLabel: 'Bewertung',
-        ratingStars: (n) => `${n} / 5 Sterne`,
-        ratingUnrated: 'Keine Bewertung',
-        clearRating: 'Bewertung entfernen',
-        setRatingAria: (n) => `Mit ${n} ${n === 1 ? 'Stern' : 'Sternen'} bewerten`,
-        assignedTags: (n) => `Vergebene Tags (${n})`,
-        noTags: 'Noch keine Tags vergeben.',
-        removeTagAria: (t) => `Tag „${t}“ entfernen`,
-        addNewTag: 'Neuen Tag hinzufügen',
-        placeholder: 'Tag eingeben oder auswählen…',
-        createNew: (t) => `+ Neu anlegen: „${t}“`,
-        lastFive: 'Last 5',
-        save: 'Speichern',
-        saving: 'Speichere…',
-        savedToast: 'Sidecar & PiGallery2-DB gespeichert',
-        facesSummary: (c, s) => {
-            const parts = [];
-            if (c > 0)
-                parts.push(`${c} ${c === 1 ? 'Gesicht' : 'Gesichter'}`);
-            if (s > 0)
-                parts.push(`${s} ${s === 1 ? 'Vorschlag' : 'Vorschläge'}`);
-            return parts.length > 0 ? parts.join(' · ') : 'Keine Gesichter erkannt';
-        },
-        toggleBoxesShow: 'Rahmen ein',
-        toggleBoxesHide: 'Rahmen aus',
-        addFaceBtn: '+ Gesicht',
-        cancelDrawBtn: 'Zeichnen abbrechen',
-        drawHint: 'Auf dem Foto ein Rechteck um ein Gesicht ziehen…',
-        faceConfirmedBadge: 'Bestätigt',
-        faceSuggestedBadge: (pct) => `Vorschlag · ${pct}%`,
-        faceUnknownBadge: 'Unbekanntes Gesicht',
-        faceNewBadge: 'Neues Gesicht',
-        confirmSuggestionBtn: (name) => `✓ Bestätigen: ${name}`,
-        personPlaceholder: 'Person eingeben oder auswählen…',
-        applyFaceBtn: 'Übernehmen',
-        dismissFaceBtn: 'Verwerfen',
-        removeFaceBtn: 'Entfernen',
-        closeFaceBtn: 'Fertig',
-        faceCreateNew: (name) => `+ Neue Person: „${name}“`,
-        faceWarningPrefix: 'Gesichtserkennung: ',
-        manageFacesBtn: 'Gesichter prüfen',
-    },
-    en: {
-        modalTitle: 'Edit metadata',
-        ratingLabel: 'Rating',
-        ratingStars: (n) => `${n} / 5 stars`,
-        ratingUnrated: 'Unrated',
-        clearRating: 'Clear rating',
-        setRatingAria: (n) => `Rate ${n} ${n === 1 ? 'star' : 'stars'}`,
-        assignedTags: (n) => `Assigned tags (${n})`,
-        noTags: 'No tags assigned yet.',
-        removeTagAria: (t) => `Remove tag "${t}"`,
-        addNewTag: 'Add new tag',
-        placeholder: 'Type or choose a tag…',
-        createNew: (t) => `+ Create new: "${t}"`,
-        lastFive: 'Last 5',
-        save: 'Save',
-        saving: 'Saving…',
-        savedToast: 'Sidecar & PiGallery2 DB saved',
-        facesSummary: (c, s) => {
-            const parts = [];
-            if (c > 0)
-                parts.push(`${c} ${c === 1 ? 'face' : 'faces'}`);
-            if (s > 0)
-                parts.push(`${s} ${s === 1 ? 'suggestion' : 'suggestions'}`);
-            return parts.length > 0 ? parts.join(' · ') : 'No faces detected';
-        },
-        toggleBoxesShow: 'Show boxes',
-        toggleBoxesHide: 'Hide boxes',
-        addFaceBtn: '+ Add face',
-        cancelDrawBtn: 'Cancel draw',
-        drawHint: 'Drag on the photo to draw a face box…',
-        faceConfirmedBadge: 'Confirmed',
-        faceSuggestedBadge: (pct) => `Suggestion · ${pct}%`,
-        faceUnknownBadge: 'Unknown face',
-        faceNewBadge: 'New face',
-        confirmSuggestionBtn: (name) => `✓ Confirm: ${name}`,
-        personPlaceholder: 'Type or pick a person…',
-        applyFaceBtn: 'Apply',
-        dismissFaceBtn: 'Dismiss',
-        removeFaceBtn: 'Remove',
-        closeFaceBtn: 'Done',
-        faceCreateNew: (name) => `+ New person: "${name}"`,
-        faceWarningPrefix: 'Face recognition: ',
-        manageFacesBtn: 'Face Review',
-    },
+const DEFAULT_MESSAGES = {
+    'editor.modalTitle': 'Edit metadata',
+    'editor.ratingLabel': 'Rating',
+    'editor.ratingStars.one': '{count} / 5 star',
+    'editor.ratingStars.other': '{count} / 5 stars',
+    'editor.ratingUnrated': 'Unrated',
+    'editor.clearRating': 'Clear rating',
+    'editor.setRatingAria.one': 'Rate {count} star',
+    'editor.setRatingAria.other': 'Rate {count} stars',
+    'editor.assignedTags': 'Assigned tags ({count})',
+    'editor.noTags': 'No tags assigned yet.',
+    'editor.removeTagAria': 'Remove tag "{tag}"',
+    'editor.addNewTag': 'Add new tag',
+    'editor.placeholder': 'Type or choose a tag…',
+    'editor.createNew': '+ Create new: "{tag}"',
+    'editor.lastFive': 'Last 5',
+    'editor.save': 'Save',
+    'editor.saving': 'Saving…',
+    'editor.savedToast': 'Sidecar & PiGallery2 DB saved',
+    'editor.faceWord.one': '{count} face',
+    'editor.faceWord.other': '{count} faces',
+    'editor.suggestionWord.one': '{count} suggestion',
+    'editor.suggestionWord.other': '{count} suggestions',
+    'editor.noFacesDetected': 'No faces detected',
+    'editor.toggleBoxesShow': 'Show boxes',
+    'editor.toggleBoxesHide': 'Hide boxes',
+    'editor.addFaceBtn': '+ Add face',
+    'editor.cancelDrawBtn': 'Cancel draw',
+    'editor.drawHint': 'Drag on the photo to draw a face box…',
+    'editor.faceConfirmedBadge': 'Confirmed',
+    'editor.faceSuggestedBadge': 'Suggestion · {pct}%',
+    'editor.faceUnknownBadge': 'Unknown face',
+    'editor.faceNewBadge': 'New face',
+    'editor.confirmSuggestionBtn': '✓ Confirm: {name}',
+    'editor.personPlaceholder': 'Type or pick a person…',
+    'editor.applyFaceBtn': 'Apply',
+    'editor.dismissFaceBtn': 'Dismiss',
+    'editor.removeFaceBtn': 'Remove',
+    'editor.closeFaceBtn': 'Done',
+    'editor.faceCreateNew': '+ New person: "{name}"',
+    'editor.faceWarningPrefix': 'Face recognition: ',
+    'editor.manageFacesBtn': 'Face Review',
 };
+const I18N_CACHE_PREFIX = 'pg2_xmp_i18n_v1_';
+const memoryCatalogCache = new Map();
 const LAST5_STORAGE_KEY = 'pg2_xmp_last5_tags';
 const CLIENT_TAXONOMY_TTL_MS = 15 * 60 * 1000;
 const CLIENT_TAXONOMY_PARTIAL_TTL_MS = 10 * 1000;
@@ -112,12 +67,48 @@ function getUserCacheKey(user) {
         return 'anon';
     return `${user.name || ''}:${user.role ?? ''}`;
 }
-function resolveLang(ctxLocale) {
-    const raw = (ctxLocale ||
+function resolveLocale(ctxLocale) {
+    return String(ctxLocale ||
         document.documentElement.lang ||
         navigator.language ||
-        'en').toLowerCase();
-    return raw.startsWith('de') ? 'de' : 'en';
+        'en')
+        .trim()
+        .toLowerCase();
+}
+function readCachedCatalog(locale) {
+    if (memoryCatalogCache.has(locale)) {
+        return memoryCatalogCache.get(locale);
+    }
+    try {
+        const raw = localStorage.getItem(I18N_CACHE_PREFIX + locale);
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object') {
+                memoryCatalogCache.set(locale, parsed);
+                return parsed;
+            }
+        }
+    }
+    catch {
+        // Ignore restricted storage
+    }
+    return null;
+}
+function writeCachedCatalog(locale, messages) {
+    memoryCatalogCache.set(locale, messages);
+    try {
+        localStorage.setItem(I18N_CACHE_PREFIX + locale, JSON.stringify(messages));
+    }
+    catch {
+        // Ignore restricted storage
+    }
+}
+function formatMessage(template, vars) {
+    if (!vars)
+        return template;
+    return String(template).replace(/\{(\w+)\}/g, (_, k) =>
+        Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : `{${k}}`
+    );
 }
 function detectThemeMode() {
     const attr = document.documentElement.getAttribute('data-bs-theme');
@@ -326,6 +317,7 @@ const STYLES = `
 .photo-card {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   background: var(--pg-surface);
   border: 1px solid var(--pg-border);
   border-radius: var(--pg-item-radius);
@@ -783,6 +775,7 @@ const STYLES = `
 
 .autocomplete-wrap {
   position: relative;
+  min-width: 0;
 }
 
 .form-control {
@@ -991,7 +984,8 @@ export default class PiGallery2XMPEditorElement {
     ctx;
     ui;
     media = null;
-    lang = 'en';
+    locale = 'en';
+    messages = { ...DEFAULT_MESSAGES };
     themeObserver = null;
     destroyed = false;
     tags = [];
@@ -1074,6 +1068,37 @@ export default class PiGallery2XMPEditorElement {
             return cached?.data || [];
         }
     }
+    tr(key, vars) {
+        const tmpl = this.messages[key] ?? DEFAULT_MESSAGES[key] ?? key;
+        return formatMessage(tmpl, vars);
+    }
+    trCount(baseKey, count, vars) {
+        const suffix = count === 1 ? '.one' : '.other';
+        return this.tr(baseKey + suffix, { count, ...(vars || {}) });
+    }
+    formatFacesSummary(c, s) {
+        const parts = [];
+        if (c > 0)
+            parts.push(this.trCount('editor.faceWord', c));
+        if (s > 0)
+            parts.push(this.trCount('editor.suggestionWord', s));
+        return parts.length > 0 ? parts.join(' · ') : this.tr('editor.noFacesDetected');
+    }
+    async loadLocaleCatalog(context) {
+        try {
+            const res = await context.api.getJson('/xmp/i18n', {
+                locale: this.locale,
+            });
+            if (this.destroyed || !res || typeof res.messages !== 'object')
+                return;
+            this.messages = { ...DEFAULT_MESSAGES, ...res.messages };
+            writeCachedCatalog(this.locale, this.messages);
+            this.renderAll();
+        }
+        catch {
+            // Keep default/cached messages on transient errors
+        }
+    }
     onInit(context, ui) {
         this.ctx = context;
         this.ui = ui;
@@ -1088,7 +1113,11 @@ export default class PiGallery2XMPEditorElement {
         this.draftNewBox = null;
         this.drawingMode = false;
         this.media = ui.items[0] ?? null;
-        this.lang = resolveLang(context.locale);
+        this.locale = resolveLocale(context.locale);
+        const cachedMessages = readCachedCatalog(this.locale);
+        if (cachedMessages) {
+            this.messages = { ...DEFAULT_MESSAGES, ...cachedMessages };
+        }
         this.syncTheme();
         this.themeObserver = new MutationObserver(() => this.syncTheme());
         this.themeObserver.observe(document.documentElement, {
@@ -1139,6 +1168,7 @@ export default class PiGallery2XMPEditorElement {
             this.knownPeople = cachedPeople.data;
         }
         this.renderAll();
+        void this.loadLocaleCatalog(context);
         void this.hydratePhoto(context);
         void this.hydrateTaxonomy(context);
     }
@@ -1251,7 +1281,7 @@ export default class PiGallery2XMPEditorElement {
         }
     }
     syncModalTitle() {
-        const titleText = I18N[this.lang]?.modalTitle;
+        const titleText = this.tr('editor.modalTitle');
         if (!titleText)
             return;
         const hostEl = this.ui?.root?.host || this.ui?.root;
@@ -1706,7 +1736,6 @@ export default class PiGallery2XMPEditorElement {
     async saveSidecar() {
         if (this.saving)
             return;
-        const t = I18N[this.lang];
         this.saving = true;
         this.renderFooter();
         const activeNewlyAdded = this.newlyAdded.filter((tag) => this.hasTag(this.tags, tag));
@@ -1735,7 +1764,7 @@ export default class PiGallery2XMPEditorElement {
             if (cached?.data) {
                 cached.data.lastFive = this.lastFive;
             }
-            this.ctx.toast.success(t.savedToast);
+            this.ctx.toast.success(this.tr('editor.savedToast'));
         }
         catch {
             // PiGallery2's modal already displays the server error when ui.submit() rejects
@@ -1748,12 +1777,11 @@ export default class PiGallery2XMPEditorElement {
         }
     }
     renderAll() {
-        const t = I18N[this.lang];
         this.syncModalTitle();
-        this.q('#lbl-rating').textContent = t.ratingLabel;
-        this.q('#lbl-add-tag').textContent = t.addNewTag;
-        this.q('#tag-input').placeholder = t.placeholder;
-        this.q('#lbl-last5').textContent = t.lastFive;
+        this.q('#lbl-rating').textContent = this.tr('editor.ratingLabel');
+        this.q('#lbl-add-tag').textContent = this.tr('editor.addNewTag');
+        this.q('#tag-input').placeholder = this.tr('editor.placeholder');
+        this.q('#lbl-last5').textContent = this.tr('editor.lastFive');
         this.renderRating();
         this.renderAssignedPills();
         this.renderSuggestions();
@@ -1762,7 +1790,6 @@ export default class PiGallery2XMPEditorElement {
         this.renderFooter();
     }
     renderFaces() {
-        const t = I18N[this.lang];
         const toolbar = this.q('#face-toolbar');
         const overlay = this.q('#face-overlay');
         const frame = this.q('#photo-frame');
@@ -1785,26 +1812,31 @@ export default class PiGallery2XMPEditorElement {
             return;
         }
         toolbar.hidden = false;
-        this.q('#face-summary').textContent = t.facesSummary(this.confirmedFaces.length, this.faceSuggestions.length);
+        this.q('#face-summary').textContent = this.formatFacesSummary(
+            this.confirmedFaces.length,
+            this.faceSuggestions.length
+        );
         const toggleBtn = this.q('#toggle-faces-btn');
         toggleBtn.textContent = this.showFaceBoxes
-            ? t.toggleBoxesHide
-            : t.toggleBoxesShow;
+            ? this.tr('editor.toggleBoxesHide')
+            : this.tr('editor.toggleBoxesShow');
         toggleBtn.hidden =
             this.confirmedFaces.length === 0 &&
                 this.faceSuggestions.length === 0 &&
                 !this.draftNewBox;
         const addBtn = this.q('#add-face-btn');
-        addBtn.textContent = this.drawingMode ? t.cancelDrawBtn : t.addFaceBtn;
+        addBtn.textContent = this.drawingMode
+            ? this.tr('editor.cancelDrawBtn')
+            : this.tr('editor.addFaceBtn');
         addBtn.classList.toggle('active-mode', this.drawingMode);
         const manageBtn = this.q('#manage-faces-btn');
-        manageBtn.textContent = t.manageFacesBtn;
+        manageBtn.textContent = this.tr('editor.manageFacesBtn');
         manageBtn.hidden = !this.faceRecognitionEnabled || typeof this.ctx?.navigate !== 'function';
         drawHint.hidden = !this.drawingMode;
-        drawHint.textContent = t.drawHint;
+        drawHint.textContent = this.tr('editor.drawHint');
         if (this.faceProblem) {
             warning.hidden = false;
-            warning.textContent = `${t.faceWarningPrefix}${this.faceProblem}`;
+            warning.textContent = `${this.tr('editor.faceWarningPrefix')}${this.faceProblem}`;
         }
         else {
             warning.hidden = true;
@@ -1885,26 +1917,26 @@ export default class PiGallery2XMPEditorElement {
         const applyBtn = this.q('#face-apply-btn');
         const closeBtn = this.q('#face-close-btn');
         const nameInput = this.q('#face-name-input');
-        closeBtn.textContent = t.closeFaceBtn;
-        applyBtn.textContent = t.applyFaceBtn;
-        nameInput.placeholder = t.personPlaceholder;
+        closeBtn.textContent = this.tr('editor.closeFaceBtn');
+        applyBtn.textContent = this.tr('editor.applyFaceBtn');
+        nameInput.placeholder = this.tr('editor.personPlaceholder');
         quickRow.replaceChildren();
         quickRow.hidden = true;
         if (selected.type === 'confirmed') {
-            badge.textContent = t.faceConfirmedBadge;
-            removeBtn.textContent = t.removeFaceBtn;
+            badge.textContent = this.tr('editor.faceConfirmedBadge');
+            removeBtn.textContent = this.tr('editor.removeFaceBtn');
         }
         else if (selected.type === 'draft') {
-            badge.textContent = t.faceNewBadge;
-            removeBtn.textContent = t.dismissFaceBtn;
+            badge.textContent = this.tr('editor.faceNewBadge');
+            removeBtn.textContent = this.tr('editor.dismissFaceBtn');
         }
         else {
             const s = selected.item;
             const pct = Math.round((s.confidence || 0) * 100);
             badge.textContent = s.suggestedName
-                ? t.faceSuggestedBadge(pct)
-                : t.faceUnknownBadge;
-            removeBtn.textContent = t.dismissFaceBtn;
+                ? this.tr('editor.faceSuggestedBadge', { pct })
+                : this.tr('editor.faceUnknownBadge');
+            removeBtn.textContent = this.tr('editor.dismissFaceBtn');
             const quickCandidates = [];
             if (s.suggestedName) {
                 quickCandidates.push({ name: s.suggestedName, confidence: s.confidence });
@@ -1920,7 +1952,7 @@ export default class PiGallery2XMPEditorElement {
                 quickRow.hidden = false;
                 for (const cand of quickCandidates.slice(0, 3)) {
                     const btnText = cand.name === s.suggestedName
-                        ? t.confirmSuggestionBtn(cand.name)
+                        ? this.tr('editor.confirmSuggestionBtn', { name: cand.name })
                         : `${cand.name} (${Math.round((cand.confidence || 0) * 100)}%)`;
                     const qBtn = el('button', 'btn-confirm-quick', btnText);
                     qBtn.type = 'button';
@@ -1932,7 +1964,6 @@ export default class PiGallery2XMPEditorElement {
         this.renderFacePersonSuggestions();
     }
     renderFacePersonSuggestions() {
-        const t = I18N[this.lang];
         const box = this.q('#face-person-suggestions');
         const trimmed = this.faceNameQuery.trim();
         const matches = this.getPersonMatches();
@@ -1955,28 +1986,34 @@ export default class PiGallery2XMPEditorElement {
         const exact = trimmed &&
             matches.some((p) => p.name.toLowerCase() === trimmed.toLowerCase());
         if (trimmed && !exact) {
-            const createBtn = el('button', 'suggestion-item suggestion-create', t.faceCreateNew(trimmed));
+            const createBtn = el(
+                'button',
+                'suggestion-item suggestion-create',
+                this.tr('editor.faceCreateNew', { name: trimmed })
+            );
             createBtn.type = 'button';
             createBtn.addEventListener('click', () => this.applySelectedFaceName(trimmed));
             box.appendChild(createBtn);
         }
     }
     renderRating() {
-        const t = I18N[this.lang];
         this.q('#rating-value').textContent =
-            this.rating > 0 ? t.ratingStars(this.rating) : t.ratingUnrated;
+            this.rating > 0
+                ? this.trCount('editor.ratingStars', this.rating)
+                : this.tr('editor.ratingUnrated');
         const row = this.q('#rating-row');
         row.replaceChildren();
         const starsWrap = el('div', 'stars');
         starsWrap.setAttribute('role', 'radiogroup');
-        starsWrap.setAttribute('aria-label', t.ratingLabel);
+        starsWrap.setAttribute('aria-label', this.tr('editor.ratingLabel'));
         for (let n = 1; n <= 5; n++) {
             const btn = el('button', `star-btn${n <= this.rating ? ' filled' : ''}`, '★');
             btn.type = 'button';
             btn.setAttribute('role', 'radio');
             btn.setAttribute('aria-checked', String(this.rating === n));
-            btn.setAttribute('aria-label', t.setRatingAria(n));
-            btn.title = t.setRatingAria(n);
+            const aria = this.trCount('editor.setRatingAria', n);
+            btn.setAttribute('aria-label', aria);
+            btn.title = aria;
             btn.addEventListener('click', () => this.setRating(n));
             starsWrap.appendChild(btn);
         }
@@ -1984,8 +2021,8 @@ export default class PiGallery2XMPEditorElement {
         if (this.rating > 0) {
             const clearBtn = el('button', 'btn-tertiary rating-clear', '×');
             clearBtn.type = 'button';
-            clearBtn.setAttribute('aria-label', t.clearRating);
-            clearBtn.title = t.clearRating;
+            clearBtn.setAttribute('aria-label', this.tr('editor.clearRating'));
+            clearBtn.title = this.tr('editor.clearRating');
             clearBtn.addEventListener('click', () => {
                 this.userEditedRating = true;
                 this.rating = 0;
@@ -1995,12 +2032,13 @@ export default class PiGallery2XMPEditorElement {
         }
     }
     renderAssignedPills() {
-        const t = I18N[this.lang];
-        this.q('#lbl-assigned').textContent = t.assignedTags(this.tags.length);
+        this.q('#lbl-assigned').textContent = this.tr('editor.assignedTags', {
+            count: this.tags.length,
+        });
         const container = this.q('#assigned-pills');
         container.replaceChildren();
         if (this.tags.length === 0) {
-            container.appendChild(el('span', 'empty-hint', t.noTags));
+            container.appendChild(el('span', 'empty-hint', this.tr('editor.noTags')));
             return;
         }
         for (const tag of this.tags) {
@@ -2009,14 +2047,16 @@ export default class PiGallery2XMPEditorElement {
             pill.appendChild(el('span', undefined, getLeaf(tag, this.delimiter)));
             const removeBtn = el('button', 'pill-remove', '×');
             removeBtn.type = 'button';
-            removeBtn.setAttribute('aria-label', t.removeTagAria(getLeaf(tag, this.delimiter)));
+            removeBtn.setAttribute(
+                'aria-label',
+                this.tr('editor.removeTagAria', { tag: getLeaf(tag, this.delimiter) })
+            );
             removeBtn.addEventListener('click', () => this.toggleTag(tag));
             pill.appendChild(removeBtn);
             container.appendChild(pill);
         }
     }
     renderSuggestions() {
-        const t = I18N[this.lang];
         const box = this.q('#suggestions');
         const trimmed = this.query.trim();
         if (!trimmed) {
@@ -2044,7 +2084,11 @@ export default class PiGallery2XMPEditorElement {
         const exactExists = this.hasTag(this.tags, trimmed) ||
             suggestions.some((s) => s.toLowerCase() === trimmed.toLowerCase());
         if (!exactExists) {
-            const createBtn = el('button', 'suggestion-item suggestion-create', t.createNew(trimmed));
+            const createBtn = el(
+                'button',
+                'suggestion-item suggestion-create',
+                this.tr('editor.createNew', { tag: trimmed })
+            );
             createBtn.type = 'button';
             createBtn.addEventListener('click', () => {
                 this.query = '';
@@ -2068,9 +2112,10 @@ export default class PiGallery2XMPEditorElement {
         }
     }
     renderFooter() {
-        const t = I18N[this.lang];
         const saveBtn = this.q('#save-btn');
         saveBtn.disabled = this.saving;
-        saveBtn.textContent = this.saving ? t.saving : t.save;
+        saveBtn.textContent = this.saving
+            ? this.tr('editor.saving')
+            : this.tr('editor.save');
     }
 }

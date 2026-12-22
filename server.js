@@ -7,6 +7,7 @@ const {
   diagnoseImageMount,
 } = require('./features/xmp-sidecar');
 const { clearTaxonomyCache } = require('./features/db-sync');
+const { clearI18nCache } = require('./features/xliff-i18n');
 const { FaceRecognitionEngine } = require('./features/face-engine');
 
 let faceEngine = null;
@@ -47,6 +48,7 @@ const cleanUp = async (extension) => {
   }
   clearTaxonomyCache();
   clearEmbeddedXmpCache();
+  clearI18nCache();
   extension.Logger.info('Unloading PiGallery2XMPEditor.');
 };
 

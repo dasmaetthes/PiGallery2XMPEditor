@@ -1,0 +1,348 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xliff version="1.2" xmlns="urn:oasis:names:tc:xliff:document:1.2">
+  <file source-language="en" target-language="en" datatype="plaintext" original="PiGallery2XMPEditor">
+    <body>
+      <trans-unit id="page.faceReview" datatype="html">
+        <source>Face Review</source>
+        <target>Face Review</target>
+        <note priority="1" from="description">Top navigation tab label</note>
+      </trans-unit>
+      <trans-unit id="action.editMetadata" datatype="html">
+        <source>Edit metadata</source>
+        <target>Edit metadata</target>
+      </trans-unit>
+
+      <!-- XMP Metadata Editor modal -->
+      <trans-unit id="editor.modalTitle" datatype="html">
+        <source>Edit metadata</source>
+        <target>Edit metadata</target>
+      </trans-unit>
+      <trans-unit id="editor.ratingLabel" datatype="html">
+        <source>Rating</source>
+        <target>Rating</target>
+      </trans-unit>
+      <trans-unit id="editor.ratingStars.one" datatype="html">
+        <source>{count} / 5 star</source>
+        <target>{count} / 5 star</target>
+      </trans-unit>
+      <trans-unit id="editor.ratingStars.other" datatype="html">
+        <source>{count} / 5 stars</source>
+        <target>{count} / 5 stars</target>
+      </trans-unit>
+      <trans-unit id="editor.ratingUnrated" datatype="html">
+        <source>Unrated</source>
+        <target>Unrated</target>
+      </trans-unit>
+      <trans-unit id="editor.clearRating" datatype="html">
+        <source>Clear rating</source>
+        <target>Clear rating</target>
+      </trans-unit>
+      <trans-unit id="editor.setRatingAria.one" datatype="html">
+        <source>Rate {count} star</source>
+        <target>Rate {count} star</target>
+      </trans-unit>
+      <trans-unit id="editor.setRatingAria.other" datatype="html">
+        <source>Rate {count} stars</source>
+        <target>Rate {count} stars</target>
+      </trans-unit>
+      <trans-unit id="editor.assignedTags" datatype="html">
+        <source>Assigned tags ({count})</source>
+        <target>Assigned tags ({count})</target>
+      </trans-unit>
+      <trans-unit id="editor.noTags" datatype="html">
+        <source>No tags assigned yet.</source>
+        <target>No tags assigned yet.</target>
+      </trans-unit>
+      <trans-unit id="editor.removeTagAria" datatype="html">
+        <source>Remove tag "{tag}"</source>
+        <target>Remove tag "{tag}"</target>
+      </trans-unit>
+      <trans-unit id="editor.addNewTag" datatype="html">
+        <source>Add new tag</source>
+        <target>Add new tag</target>
+      </trans-unit>
+      <trans-unit id="editor.placeholder" datatype="html">
+        <source>Type or choose a tag…</source>
+        <target>Type or choose a tag…</target>
+      </trans-unit>
+      <trans-unit id="editor.createNew" datatype="html">
+        <source>+ Create new: "{tag}"</source>
+        <target>+ Create new: "{tag}"</target>
+      </trans-unit>
+      <trans-unit id="editor.lastFive" datatype="html">
+        <source>Last 5</source>
+        <target>Last 5</target>
+      </trans-unit>
+      <trans-unit id="editor.save" datatype="html">
+        <source>Save</source>
+        <target>Save</target>
+      </trans-unit>
+      <trans-unit id="editor.saving" datatype="html">
+        <source>Saving…</source>
+        <target>Saving…</target>
+      </trans-unit>
+      <trans-unit id="editor.savedToast" datatype="html">
+        <source>Sidecar &amp; PiGallery2 DB saved</source>
+        <target>Sidecar &amp; PiGallery2 DB saved</target>
+      </trans-unit>
+      <trans-unit id="editor.faceWord.one" datatype="html">
+        <source>{count} face</source>
+        <target>{count} face</target>
+      </trans-unit>
+      <trans-unit id="editor.faceWord.other" datatype="html">
+        <source>{count} faces</source>
+        <target>{count} faces</target>
+      </trans-unit>
+      <trans-unit id="editor.suggestionWord.one" datatype="html">
+        <source>{count} suggestion</source>
+        <target>{count} suggestion</target>
+      </trans-unit>
+      <trans-unit id="editor.suggestionWord.other" datatype="html">
+        <source>{count} suggestions</source>
+        <target>{count} suggestions</target>
+      </trans-unit>
+      <trans-unit id="editor.noFacesDetected" datatype="html">
+        <source>No faces detected</source>
+        <target>No faces detected</target>
+      </trans-unit>
+      <trans-unit id="editor.toggleBoxesShow" datatype="html">
+        <source>Show boxes</source>
+        <target>Show boxes</target>
+      </trans-unit>
+      <trans-unit id="editor.toggleBoxesHide" datatype="html">
+        <source>Hide boxes</source>
+        <target>Hide boxes</target>
+      </trans-unit>
+      <trans-unit id="editor.addFaceBtn" datatype="html">
+        <source>+ Add face</source>
+        <target>+ Add face</target>
+      </trans-unit>
+      <trans-unit id="editor.cancelDrawBtn" datatype="html">
+        <source>Cancel draw</source>
+        <target>Cancel draw</target>
+      </trans-unit>
+      <trans-unit id="editor.drawHint" datatype="html">
+        <source>Drag on the photo to draw a face box…</source>
+        <target>Drag on the photo to draw a face box…</target>
+      </trans-unit>
+      <trans-unit id="editor.faceConfirmedBadge" datatype="html">
+        <source>Confirmed</source>
+        <target>Confirmed</target>
+      </trans-unit>
+      <trans-unit id="editor.faceSuggestedBadge" datatype="html">
+        <source>Suggestion · {pct}%</source>
+        <target>Suggestion · {pct}%</target>
+      </trans-unit>
+      <trans-unit id="editor.faceUnknownBadge" datatype="html">
+        <source>Unknown face</source>
+        <target>Unknown face</target>
+      </trans-unit>
+      <trans-unit id="editor.faceNewBadge" datatype="html">
+        <source>New face</source>
+        <target>New face</target>
+      </trans-unit>
+      <trans-unit id="editor.confirmSuggestionBtn" datatype="html">
+        <source>✓ Confirm: {name}</source>
+        <target>✓ Confirm: {name}</target>
+      </trans-unit>
+      <trans-unit id="editor.personPlaceholder" datatype="html">
+        <source>Type or pick a person…</source>
+        <target>Type or pick a person…</target>
+      </trans-unit>
+      <trans-unit id="editor.applyFaceBtn" datatype="html">
+        <source>Apply</source>
+        <target>Apply</target>
+      </trans-unit>
+      <trans-unit id="editor.dismissFaceBtn" datatype="html">
+        <source>Dismiss</source>
+        <target>Dismiss</target>
+      </trans-unit>
+      <trans-unit id="editor.removeFaceBtn" datatype="html">
+        <source>Remove</source>
+        <target>Remove</target>
+      </trans-unit>
+      <trans-unit id="editor.closeFaceBtn" datatype="html">
+        <source>Done</source>
+        <target>Done</target>
+      </trans-unit>
+      <trans-unit id="editor.faceCreateNew" datatype="html">
+        <source>+ New person: "{name}"</source>
+        <target>+ New person: "{name}"</target>
+      </trans-unit>
+      <trans-unit id="editor.faceWarningPrefix" datatype="html">
+        <source>Face recognition: </source>
+        <target>Face recognition: </target>
+      </trans-unit>
+      <trans-unit id="editor.manageFacesBtn" datatype="html">
+        <source>Face Review</source>
+        <target>Face Review</target>
+      </trans-unit>
+
+      <!-- Face Review page -->
+      <trans-unit id="faceReview.title" datatype="html">
+        <source>Face Review</source>
+        <target>Face Review</target>
+      </trans-unit>
+      <trans-unit id="faceReview.knownSuggestion.one" datatype="html">
+        <source>{count} known suggestion</source>
+        <target>{count} known suggestion</target>
+      </trans-unit>
+      <trans-unit id="faceReview.knownSuggestion.other" datatype="html">
+        <source>{count} known suggestions</source>
+        <target>{count} known suggestions</target>
+      </trans-unit>
+      <trans-unit id="faceReview.unknownFace.one" datatype="html">
+        <source>{count} unknown face</source>
+        <target>{count} unknown face</target>
+      </trans-unit>
+      <trans-unit id="faceReview.unknownFace.other" datatype="html">
+        <source>{count} unknown faces</source>
+        <target>{count} unknown faces</target>
+      </trans-unit>
+      <trans-unit id="faceReview.allCaughtUp" datatype="html">
+        <source>All caught up</source>
+        <target>All caught up</target>
+      </trans-unit>
+      <trans-unit id="faceReview.openPersonsBtn" datatype="html">
+        <source>Open Faces</source>
+        <target>Open Faces</target>
+      </trans-unit>
+      <trans-unit id="faceReview.refreshBtn" datatype="html">
+        <source>Refresh</source>
+        <target>Refresh</target>
+      </trans-unit>
+      <trans-unit id="faceReview.loading" datatype="html">
+        <source>Loading pending faces…</source>
+        <target>Loading pending faces…</target>
+      </trans-unit>
+      <trans-unit id="faceReview.disabledTitle" datatype="html">
+        <source>Face recognition is disabled</source>
+        <target>Face recognition is disabled</target>
+      </trans-unit>
+      <trans-unit id="faceReview.disabledHint" datatype="html">
+        <source>Turn on "Enable face recognition" under Settings → Extensions → PiGallery2XMPEditor, save settings, and run the "Scan and Learn Faces" job.</source>
+        <target>Turn on "Enable face recognition" under Settings → Extensions → PiGallery2XMPEditor, save settings, and run the "Scan and Learn Faces" job.</target>
+      </trans-unit>
+      <trans-unit id="faceReview.emptyTitle" datatype="html">
+        <source>No faces waiting for confirmation</source>
+        <target>No faces waiting for confirmation</target>
+      </trans-unit>
+      <trans-unit id="faceReview.emptyHint" datatype="html">
+        <source>All detected faces have been reviewed. Run the "Scan and Learn Faces" job under Settings → Jobs to scan new photos.</source>
+        <target>All detected faces have been reviewed. Run the "Scan and Learn Faces" job under Settings → Jobs to scan new photos.</target>
+      </trans-unit>
+      <trans-unit id="faceReview.sectionKnown" datatype="html">
+        <source>Known people waiting for confirmation ({count})</source>
+        <target>Known people waiting for confirmation ({count})</target>
+      </trans-unit>
+      <trans-unit id="faceReview.sectionUnknown" datatype="html">
+        <source>New unknown faces ({count})</source>
+        <target>New unknown faces ({count})</target>
+      </trans-unit>
+      <trans-unit id="faceReview.waitingPhotos.one" datatype="html">
+        <source>{count} new photo waiting</source>
+        <target>{count} new photo waiting</target>
+      </trans-unit>
+      <trans-unit id="faceReview.waitingPhotos.other" datatype="html">
+        <source>{count} new photos waiting</source>
+        <target>{count} new photos waiting</target>
+      </trans-unit>
+      <trans-unit id="faceReview.confirmedTotal" datatype="html">
+        <source>{count} confirmed</source>
+        <target>{count} confirmed</target>
+      </trans-unit>
+      <trans-unit id="faceReview.clusterTitle" datatype="html">
+        <source>Unknown person #{index}</source>
+        <target>Unknown person #{index}</target>
+      </trans-unit>
+      <trans-unit id="faceReview.clusterCount" datatype="html">
+        <source>{count} similar photos</source>
+        <target>{count} similar photos</target>
+      </trans-unit>
+      <trans-unit id="faceReview.singlesTitle" datatype="html">
+        <source>Individual unknown faces</source>
+        <target>Individual unknown faces</target>
+      </trans-unit>
+      <trans-unit id="faceReview.singlesCount.one" datatype="html">
+        <source>{count} unassigned face</source>
+        <target>{count} unassigned face</target>
+      </trans-unit>
+      <trans-unit id="faceReview.singlesCount.other" datatype="html">
+        <source>{count} unassigned faces</source>
+        <target>{count} unassigned faces</target>
+      </trans-unit>
+      <trans-unit id="faceReview.backBtn" datatype="html">
+        <source>← Overview</source>
+        <target>← Overview</target>
+      </trans-unit>
+      <trans-unit id="faceReview.confirmAllPerson" datatype="html">
+        <source>Confirm all {count} as "{name}"</source>
+        <target>Confirm all {count} as "{name}"</target>
+      </trans-unit>
+      <trans-unit id="faceReview.confirmOne" datatype="html">
+        <source>✓ Confirm</source>
+        <target>✓ Confirm</target>
+      </trans-unit>
+      <trans-unit id="faceReview.otherPerson" datatype="html">
+        <source>Other person</source>
+        <target>Other person</target>
+      </trans-unit>
+      <trans-unit id="faceReview.dismissOne" datatype="html">
+        <source>Dismiss</source>
+        <target>Dismiss</target>
+      </trans-unit>
+      <trans-unit id="faceReview.assignBtn" datatype="html">
+        <source>Assign</source>
+        <target>Assign</target>
+      </trans-unit>
+      <trans-unit id="faceReview.personPlaceholder" datatype="html">
+        <source>Type or pick a person…</source>
+        <target>Type or pick a person…</target>
+      </trans-unit>
+      <trans-unit id="faceReview.createNewPerson" datatype="html">
+        <source>+ New person: "{name}"</source>
+        <target>+ New person: "{name}"</target>
+      </trans-unit>
+      <trans-unit id="faceReview.clusterAssignBtn" datatype="html">
+        <source>Assign &amp; confirm selected ({count})</source>
+        <target>Assign &amp; confirm selected ({count})</target>
+      </trans-unit>
+      <trans-unit id="faceReview.clusterDismissAll" datatype="html">
+        <source>Dismiss all</source>
+        <target>Dismiss all</target>
+      </trans-unit>
+      <trans-unit id="faceReview.showFullPhoto" datatype="html">
+        <source>Full photo</source>
+        <target>Full photo</target>
+      </trans-unit>
+      <trans-unit id="faceReview.showFaceCrop" datatype="html">
+        <source>Face crop</source>
+        <target>Face crop</target>
+      </trans-unit>
+      <trans-unit id="faceReview.toastConfirmed.one" datatype="html">
+        <source>Saved 1 face as "{name}"</source>
+        <target>Saved 1 face as "{name}"</target>
+      </trans-unit>
+      <trans-unit id="faceReview.toastConfirmed.other" datatype="html">
+        <source>Saved {count} faces as "{name}"</source>
+        <target>Saved {count} faces as "{name}"</target>
+      </trans-unit>
+      <trans-unit id="faceReview.toastDismissed.one" datatype="html">
+        <source>Dismissed 1 suggestion</source>
+        <target>Dismissed 1 suggestion</target>
+      </trans-unit>
+      <trans-unit id="faceReview.toastDismissed.other" datatype="html">
+        <source>Dismissed {count} suggestions</source>
+        <target>Dismissed {count} suggestions</target>
+      </trans-unit>
+      <trans-unit id="faceReview.toastError" datatype="html">
+        <source>Action failed</source>
+        <target>Action failed</target>
+      </trans-unit>
+      <trans-unit id="faceReview.selectFaceAria" datatype="html">
+        <source>Select for batch action</source>
+        <target>Select for batch action</target>
+      </trans-unit>
+    </body>
+  </file>
+</xliff>
