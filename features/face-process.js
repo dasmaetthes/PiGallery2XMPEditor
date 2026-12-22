@@ -231,12 +231,16 @@ class FaceWorkerProcess {
     return task;
   }
 
-  analyseImage(yunetPath, sfacePath, threads, imagePath, extraBoxes = []) {
-    return this.runTask(yunetPath, sfacePath, threads, {
+  analyseImage(yunetPath, sfacePath, threads, imagePath, extraBoxes = [], options = {}) {
+    const payload = {
       type: 'analyse',
       imagePath,
       extraBoxes,
-    });
+    };
+    if (options && Number.isFinite(Number(options.maxSide))) {
+      payload.maxSide = Number(options.maxSide);
+    }
+    return this.runTask(yunetPath, sfacePath, threads, payload);
   }
 
   embedBoxes(yunetPath, sfacePath, threads, imagePath, boxes) {

@@ -769,6 +769,52 @@ const registerTagActions = (extension, options = {}) => {
     }
   );
 
+  // Manually rescan a single photo for new unconfirmed faces
+  extension.RESTApi.post.mediaJsonResponse(
+    ['/xmp/faces-rescan/*mediaPath'],
+    minRole,
+    false,
+    async ({ media, body }) => {
+      if (!media || !media.name) {
+        throw createExtensionError(400, 'Invalid media item.');
+      }
+      if (!isPhotoMedia(media)) {
+        throw createExtensionError(
+          400,
+          'Face scanning is only supported for photos.'
+        );
+      }
+      if (!faceEngine) {
+        throw createExtensionError(400, 'Face recognition engine unavailable.');
+      }
+      const obj = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+      const confirmedRegions =
+        Object.prototype.hasOwnProperty.call(obj, 'regions') && Array.isArray(obj.regions)
+          ? sanitizeFaceRegions(obj.regions, 'regions')
+          : undefined;
+      const config = cfg();
+      const delim = '|';
+      const mediaPath = getRelativeMediaPath(media);
+      const resolved = await readPhotoXmp(
+        extension.paths.ImageFolder,
+        mediaPath,
+        config,
+        extractMediaKeywords(media, delim),
+        extractMediaRating(media),
+        getMediaDimensions(media)
+      );
+      const faces = await faceEngine.rescanPhoto(media, {
+        resolvedXmp: resolved,
+        confirmedRegions,
+      });
+      return {
+        rescanned: true,
+        originalPath: mediaPath,
+        ...faces,
+      };
+    }
+  );
+
   // Save confirmed face regions (standard MWG-RS XMP) and/or dismiss suggestions
   const handleFacesWrite = async ({ media, repository, session, body }) => {
     const obj = body && typeof body === 'object' && !Array.isArray(body) ? body : {};

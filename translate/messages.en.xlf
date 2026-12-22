@@ -21,18 +21,6 @@
         <source>Rating</source>
         <target>Rating</target>
       </trans-unit>
-      <trans-unit id="editor.ratingStars.one" datatype="html">
-        <source>{count} / 5 star</source>
-        <target>{count} / 5 star</target>
-      </trans-unit>
-      <trans-unit id="editor.ratingStars.other" datatype="html">
-        <source>{count} / 5 stars</source>
-        <target>{count} / 5 stars</target>
-      </trans-unit>
-      <trans-unit id="editor.ratingUnrated" datatype="html">
-        <source>Unrated</source>
-        <target>Unrated</target>
-      </trans-unit>
       <trans-unit id="editor.clearRating" datatype="html">
         <source>Clear rating</source>
         <target>Clear rating</target>
@@ -173,9 +161,29 @@
         <source>Face recognition: </source>
         <target>Face recognition: </target>
       </trans-unit>
-      <trans-unit id="editor.manageFacesBtn" datatype="html">
-        <source>Face Review</source>
-        <target>Face Review</target>
+      <trans-unit id="editor.rescanFacesBtn" datatype="html">
+        <source>Rescan faces</source>
+        <target>Rescan faces</target>
+      </trans-unit>
+      <trans-unit id="editor.rescanningFacesBtn" datatype="html">
+        <source>Scanning…</source>
+        <target>Scanning…</target>
+      </trans-unit>
+      <trans-unit id="editor.rescanFoundToast.one" datatype="html">
+        <source>Found 1 new face</source>
+        <target>Found 1 new face</target>
+      </trans-unit>
+      <trans-unit id="editor.rescanFoundToast.other" datatype="html">
+        <source>Found {count} new faces</source>
+        <target>Found {count} new faces</target>
+      </trans-unit>
+      <trans-unit id="editor.rescanNoneToast" datatype="html">
+        <source>No new faces found</source>
+        <target>No new faces found</target>
+      </trans-unit>
+      <trans-unit id="editor.rescanErrorToast" datatype="html">
+        <source>Face scan failed</source>
+        <target>Face scan failed</target>
       </trans-unit>
 
       <!-- Face Review page -->

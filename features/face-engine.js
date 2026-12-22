@@ -85,6 +85,28 @@ function clampThreads(value) {
   return Math.max(1, Math.min(4, num));
 }
 
+function isOverlappingConfirmedBox(a, b) {
+  if (!a || !b) return false;
+  if (faceBoxIoU(a, b) >= 0.3) return true;
+  const ax1 = a.x - a.w / 2;
+  const ax2 = a.x + a.w / 2;
+  const ay1 = a.y - a.h / 2;
+  const ay2 = a.y + a.h / 2;
+  const bx1 = b.x - b.w / 2;
+  const bx2 = b.x + b.w / 2;
+  const by1 = b.y - b.h / 2;
+  const by2 = b.y + b.h / 2;
+  const aCenterInB = a.x >= bx1 && a.x <= bx2 && a.y >= by1 && a.y <= by2;
+  const bCenterInA = b.x >= ax1 && b.x <= ax2 && b.y >= ay1 && b.y <= ay2;
+  if (aCenterInB && bCenterInA) {
+    const areaA = Math.max(1e-6, a.w * a.h);
+    const areaB = Math.max(1e-6, b.w * b.h);
+    const ratio = areaA / areaB;
+    return ratio >= 0.25 && ratio <= 4;
+  }
+  return false;
+}
+
 class FaceRecognitionEngine {
   constructor(extension, options = {}) {
     this.extension = extension;
@@ -408,6 +430,154 @@ class FaceRecognitionEngine {
   }
 
   /**
+   * Manually rescan a single photo for new faces (e.g. from the Edit metadata modal).
+   * Uses the original higher-resolution image when available so smaller faces in
+   * group shots are detected, and surfaces any unconfirmed faces not overlapping
+   * already-confirmed regions. Never writes to .xmp sidecars automatically.
+   */
+  async rescanPhoto(media, options = {}) {
+    const cfg = this.getConfig();
+    if (!cfg.enableFaceRecognition) {
+      throw Object.assign(
+        new Error('Face recognition is disabled in extension settings.'),
+        { status: 400, isExtensionError: true }
+      );
+    }
+    if (this.alpineUnsupported) {
+      throw Object.assign(
+        new Error(
+          'Face recognition is unsupported on Alpine Linux (requires Debian/glibc PiGallery2 image).'
+        ),
+        { status: 400, isExtensionError: true }
+      );
+    }
+
+    const relativePath = getRelativePathFromMedia(media);
+    if (!relativePath || !isSupportedPhotoPath(relativePath)) {
+      throw Object.assign(
+        new Error('Face scanning is only supported for photos.'),
+        { status: 400, isExtensionError: true }
+      );
+    }
+
+    const { yunetPath, sfacePath } = await this.models.ensureModels();
+    const imageFolder =
+      this.extension &&
+      this.extension.paths &&
+      this.extension.paths.ImageFolder;
+
+    let inferenceImagePath = null;
+    if (imageFolder) {
+      const fullOriginal = path.resolve(imageFolder, relativePath);
+      if (fs.existsSync(fullOriginal)) {
+        inferenceImagePath = fullOriginal;
+      }
+    }
+    if (!inferenceImagePath) {
+      inferenceImagePath = await this.resolveImagePathForInference(
+        media,
+        relativePath
+      );
+    }
+    if (!inferenceImagePath) {
+      throw Object.assign(
+        new Error('Could not locate photo file for face scanning.'),
+        { status: 404, isExtensionError: true }
+      );
+    }
+
+    let resolvedXmp = options.resolvedXmp || null;
+    if (!resolvedXmp && imageFolder) {
+      try {
+        resolvedXmp = await readPhotoXmp(
+          imageFolder,
+          relativePath,
+          cfg,
+          (media.metadata && media.metadata.keywords) || [],
+          media.metadata ? media.metadata.rating : undefined,
+          getMediaDimensions(media)
+        );
+      } catch {
+        resolvedXmp = null;
+      }
+    }
+
+    const savedConfirmed = this.collectConfirmedRegions(media, resolvedXmp);
+    const extraBoxes = savedConfirmed.map((r, idx) => ({
+      id: `existing_${idx}`,
+      x: r.x,
+      y: r.y,
+      w: r.w,
+      h: r.h,
+    }));
+
+    const analysis = await this.worker.analyseImage(
+      yunetPath,
+      sfacePath,
+      cfg.faceThreads,
+      inferenceImagePath,
+      extraBoxes,
+      { maxSide: 1280 }
+    );
+
+    const detectedFaces = Array.isArray(analysis && analysis.faces)
+      ? analysis.faces
+      : [];
+    const extraEmbeddings = Array.isArray(analysis && analysis.extraEmbeddings)
+      ? analysis.extraEmbeddings
+      : [];
+
+    const storeEntries = savedConfirmed.map((region, i) => {
+      const found = extraEmbeddings.find((e) => e.id === `existing_${i}`);
+      return {
+        source: 'xmp',
+        status: 'confirmed',
+        personName: region.name,
+        x: region.x,
+        y: region.y,
+        w: region.w,
+        h: region.h,
+        detScore: 1.0,
+        embedding: found ? found.embedding : null,
+      };
+    });
+
+    for (const det of detectedFaces) {
+      if (savedConfirmed.some((c) => isOverlappingConfirmedBox(det, c))) {
+        continue;
+      }
+      storeEntries.push({
+        source: 'detected',
+        status: 'pending',
+        personName: null,
+        x: det.x,
+        y: det.y,
+        w: det.w,
+        h: det.h,
+        detScore: det.score,
+        embedding: det.embedding,
+      });
+    }
+
+    this.store.storeScanResults(relativePath, storeEntries);
+    const { mtimeMs, fileSize } = await this.getFileFingerprint(relativePath);
+    this.store.markPhotoScanned(relativePath, mtimeMs, fileSize);
+
+    const facesResult = this.getPhotoFaces(media, resolvedXmp);
+    const activeConfirmed = Array.isArray(options.confirmedRegions)
+      ? options.confirmedRegions
+      : null;
+
+    if (activeConfirmed && activeConfirmed.length > 0) {
+      facesResult.suggestions = facesResult.suggestions.filter(
+        (s) => !activeConfirmed.some((c) => isOverlappingConfirmedBox(s, c))
+      );
+    }
+
+    return facesResult;
+  }
+
+  /**
    * Register the official PiGallery2 MediaJob for background face learning & detection.
    */
   registerJob() {
@@ -483,7 +653,7 @@ class FaceRecognitionEngine {
       })
     );
 
-    if (!statusInfo.enabled || confirmedRegions.length > 0) {
+    if (!statusInfo.enabled) {
       return {
         ...statusInfo,
         regions: confirmedRegions,
@@ -495,6 +665,9 @@ class FaceRecognitionEngine {
     const suggestions = [];
     for (const entry of stored) {
       if (entry.status !== 'pending') continue;
+      if (confirmedRegions.some((c) => isOverlappingConfirmedBox(entry, c))) {
+        continue;
+      }
 
       const match = entry.embedding
         ? this.store.matchEmbedding(entry.embedding, statusInfo.threshold)

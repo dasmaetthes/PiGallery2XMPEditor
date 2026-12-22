@@ -14,9 +14,6 @@
 const DEFAULT_MESSAGES = {
     'editor.modalTitle': 'Edit metadata',
     'editor.ratingLabel': 'Rating',
-    'editor.ratingStars.one': '{count} / 5 star',
-    'editor.ratingStars.other': '{count} / 5 stars',
-    'editor.ratingUnrated': 'Unrated',
     'editor.clearRating': 'Clear rating',
     'editor.setRatingAria.one': 'Rate {count} star',
     'editor.setRatingAria.other': 'Rate {count} stars',
@@ -52,7 +49,12 @@ const DEFAULT_MESSAGES = {
     'editor.closeFaceBtn': 'Done',
     'editor.faceCreateNew': '+ New person: "{name}"',
     'editor.faceWarningPrefix': 'Face recognition: ',
-    'editor.manageFacesBtn': 'Face Review',
+    'editor.rescanFacesBtn': 'Rescan faces',
+    'editor.rescanningFacesBtn': 'Scanning…',
+    'editor.rescanFoundToast.one': 'Found 1 new face',
+    'editor.rescanFoundToast.other': 'Found {count} new faces',
+    'editor.rescanNoneToast': 'No new faces found',
+    'editor.rescanErrorToast': 'Face scan failed',
 };
 const I18N_CACHE_PREFIX = 'pg2_xmp_i18n_v1_';
 const memoryCatalogCache = new Map();
@@ -159,6 +161,25 @@ function el(tag, className, text) {
 }
 function clamp01(v) {
     return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+function clientFaceBoxIoU(a, b) {
+    if (!a || !b)
+        return 0;
+    const ax1 = a.x - a.w / 2;
+    const ay1 = a.y - a.h / 2;
+    const ax2 = a.x + a.w / 2;
+    const ay2 = a.y + a.h / 2;
+    const bx1 = b.x - b.w / 2;
+    const by1 = b.y - b.h / 2;
+    const bx2 = b.x + b.w / 2;
+    const by2 = b.y + b.h / 2;
+    const iw = Math.max(0, Math.min(ax2, bx2) - Math.max(ax1, bx1));
+    const ih = Math.max(0, Math.min(ay2, by2) - Math.max(ay1, by1));
+    const inter = iw * ih;
+    if (inter <= 0)
+        return 0;
+    const union = a.w * a.h + b.w * b.h - inter;
+    return union > 0 ? inter / union : 0;
 }
 const CLIENT_VIDEO_EXTENSIONS = [
     '.mp4',
@@ -287,6 +308,9 @@ const STYLES = `
   --pg-pill-bg: var(--bs-primary-bg-subtle, #cfe2ff);
   --pg-pill-border: var(--bs-primary-border-subtle, #9ec5fe);
   --pg-pill-fg: var(--bs-primary-text-emphasis, #052c65);
+  --pg-pill-new-bg: var(--bs-success-bg-subtle, #d1e7dd);
+  --pg-pill-new-border: var(--bs-success-border-subtle, #a3cfbb);
+  --pg-pill-new-fg: var(--bs-success-text-emphasis, #0a3622);
   --pg-warn-bg: var(--bs-warning-bg-subtle, #fff3cd);
   --pg-warn-border: var(--bs-warning-border-subtle, #ffe69c);
   --pg-warn-fg: var(--bs-warning-text-emphasis, #664d03);
@@ -320,6 +344,9 @@ const STYLES = `
   --pg-pill-bg: var(--bs-primary-bg-subtle, #031633);
   --pg-pill-border: var(--bs-primary-border-subtle, #084298);
   --pg-pill-fg: var(--bs-primary-text-emphasis, #6ea8fe);
+  --pg-pill-new-bg: var(--bs-success-bg-subtle, #051b11);
+  --pg-pill-new-border: var(--bs-success-border-subtle, #0f5132);
+  --pg-pill-new-fg: var(--bs-success-text-emphasis, #75b798);
   --pg-warn-bg: var(--bs-warning-bg-subtle, #332701);
   --pg-warn-border: var(--bs-warning-border-subtle, #997404);
   --pg-warn-fg: var(--bs-warning-text-emphasis, #ffda6a);
@@ -675,24 +702,11 @@ const STYLES = `
   gap: 0.5rem;
 }
 
-.section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-}
-
 .section-label {
   font-size: 0.8125rem;
   font-weight: 600;
   color: var(--pg-muted);
   margin: 0;
-}
-
-.rating-value {
-  font-size: 0.75rem;
-  color: var(--pg-muted);
-  font-variant-numeric: tabular-nums;
 }
 
 .rating-row {
@@ -704,31 +718,46 @@ const STYLES = `
 .stars {
   display: inline-flex;
   align-items: center;
-  gap: 0.2rem;
-  padding: 0.2rem 0.55rem;
+  gap: 0.15rem;
+  padding: 0.2rem 0.5rem;
   border-radius: var(--pg-radius);
   border: 1px solid var(--pg-border);
   background: var(--pg-surface);
+  transition: border-color 0.15s var(--pg-ease);
+}
+
+.stars:hover {
+  border-color: rgba(255, 193, 7, 0.55);
 }
 
 .star-btn {
   background: transparent;
   border: none;
-  padding: 0.15rem;
+  padding: 0.15rem 0.2rem;
   cursor: pointer;
-  font-size: 1.3rem;
+  font-size: 1.35rem;
   line-height: 1;
   color: var(--pg-star-empty);
-  transition: transform 0.12s var(--pg-ease), color 0.12s var(--pg-ease);
+  transition: transform 0.14s var(--pg-ease), color 0.14s var(--pg-ease), opacity 0.14s var(--pg-ease), filter 0.14s var(--pg-ease);
 }
 
 .star-btn.filled {
   color: var(--pg-star);
 }
 
-.star-btn:hover {
-  transform: scale(1.14);
+.star-btn.hovered {
   color: var(--pg-star);
+  transform: scale(1.1);
+  filter: drop-shadow(0 0 4px rgba(255, 193, 7, 0.35));
+}
+
+.star-btn.hovered.hover-target {
+  transform: scale(1.22);
+}
+
+.star-btn.hover-dim {
+  color: var(--pg-star);
+  opacity: 0.38;
 }
 
 .star-btn:focus-visible {
@@ -786,6 +815,13 @@ const STYLES = `
   font-size: 0.8125rem;
   font-weight: 500;
   line-height: 1.3;
+  transition: background-color 0.15s var(--pg-ease), border-color 0.15s var(--pg-ease), color 0.15s var(--pg-ease);
+}
+
+.pill.pill-new {
+  background: var(--pg-pill-new-bg);
+  border-color: var(--pg-pill-new-border);
+  color: var(--pg-pill-new-fg);
 }
 
 .pill-remove {
@@ -948,7 +984,7 @@ const TEMPLATE = `
         <div class="face-toolbar-actions">
           <button type="button" class="btn-tertiary btn-sm" id="toggle-faces-btn"></button>
           <button type="button" class="btn-tertiary btn-sm" id="add-face-btn"></button>
-          <button type="button" class="btn-tertiary btn-sm" id="manage-faces-btn" hidden></button>
+          <button type="button" class="btn-tertiary btn-sm" id="rescan-faces-btn" hidden></button>
         </div>
       </div>
       <div class="face-draw-hint" id="face-draw-hint" hidden></div>
@@ -975,10 +1011,7 @@ const TEMPLATE = `
 
     <div class="edit-pane">
       <div class="section">
-        <div class="section-head">
-          <div class="section-label" id="lbl-rating"></div>
-          <span class="rating-value" id="rating-value"></span>
-        </div>
+        <div class="section-label" id="lbl-rating"></div>
         <div class="rating-row" id="rating-row"></div>
       </div>
 
@@ -1019,6 +1052,7 @@ export default class PiGallery2XMPEditorElement {
     themeObserver = null;
     destroyed = false;
     tags = [];
+    savedTags = [];
     newlyAdded = [];
     rating = 0;
     delimiter = '|';
@@ -1028,9 +1062,11 @@ export default class PiGallery2XMPEditorElement {
     highlightedIndex = -1;
     userEditedTags = false;
     userEditedRating = false;
+    hoverRating = 0;
     saving = false;
     // Face recognition & MWG-RS face box state
     faceRecognitionEnabled = false;
+    rescanningFaces = false;
     faceProblem = null;
     confirmedFaces = [];
     faceSuggestions = [];
@@ -1136,9 +1172,14 @@ export default class PiGallery2XMPEditorElement {
         this.ctx = context;
         this.ui = ui;
         this.destroyed = false;
+        this.tags = [];
+        this.savedTags = [];
+        this.newlyAdded = [];
         this.userEditedTags = false;
         this.userEditedRating = false;
         this.userEditedFaces = false;
+        this.hoverRating = 0;
+        this.rescanningFaces = false;
         this.confirmedFaces = [];
         this.faceSuggestions = [];
         this.dismissedFaceIds = [];
@@ -1185,6 +1226,7 @@ export default class PiGallery2XMPEditorElement {
             this.q('#photo-name').textContent = this.media.name;
             if (Array.isArray(this.media.metadata?.keywords)) {
                 this.tags = this.normalizeTagList(this.media.metadata.keywords);
+                this.savedTags = [...this.tags];
             }
             if (typeof this.media.metadata?.rating === 'number') {
                 this.rating = Math.max(0, Math.min(5, Math.round(this.media.metadata.rating)));
@@ -1217,8 +1259,11 @@ export default class PiGallery2XMPEditorElement {
         if (typeof photoRes.delimiter === 'string' && photoRes.delimiter.length > 0) {
             this.delimiter = photoRes.delimiter;
         }
-        if (Array.isArray(photoRes.tags) && !this.userEditedTags) {
-            this.tags = this.normalizeTagList(photoRes.tags);
+        if (Array.isArray(photoRes.tags)) {
+            this.savedTags = this.normalizeTagList(photoRes.tags);
+            if (!this.userEditedTags) {
+                this.tags = [...this.savedTags];
+            }
         }
         if (typeof photoRes.rating === 'number' && !this.userEditedRating) {
             this.rating = Math.max(0, Math.min(5, Math.round(photoRes.rating)));
@@ -1431,11 +1476,8 @@ export default class PiGallery2XMPEditorElement {
             }
             this.renderFaces();
         });
-        this.q('#manage-faces-btn').addEventListener('click', () => {
-            const sampleUrl = this.ctx?.api?.url?.('/xmp') || '';
-            const m = sampleUrl.match(/\/extension\/([^/]+)\/xmp/);
-            const extId = m && m[1] ? m[1] : 'PiGallery2XMPEditor';
-            void this.ctx?.navigate?.(`/ext/${extId}/face-review`);
+        this.q('#rescan-faces-btn').addEventListener('click', () => {
+            void this.rescanCurrentPhotoFaces();
         });
         this.q('#face-close-btn').addEventListener('click', () => {
             this.selectedFaceKey = null;
@@ -1827,6 +1869,9 @@ export default class PiGallery2XMPEditorElement {
         }
         try {
             await this.ui.submit(payload);
+            this.savedTags = [...this.tags];
+            this.newlyAdded = [];
+            this.renderAssignedPills();
             const userKey = getUserCacheKey(this.ctx?.user);
             const cached = clientTaxonomyCache.get(userKey);
             if (cached?.data) {
@@ -1840,7 +1885,72 @@ export default class PiGallery2XMPEditorElement {
         finally {
             if (!this.destroyed) {
                 this.saving = false;
+                this.renderFaces();
                 this.renderFooter();
+            }
+        }
+    }
+    async rescanCurrentPhotoFaces() {
+        if (this.rescanningFaces || this.saving || this.isVideo || !this.faceRecognitionEnabled || !this.media || !this.ctx?.api) {
+            return;
+        }
+        this.rescanningFaces = true;
+        this.faceProblem = null;
+        this.renderFaces();
+        try {
+            const res = await this.ctx.api.postJson(
+                this.ctx.api.mediaPath('/xmp/faces-rescan', this.media),
+                {
+                    regions: this.confirmedFaces.map((f) => ({
+                        ...(f.id ? { id: f.id } : {}),
+                        name: f.name,
+                        x: f.x,
+                        y: f.y,
+                        w: f.w,
+                        h: f.h,
+                    })),
+                }
+            );
+            if (this.destroyed || !res)
+                return;
+            this.faceRecognitionEnabled = Boolean(res.enabled);
+            this.faceProblem = res.problem || null;
+            if (!this.userEditedFaces && Array.isArray(res.regions)) {
+                this.confirmedFaces = res.regions.map((r) => ({ ...r }));
+            }
+            const dismissedSet = new Set(this.dismissedFaceIds);
+            const rawSuggestions = Array.isArray(res.suggestions) ? res.suggestions : [];
+            const nextSuggestions = rawSuggestions
+                .filter((s) => !dismissedSet.has(s.id) && !this.confirmedFaces.some((c) => clientFaceBoxIoU(s, c) >= 0.3))
+                .map((s) => ({ ...s }));
+            this.faceSuggestions = nextSuggestions;
+            if (nextSuggestions.length > 0) {
+                this.showFaceBoxes = true;
+            }
+            if (this.knownPeople.length === 0) {
+                void this.hydratePeople(this.ctx);
+            }
+            this.renderFaces();
+            if (nextSuggestions.length > 0) {
+                this.ctx.toast?.success?.(this.trCount('editor.rescanFoundToast', nextSuggestions.length));
+            }
+            else {
+                const toastFn = this.ctx.toast?.info || this.ctx.toast?.success;
+                toastFn?.call(this.ctx.toast, this.tr('editor.rescanNoneToast'));
+            }
+        }
+        catch (err) {
+            if (!this.destroyed) {
+                const msg = err && err.message ? String(err.message) : this.tr('editor.rescanErrorToast');
+                this.faceProblem = msg;
+                this.ctx.toast?.error?.(this.tr('editor.rescanErrorToast'));
+                this.renderFaces();
+            }
+        }
+        finally {
+            if (!this.destroyed) {
+                this.rescanningFaces = false;
+                this.renderFaces();
             }
         }
     }
@@ -1899,9 +2009,12 @@ export default class PiGallery2XMPEditorElement {
             ? this.tr('editor.cancelDrawBtn')
             : this.tr('editor.addFaceBtn');
         addBtn.classList.toggle('active-mode', this.drawingMode);
-        const manageBtn = this.q('#manage-faces-btn');
-        manageBtn.textContent = this.tr('editor.manageFacesBtn');
-        manageBtn.hidden = !this.faceRecognitionEnabled || typeof this.ctx?.navigate !== 'function';
+        const rescanBtn = this.q('#rescan-faces-btn');
+        rescanBtn.textContent = this.rescanningFaces
+            ? this.tr('editor.rescanningFacesBtn')
+            : this.tr('editor.rescanFacesBtn');
+        rescanBtn.disabled = this.rescanningFaces || this.saving;
+        rescanBtn.hidden = !this.faceRecognitionEnabled || this.isVideo;
         drawHint.hidden = !this.drawingMode;
         drawHint.textContent = this.tr('editor.drawHint');
         if (this.faceProblem) {
@@ -2066,28 +2179,69 @@ export default class PiGallery2XMPEditorElement {
             box.appendChild(createBtn);
         }
     }
+    updateRatingVisuals(starsWrap) {
+        const wrap = starsWrap || this.q('#rating-row .stars');
+        if (!wrap)
+            return;
+        const buttons = wrap.querySelectorAll('.star-btn');
+        buttons.forEach((btn, idx) => {
+            const n = idx + 1;
+            const isHoveredRange = this.hoverRating > 0 && n <= this.hoverRating;
+            const isHoverTarget = this.hoverRating > 0 && n === this.hoverRating;
+            const isDimmed = this.hoverRating > 0 && n > this.hoverRating && n <= this.rating;
+            const isFilled = this.hoverRating === 0 && n <= this.rating;
+            btn.classList.toggle('filled', isFilled);
+            btn.classList.toggle('hovered', isHoveredRange);
+            btn.classList.toggle('hover-target', isHoverTarget);
+            btn.classList.toggle('hover-dim', isDimmed);
+        });
+    }
     renderRating() {
-        this.q('#rating-value').textContent =
-            this.rating > 0
-                ? this.trCount('editor.ratingStars', this.rating)
-                : this.tr('editor.ratingUnrated');
         const row = this.q('#rating-row');
         row.replaceChildren();
         const starsWrap = el('div', 'stars');
         starsWrap.setAttribute('role', 'radiogroup');
         starsWrap.setAttribute('aria-label', this.tr('editor.ratingLabel'));
+        starsWrap.addEventListener('mouseleave', () => {
+            if (this.hoverRating !== 0) {
+                this.hoverRating = 0;
+                this.updateRatingVisuals(starsWrap);
+            }
+        });
+        starsWrap.addEventListener('focusout', (e) => {
+            if (!starsWrap.contains(e.relatedTarget) && this.hoverRating !== 0) {
+                this.hoverRating = 0;
+                this.updateRatingVisuals(starsWrap);
+            }
+        });
         for (let n = 1; n <= 5; n++) {
-            const btn = el('button', `star-btn${n <= this.rating ? ' filled' : ''}`, '★');
+            const btn = el('button', 'star-btn', '★');
             btn.type = 'button';
             btn.setAttribute('role', 'radio');
             btn.setAttribute('aria-checked', String(this.rating === n));
             const aria = this.trCount('editor.setRatingAria', n);
             btn.setAttribute('aria-label', aria);
             btn.title = aria;
-            btn.addEventListener('click', () => this.setRating(n));
+            btn.addEventListener('mouseenter', () => {
+                if (this.hoverRating !== n) {
+                    this.hoverRating = n;
+                    this.updateRatingVisuals(starsWrap);
+                }
+            });
+            btn.addEventListener('focus', () => {
+                if (this.hoverRating !== n) {
+                    this.hoverRating = n;
+                    this.updateRatingVisuals(starsWrap);
+                }
+            });
+            btn.addEventListener('click', () => {
+                this.hoverRating = 0;
+                this.setRating(n);
+            });
             starsWrap.appendChild(btn);
         }
         row.appendChild(starsWrap);
+        this.updateRatingVisuals(starsWrap);
         if (this.rating > 0) {
             const clearBtn = el('button', 'btn-tertiary rating-clear', '×');
             clearBtn.type = 'button';
@@ -2095,6 +2249,7 @@ export default class PiGallery2XMPEditorElement {
             clearBtn.title = this.tr('editor.clearRating');
             clearBtn.addEventListener('click', () => {
                 this.userEditedRating = true;
+                this.hoverRating = 0;
                 this.rating = 0;
                 this.renderRating();
             });
@@ -2112,7 +2267,8 @@ export default class PiGallery2XMPEditorElement {
             return;
         }
         for (const tag of this.tags) {
-            const pill = el('span', 'pill');
+            const isUnsavedNew = !this.hasTag(this.savedTags, tag);
+            const pill = el('span', isUnsavedNew ? 'pill pill-new' : 'pill');
             pill.title = formatTagPath(tag, this.delimiter);
             pill.appendChild(el('span', undefined, getLeaf(tag, this.delimiter)));
             const removeBtn = el('button', 'pill-remove', '×');

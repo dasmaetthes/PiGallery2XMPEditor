@@ -458,12 +458,17 @@ if (require.main === module) {
     sfaceSession = await ort.InferenceSession.create(msg.sfacePath, sessionOpts);
   }
 
-  async function decodeImageRgb(imagePath) {
+  async function decodeImageRgb(imagePath, maxSide = YUNET_MAX_SIDE) {
+    const targetSide = clamp(
+      Math.round(Number(maxSide) || YUNET_MAX_SIDE),
+      320,
+      1600
+    );
     const { data, info } = await sharp(imagePath)
       .rotate()
       .resize({
-        width: YUNET_MAX_SIDE,
-        height: YUNET_MAX_SIDE,
+        width: targetSide,
+        height: targetSide,
         fit: 'inside',
         withoutEnlargement: true,
       })
@@ -489,7 +494,10 @@ if (require.main === module) {
   }
 
   async function handleAnalyse(msg) {
-    const { rgb, width, height } = await decodeImageRgb(msg.imagePath);
+    const { rgb, width, height } = await decodeImageRgb(
+      msg.imagePath,
+      msg.maxSide
+    );
     const { data: bgrData, padW, padH } = rgbToYuNetBgrTensor(rgb, width, height);
     const yunetInputName = yunetSession.inputNames[0];
     const yunetTensor = new ort.Tensor('float32', bgrData, [1, 3, padH, padW]);
