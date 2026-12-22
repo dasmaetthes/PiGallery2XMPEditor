@@ -24,26 +24,3 @@ Face recognition is **off by default** (`enableFaceRecognition = false`) so the 
 ## Translations
 
 PiGallery2XMPEditor uses the same **XLIFF 1.2 (`messages.<locale>.xlf`)** translation system as PiGallery2 itself (`translate/messages.en.xlf`, `translate/messages.de.xlf`). To add another language (for example French or Spanish), copy `translate/messages.en.xlf` to `translate/messages.fr.xlf` (or `messages.es.xlf`), translate the `<target>` entries, and reload the extension in PiGallery2 — both the UI and the navigation tab title update automatically.
-
-## REST API
-
-All endpoints are served under your PiGallery2 instance's extension base path:
-
-`<serverUrl>/pgapi/extension/PiGallery2XMPEditor`
-
-Authenticate using your standard PiGallery2 session cookie (from `POST /pgapi/user/login`). All endpoints enforce PiGallery2's user roles and session visibility projections, and responses follow PiGallery2's `{ "error": null, "result": ... }` JSON envelope.
-
-| Method & Path | Role | Purpose |
-| --- | --- | --- |
-| `GET /xmp/capabilities` | Any signed-in user | Detect installation, API version, `canEdit`, `delimiter`, `supportsFaces`, `faceRecognitionEnabled`, and endpoints. |
-| `GET /xmp/photo/<mediaPath>` | `minEditRole` | Read reconciled `tags`, `rating` (`0–5`), `origin`, `conflictStatus`, `folderTags`, and `faces` (`regions` + `suggestions`). |
-| `POST` or `PUT /xmp/photo/<mediaPath>` | `minEditRole` | Update `tags` / `addTags` / `removeTags`, `rating`, and/or confirmed `faces` + `dismissFaceIds`. |
-| `PUT` or `POST /xmp/rating/<mediaPath>` | `minEditRole` | Update star rating (`0–5`, `0` clears) without changing tags. |
-| `GET /xmp/faces/<mediaPath>` | `minEditRole` | Read confirmed MWG-RS `regions` and dynamically matched ONNX `suggestions` for a photo. |
-| `POST` or `PUT /xmp/faces/<mediaPath>` | `minEditRole` | Save confirmed MWG-RS `regions` (0..1 center-based `x, y, w, h`) and/or `dismissFaceIds`. |
-| `GET /xmp/faces-review?person=&limit=` | `minEditRole` | Pending face confirmation overview: known people (`pendingCount`, `photoCount`, `items`), clustered unknown faces (`unknownClusters`), singletons (`unknownSingles`), and `knownPeople`. |
-| `POST /xmp/faces-review/decide` | `minEditRole` | Batch confirm (`action: "confirm"` + `name`) or dismiss (`action: "dismiss"`) up to 100 pending faces across multiple photos in one call. |
-| `GET /xmp/people?q=&limit=` | `minEditRole` | Search known people (`{ people: [{ name, count }] }`) for face name autocomplete. |
-| `POST /xmp/batch` | `minEditRole` | Batch-edit tags and/or ratings on up to 100 photos (`items`: relative paths). |
-| `GET /xmp/taxonomy?q=&limit=` | `minEditRole` | Fetch known tags (`allTags`, `lastFive`, `counts`, `complete`) with optional search & limit (`1–500`). |
-
