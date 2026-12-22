@@ -8,7 +8,7 @@ A PiGallery2 v4.0 extension for editing tags and star ratings on photos and vide
 2. In PiGallery2, go to **Settings → Extensions**, click **↻**, and enable **PiGallery2XMPEditor**.
 3. For Docker/NAS, ensure that `/app/data/images` is writable (`:rw`) (recreate the container after making changes to volumes).
 
-## Optional Local Face Recognition (Raspberry Pi 4+)
+## Optional Local Face Recognition
 
 Face recognition is **off by default** (`enableFaceRecognition = false`) so the extension adds zero CPU/RAM or model-download overhead unless you opt in.
 
@@ -21,11 +21,11 @@ Face recognition is **off by default** (`enableFaceRecognition = false`) so the 
   4. You can also open any photo in the XMP editor to review interactive face boxes (solid blue = confirmed, dashed amber = suggested match `Name · %`, dashed grey = unknown) or click **+ Add face** to draw a new box manually.
   5. **Confirm-first guarantee**: Recognized faces are **never** written to `.xmp` sidecars automatically. Only confirmed face regions are saved as standard MWG-RS `mwg-rs:Regions` (compatible with Adobe Lightroom, digiKam, and PiGallery2) and synced immediately to PiGallery2's database (for videos, confirmed names are saved as searchable keywords alongside `.xmp` sidecar regions).
 
-## Translations (`translate/*.xlf`)
+## Translations
 
 PiGallery2XMPEditor uses the same **XLIFF 1.2 (`messages.<locale>.xlf`)** translation system as PiGallery2 itself (`translate/messages.en.xlf`, `translate/messages.de.xlf`). To add another language (for example French or Spanish), copy `translate/messages.en.xlf` to `translate/messages.fr.xlf` (or `messages.es.xlf`), translate the `<target>` entries, and reload the extension in PiGallery2 — both the UI and the navigation tab title update automatically.
 
-## REST API (for Android / External Clients)
+## REST API
 
 All endpoints are served under your PiGallery2 instance's extension base path:
 
