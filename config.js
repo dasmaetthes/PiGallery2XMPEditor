@@ -11,8 +11,6 @@ const MinEditRole = {
   3: 'User',
   Admin: 4,
   4: 'Admin',
-  Developer: 5,
-  5: 'Developer',
 };
 
 const SidecarNamingMode = {
@@ -129,7 +127,7 @@ decorateProp(
     type: MinEditRole,
     tags: { name: 'Minimum role to edit' },
     description:
-      'Minimum user role allowed to edit tags, ratings, and faces (3 = User, 4 = Admin, 5 = Developer).',
+      'Minimum user role allowed to edit tags, ratings, and faces (3 = User, 4 = Admin).',
   },
   Number
 );
