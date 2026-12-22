@@ -137,6 +137,10 @@
         <source>Confirmed</source>
         <target>Bestätigt</target>
       </trans-unit>
+      <trans-unit id="editor.faceUnsavedBadge" datatype="html">
+        <source>Unsaved</source>
+        <target>Ungespeichert</target>
+      </trans-unit>
       <trans-unit id="editor.faceSuggestedBadge" datatype="html">
         <source>Suggestion · {pct}%</source>
         <target>Vorschlag · {pct}%</target>
@@ -204,6 +208,22 @@
       <trans-unit id="editor.rescanErrorToast" datatype="html">
         <source>Face scan failed</source>
         <target>Gesichterscan fehlgeschlagen</target>
+      </trans-unit>
+      <trans-unit id="editor.unsavedWarning" datatype="html">
+        <source>You have unsaved changes. Save before closing?</source>
+        <target>Du hast ungespeicherte Änderungen. Vor dem Schließen speichern?</target>
+      </trans-unit>
+      <trans-unit id="editor.unsavedDiscardBtn" datatype="html">
+        <source>Discard &amp; close</source>
+        <target>Verwerfen</target>
+      </trans-unit>
+      <trans-unit id="editor.unsavedKeepBtn" datatype="html">
+        <source>Keep editing</source>
+        <target>Weiter bearbeiten</target>
+      </trans-unit>
+      <trans-unit id="editor.unsavedDiscardedToast" datatype="html">
+        <source>Closed with unsaved changes</source>
+        <target>Mit ungespeicherten Änderungen geschlossen</target>
       </trans-unit>
 
       <!-- Face Review page -->

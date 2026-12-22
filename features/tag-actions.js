@@ -676,6 +676,7 @@ const registerTagActions = (extension, options = {}) => {
         folderTags,
         faces,
         reloadGalleryAfterSave: config.reloadGalleryAfterSave !== false,
+        extensionVersion: EXTENSION_VERSION,
       };
     }
   );
@@ -982,6 +983,7 @@ const registerTagActions = (extension, options = {}) => {
         rating: updated.activeRating ?? 0,
         faces: facesPayload,
         reloadGalleryAfterSave: cfg().reloadGalleryAfterSave !== false,
+        extensionVersion: EXTENSION_VERSION,
       };
 
       if (query && (query.includeTaxonomy === 'true' || query.includeTaxonomy === '1')) {
@@ -1168,6 +1170,7 @@ const registerTagActions = (extension, options = {}) => {
     async ({ session, query }) => {
       if (!faceEngine) {
         return {
+          extensionVersion: EXTENSION_VERSION,
           enabled: false,
           status: 'disabled',
           problem: null,
@@ -1186,7 +1189,14 @@ const registerTagActions = (extension, options = {}) => {
           : undefined;
       const limit =
         query && query.limit !== undefined ? Number(query.limit) : 2000;
-      return faceEngine.getPendingReviewOverview(session, { person, limit });
+      const overview = await faceEngine.getPendingReviewOverview(session, {
+        person,
+        limit,
+      });
+      return {
+        extensionVersion: EXTENSION_VERSION,
+        ...overview,
+      };
     }
   );
 

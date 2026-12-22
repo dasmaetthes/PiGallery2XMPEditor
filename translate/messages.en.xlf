@@ -137,6 +137,10 @@
         <source>Confirmed</source>
         <target>Confirmed</target>
       </trans-unit>
+      <trans-unit id="editor.faceUnsavedBadge" datatype="html">
+        <source>Unsaved</source>
+        <target>Unsaved</target>
+      </trans-unit>
       <trans-unit id="editor.faceSuggestedBadge" datatype="html">
         <source>Suggestion · {pct}%</source>
         <target>Suggestion · {pct}%</target>
@@ -204,6 +208,22 @@
       <trans-unit id="editor.rescanErrorToast" datatype="html">
         <source>Face scan failed</source>
         <target>Face scan failed</target>
+      </trans-unit>
+      <trans-unit id="editor.unsavedWarning" datatype="html">
+        <source>You have unsaved changes. Save before closing?</source>
+        <target>You have unsaved changes. Save before closing?</target>
+      </trans-unit>
+      <trans-unit id="editor.unsavedDiscardBtn" datatype="html">
+        <source>Discard &amp; close</source>
+        <target>Discard &amp; close</target>
+      </trans-unit>
+      <trans-unit id="editor.unsavedKeepBtn" datatype="html">
+        <source>Keep editing</source>
+        <target>Keep editing</target>
+      </trans-unit>
+      <trans-unit id="editor.unsavedDiscardedToast" datatype="html">
+        <source>Closed with unsaved changes</source>
+        <target>Closed with unsaved changes</target>
       </trans-unit>
 
       <!-- Face Review page -->

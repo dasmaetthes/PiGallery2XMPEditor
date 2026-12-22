@@ -43,6 +43,7 @@ const DEFAULT_MESSAGES = {
     'editor.cancelDrawBtn': 'Cancel draw',
     'editor.drawHint': 'Drag on the photo to draw a face box…',
     'editor.faceConfirmedBadge': 'Confirmed',
+    'editor.faceUnsavedBadge': 'Unsaved',
     'editor.faceSuggestedBadge': 'Suggestion · {pct}%',
     'editor.faceUnknownBadge': 'Unknown face',
     'editor.faceNewBadge': 'New face',
@@ -60,6 +61,10 @@ const DEFAULT_MESSAGES = {
     'editor.rescanFoundToast.other': 'Found {count} new faces',
     'editor.rescanNoneToast': 'No new faces found',
     'editor.rescanErrorToast': 'Face scan failed',
+    'editor.unsavedWarning': 'You have unsaved changes. Save before closing?',
+    'editor.unsavedDiscardBtn': 'Discard & close',
+    'editor.unsavedKeepBtn': 'Keep editing',
+    'editor.unsavedDiscardedToast': 'Closed with unsaved changes',
 };
 const I18N_CACHE_PREFIX = 'pg2_xmp_i18n_v1_';
 const memoryCatalogCache = new Map();
@@ -455,6 +460,14 @@ const STYLES = `
   background: rgba(13, 110, 253, 0.14);
 }
 
+.face-box.unsaved {
+  border-color: var(--bs-success, #198754);
+}
+
+.face-box.unsaved:hover {
+  background: rgba(25, 135, 84, 0.16);
+}
+
 .face-box.suggested {
   border-style: dashed;
   border-color: var(--pg-star);
@@ -478,6 +491,10 @@ const STYLES = `
   z-index: 3;
 }
 
+.face-box.unsaved.selected {
+  box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px var(--bs-success, #198754);
+}
+
 .face-box-label {
   position: absolute;
   left: 50%;
@@ -495,6 +512,11 @@ const STYLES = `
   color: #ffffff;
   background: rgba(13, 110, 253, 0.9);
   pointer-events: none;
+}
+
+.face-box.unsaved .face-box-label {
+  color: #ffffff;
+  background: rgba(25, 135, 84, 0.92);
 }
 
 .face-box.suggested .face-box-label {
@@ -604,6 +626,12 @@ const STYLES = `
   color: var(--pg-pill-fg);
 }
 
+.face-chip.unsaved {
+  border-color: var(--pg-pill-new-border);
+  background: var(--pg-pill-new-bg);
+  color: var(--pg-pill-new-fg);
+}
+
 .face-chip.suggested {
   border-style: dashed;
   border-color: var(--pg-warn-border);
@@ -621,6 +649,10 @@ const STYLES = `
 .face-chip.selected {
   outline: 2px solid var(--pg-primary);
   outline-offset: 1px;
+}
+
+.face-chip.unsaved.selected {
+  outline-color: var(--bs-success, #198754);
 }
 
 .face-editor-card {
@@ -1036,6 +1068,14 @@ const STYLES = `
   white-space: nowrap;
 }
 
+.version-tag {
+  font-size: 0.75rem;
+  color: var(--pg-muted);
+  opacity: 0.78;
+  user-select: text;
+  white-space: nowrap;
+}
+
 .btn-primary {
   display: inline-flex;
   align-items: center;
@@ -1059,6 +1099,29 @@ const STYLES = `
 .btn-primary:hover:not(:disabled) {
   background: var(--pg-primary-hover);
   border-color: var(--pg-primary-border);
+}
+
+.unsaved-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  margin-top: 0.75rem;
+  padding: 0.6rem 0.8rem;
+  border-radius: var(--pg-radius);
+  border: 1px solid var(--pg-warn-border);
+  background: var(--pg-warn-bg);
+  color: var(--pg-warn-fg);
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+.unsaved-banner-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
 }
 
 .btn-primary:disabled {
@@ -1133,10 +1196,19 @@ const TEMPLATE = `
     </div>
   </div>
 
+  <div class="unsaved-banner" id="unsaved-banner" role="alert" hidden>
+    <span id="unsaved-banner-text"></span>
+    <div class="unsaved-banner-actions">
+      <button type="button" class="btn-tertiary btn-sm" id="unsaved-keep-btn"></button>
+      <button type="button" class="btn-danger-outline btn-sm" id="unsaved-discard-btn"></button>
+      <button type="button" class="btn-primary btn-sm" id="unsaved-save-btn"></button>
+    </div>
+  </div>
   <div class="save-progress-track" id="save-progress" hidden>
     <div class="save-progress-bar"></div>
   </div>
   <div class="footer" id="editor-footer">
+    <span class="version-tag" id="editor-version" hidden></span>
     <div class="save-status" id="save-status" role="status" aria-live="polite" hidden></div>
     <button type="button" class="btn-primary" id="save-btn"></button>
   </div>
@@ -1157,6 +1229,7 @@ export default class PiGallery2XMPEditorElement {
     savedTags = [];
     newlyAdded = [];
     rating = 0;
+    savedRating = 0;
     delimiter = '|';
     taxonomy = { allTags: [], lastFive: [] };
     lastFive = loadLocalLastFive();
@@ -1169,11 +1242,20 @@ export default class PiGallery2XMPEditorElement {
     savePhase = 'idle'; // 'idle' | 'writing' | 'refreshing' | 'error'
     saveError = null;
     reloadGalleryAfterSave = true;
+    extensionVersion = '';
+    unsavedCloseWarning = false;
+    allowCloseWithoutConfirm = false;
+    pendingCloseButton = null;
+    guardedModalContainer = null;
+    guardedModalContent = null;
+    boundModalPointerHandler = null;
+    boundWindowKeydownHandler = null;
     // Face recognition & MWG-RS face box state
     faceRecognitionEnabled = false;
     rescanningFaces = false;
     faceProblem = null;
     confirmedFaces = [];
+    savedConfirmedFaces = [];
     faceSuggestions = [];
     dismissedFaceIds = [];
     knownPeople = [];
@@ -1280,6 +1362,8 @@ export default class PiGallery2XMPEditorElement {
         this.tags = [];
         this.savedTags = [];
         this.newlyAdded = [];
+        this.rating = 0;
+        this.savedRating = 0;
         this.userEditedTags = false;
         this.userEditedRating = false;
         this.userEditedFaces = false;
@@ -1287,8 +1371,12 @@ export default class PiGallery2XMPEditorElement {
         this.saving = false;
         this.savePhase = 'idle';
         this.saveError = null;
+        this.unsavedCloseWarning = false;
+        this.allowCloseWithoutConfirm = false;
+        this.pendingCloseButton = null;
         this.rescanningFaces = false;
         this.confirmedFaces = [];
+        this.savedConfirmedFaces = [];
         this.faceSuggestions = [];
         this.dismissedFaceIds = [];
         this.selectedFaceKey = null;
@@ -1338,6 +1426,7 @@ export default class PiGallery2XMPEditorElement {
             }
             if (typeof this.media.metadata?.rating === 'number') {
                 this.rating = Math.max(0, Math.min(5, Math.round(this.media.metadata.rating)));
+                this.savedRating = this.rating;
             }
         }
         const cachedTax = clientTaxonomyCache.get(getUserCacheKey(context.user));
@@ -1370,14 +1459,20 @@ export default class PiGallery2XMPEditorElement {
         if (typeof photoRes.reloadGalleryAfterSave === 'boolean') {
             this.reloadGalleryAfterSave = photoRes.reloadGalleryAfterSave;
         }
+        if (typeof photoRes.extensionVersion === 'string' && photoRes.extensionVersion) {
+            this.extensionVersion = photoRes.extensionVersion;
+        }
         if (Array.isArray(photoRes.tags)) {
             this.savedTags = this.normalizeTagList(photoRes.tags);
             if (!this.userEditedTags) {
                 this.tags = [...this.savedTags];
             }
         }
-        if (typeof photoRes.rating === 'number' && !this.userEditedRating) {
-            this.rating = Math.max(0, Math.min(5, Math.round(photoRes.rating)));
+        if (typeof photoRes.rating === 'number') {
+            this.savedRating = Math.max(0, Math.min(5, Math.round(photoRes.rating)));
+            if (!this.userEditedRating) {
+                this.rating = this.savedRating;
+            }
         }
         if (Array.isArray(photoRes.folderTags) && photoRes.folderTags.length > 0) {
             this.mergeKnownTags(photoRes.folderTags);
@@ -1389,25 +1484,31 @@ export default class PiGallery2XMPEditorElement {
             this.faceRecognitionEnabled = false;
             this.faceProblem = null;
             this.confirmedFaces = [];
+            this.savedConfirmedFaces = [];
             this.faceSuggestions = [];
         }
-        else if (photoRes.faces && !this.userEditedFaces) {
-            this.faceRecognitionEnabled = Boolean(photoRes.faces.enabled);
-            this.faceProblem = photoRes.faces.problem || null;
-            this.confirmedFaces = Array.isArray(photoRes.faces.regions)
+        else if (photoRes.faces) {
+            const loadedRegions = Array.isArray(photoRes.faces.regions)
                 ? photoRes.faces.regions.map((r) => ({ ...r }))
                 : [];
-            this.faceSuggestions = Array.isArray(photoRes.faces.suggestions)
-                ? photoRes.faces.suggestions.map((s) => ({ ...s }))
-                : [];
-            if (this.faceRecognitionEnabled || this.confirmedFaces.length > 0) {
-                void this.hydratePeople(context);
+            this.savedConfirmedFaces = loadedRegions.map((r) => ({ ...r }));
+            if (!this.userEditedFaces) {
+                this.faceRecognitionEnabled = Boolean(photoRes.faces.enabled);
+                this.faceProblem = photoRes.faces.problem || null;
+                this.confirmedFaces = loadedRegions;
+                this.faceSuggestions = Array.isArray(photoRes.faces.suggestions)
+                    ? photoRes.faces.suggestions.map((s) => ({ ...s }))
+                    : [];
+                if (this.faceRecognitionEnabled || this.confirmedFaces.length > 0) {
+                    void this.hydratePeople(context);
+                }
             }
         }
         this.renderRating();
         this.renderAssignedPills();
         this.renderLastFive();
         this.renderFaces();
+        this.renderFooter();
         if (this.query.trim()) {
             this.renderSuggestions();
         }
@@ -1465,8 +1566,143 @@ export default class PiGallery2XMPEditorElement {
         }
         this.lastFive = mergedLast5.slice(0, 5);
     }
+    isFaceUnsaved(face) {
+        if (!face || !face.name)
+            return false;
+        const lowerName = String(face.name).trim().toLowerCase();
+        return !this.savedConfirmedFaces.some((saved) => {
+            if (String(saved.name || '').trim().toLowerCase() !== lowerName) {
+                return false;
+            }
+            if (face.id && saved.id && face.id === saved.id) {
+                return true;
+            }
+            return clientFaceBoxIoU(face, saved) >= 0.65;
+        });
+    }
+    hasUnsavedChanges() {
+        if (this.tags.length !== this.savedTags.length ||
+            this.tags.some((t) => !this.hasTag(this.savedTags, t))) {
+            return true;
+        }
+        if (this.rating !== this.savedRating) {
+            return true;
+        }
+        if (!this.isVideo) {
+            if (this.draftNewBox !== null)
+                return true;
+            if (this.dismissedFaceIds.length > 0)
+                return true;
+            if (this.confirmedFaces.length !== this.savedConfirmedFaces.length)
+                return true;
+            if (this.confirmedFaces.some((f) => this.isFaceUnsaved(f)))
+                return true;
+        }
+        return false;
+    }
+    showUnsavedCloseWarning() {
+        this.unsavedCloseWarning = true;
+        this.renderFooter();
+        const banner = this.q('#unsaved-banner');
+        if (banner && !banner.hidden) {
+            banner.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+        }
+    }
+    discardAndClose() {
+        this.allowCloseWithoutConfirm = true;
+        this.unsavedCloseWarning = false;
+        this.renderFooter();
+        if (typeof this.ui?.cancel === 'function') {
+            this.ui.cancel();
+            return;
+        }
+        if (typeof this.ui?.close === 'function') {
+            this.ui.close();
+            return;
+        }
+        const closeBtn = this.pendingCloseButton ||
+            this.guardedModalContent?.querySelector?.('.btn-close, button.close, [data-bs-dismiss="modal"], [data-dismiss="modal"]');
+        this.pendingCloseButton = null;
+        if (closeBtn && typeof closeBtn.click === 'function') {
+            closeBtn.click();
+            return;
+        }
+        document.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Escape',
+            code: 'Escape',
+            bubbles: true,
+            cancelable: true,
+        }));
+    }
+    unbindModalCloseGuard() {
+        if (this.guardedModalContainer && this.boundModalPointerHandler) {
+            this.guardedModalContainer.removeEventListener('mousedown', this.boundModalPointerHandler, true);
+            this.guardedModalContainer.removeEventListener('click', this.boundModalPointerHandler, true);
+        }
+        if (this.boundWindowKeydownHandler) {
+            window.removeEventListener('keydown', this.boundWindowKeydownHandler, true);
+        }
+        this.guardedModalContainer = null;
+        this.guardedModalContent = null;
+        this.boundModalPointerHandler = null;
+        this.boundWindowKeydownHandler = null;
+    }
+    bindModalCloseGuard(hostEl) {
+        const modalContent = hostEl?.closest?.('.modal-content') || null;
+        const modalContainer = hostEl?.closest?.('modal-container, .modal') || modalContent?.parentElement?.parentElement || null;
+        if (!modalContainer || modalContainer === this.guardedModalContainer) {
+            return;
+        }
+        this.unbindModalCloseGuard();
+        this.guardedModalContainer = modalContainer;
+        this.guardedModalContent = modalContent;
+        this.boundModalPointerHandler = (e) => {
+            if (this.destroyed || this.allowCloseWithoutConfirm || this.saving || !this.hasUnsavedChanges()) {
+                return;
+            }
+            const target = e.target;
+            if (!(target instanceof Node))
+                return;
+            // Ignore clicks inside our own editor component
+            if (hostEl && hostEl.contains(target))
+                return;
+            const isBackdrop = Boolean(modalContent && !modalContent.contains(target));
+            const closeBtn = target instanceof Element
+                ? target.closest('.btn-close, button.close, [data-bs-dismiss="modal"], [data-dismiss="modal"]')
+                : null;
+            if (isBackdrop || closeBtn) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                e.stopPropagation();
+                if (closeBtn) {
+                    this.pendingCloseButton = closeBtn;
+                }
+                this.showUnsavedCloseWarning();
+            }
+        };
+        this.boundWindowKeydownHandler = (e) => {
+            if (e.key !== 'Escape')
+                return;
+            if (this.destroyed || this.allowCloseWithoutConfirm || this.saving || !this.hasUnsavedChanges()) {
+                return;
+            }
+            // Let inner popovers / face drawing handle Escape first
+            if (this.query.trim() || this.selectedFaceKey || this.drawingMode) {
+                return;
+            }
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            e.stopPropagation();
+            this.showUnsavedCloseWarning();
+        };
+        modalContainer.addEventListener('mousedown', this.boundModalPointerHandler, true);
+        modalContainer.addEventListener('click', this.boundModalPointerHandler, true);
+        window.addEventListener('keydown', this.boundWindowKeydownHandler, true);
+    }
     onDestroy() {
+        const hadUnsaved = !this.allowCloseWithoutConfirm && !this.saving && this.hasUnsavedChanges();
         this.destroyed = true;
+        this.unbindModalCloseGuard();
         this.themeObserver?.disconnect();
         this.themeObserver = null;
         if (this.sizedModalDialog && this.prevModalStyles) {
@@ -1482,6 +1718,10 @@ export default class PiGallery2XMPEditorElement {
         }
         this.sizedModalDialog = null;
         this.prevModalStyles = null;
+        if (hadUnsaved) {
+            const warnFn = this.ctx?.toast?.warning || this.ctx?.toast?.info;
+            warnFn?.call(this.ctx.toast, this.tr('editor.unsavedDiscardedToast'));
+        }
     }
     q(selector) {
         return this.ui.root.querySelector(selector);
@@ -1495,6 +1735,7 @@ export default class PiGallery2XMPEditorElement {
     syncModalTitle() {
         const titleText = this.tr('editor.modalTitle');
         const hostEl = this.ui?.root?.host || this.ui?.root;
+        this.bindModalCloseGuard(hostEl);
         const modalDialog = hostEl?.closest?.('.modal-dialog');
         if (modalDialog && modalDialog !== this.sizedModalDialog) {
             this.prevModalStyles = {
@@ -1651,6 +1892,17 @@ export default class PiGallery2XMPEditorElement {
         this.bindFaceDrawHandlers();
         this.q('#save-btn').addEventListener('click', () => {
             void this.saveSidecar();
+        });
+        this.q('#unsaved-save-btn').addEventListener('click', () => {
+            this.unsavedCloseWarning = false;
+            void this.saveSidecar();
+        });
+        this.q('#unsaved-discard-btn').addEventListener('click', () => {
+            this.discardAndClose();
+        });
+        this.q('#unsaved-keep-btn').addEventListener('click', () => {
+            this.unsavedCloseWarning = false;
+            this.renderFooter();
         });
     }
     bindFaceDrawHandlers() {
@@ -1857,6 +2109,7 @@ export default class PiGallery2XMPEditorElement {
         if (selected.type === 'draft') {
             this.draftNewBox = null;
             this.selectedFaceKey = null;
+            this.clearSaveError();
             this.renderFaces();
             return;
         }
@@ -1960,9 +2213,18 @@ export default class PiGallery2XMPEditorElement {
         return [...prefixMatches, ...otherMatches].slice(0, 6);
     }
     clearSaveError() {
+        this.allowCloseWithoutConfirm = false;
+        let dirtyFooter = false;
         if (this.savePhase === 'error' || this.saveError) {
             this.savePhase = 'idle';
             this.saveError = null;
+            dirtyFooter = true;
+        }
+        if (this.unsavedCloseWarning) {
+            this.unsavedCloseWarning = false;
+            dirtyFooter = true;
+        }
+        if (dirtyFooter) {
             this.renderFooter();
         }
     }
@@ -1972,6 +2234,7 @@ export default class PiGallery2XMPEditorElement {
         this.saving = true;
         this.savePhase = 'writing';
         this.saveError = null;
+        this.unsavedCloseWarning = false;
         this.renderFaces();
         this.renderFooter();
         const activeNewlyAdded = this.newlyAdded.filter((tag) => this.hasTag(this.tags, tag));
@@ -2011,10 +2274,15 @@ export default class PiGallery2XMPEditorElement {
                     this.reloadGalleryAfterSave = saveRes.reloadGalleryAfterSave;
                 }
                 this.savedTags = [...this.tags];
+                this.savedRating = this.rating;
+                this.savedConfirmedFaces = this.confirmedFaces.map((f) => ({ ...f }));
+                this.dismissedFaceIds = [];
+                this.draftNewBox = null;
                 this.newlyAdded = [];
                 this.userEditedTags = false;
                 this.userEditedRating = false;
                 this.userEditedFaces = false;
+                this.allowCloseWithoutConfirm = true;
                 // Update in-memory media metadata immediately so live Angular views reflect edits even when gallery reload is disabled
                 if (this.media) {
                     if (!this.media.metadata) {
@@ -2039,6 +2307,7 @@ export default class PiGallery2XMPEditorElement {
                     }
                 }
                 this.renderAssignedPills();
+                this.renderFaces();
                 const userKey = getUserCacheKey(this.ctx?.user);
                 const cached = clientTaxonomyCache.get(userKey);
                 if (cached?.data) {
@@ -2051,8 +2320,14 @@ export default class PiGallery2XMPEditorElement {
             else {
                 await this.ui.submit(payload);
                 this.savedTags = [...this.tags];
+                this.savedRating = this.rating;
+                this.savedConfirmedFaces = this.confirmedFaces.map((f) => ({ ...f }));
+                this.dismissedFaceIds = [];
+                this.draftNewBox = null;
                 this.newlyAdded = [];
+                this.allowCloseWithoutConfirm = true;
                 this.renderAssignedPills();
+                this.renderFaces();
                 const userKey = getUserCacheKey(this.ctx?.user);
                 const cached = clientTaxonomyCache.get(userKey);
                 if (cached?.data) {
@@ -2239,7 +2514,8 @@ export default class PiGallery2XMPEditorElement {
                 return btn;
             };
             this.confirmedFaces.forEach((face, idx) => {
-                overlay.appendChild(makeBoxEl(face, 'confirmed', face.name, `c:${idx}`));
+                const isUnsaved = this.isFaceUnsaved(face);
+                overlay.appendChild(makeBoxEl(face, isUnsaved ? 'confirmed unsaved' : 'confirmed', face.name, `c:${idx}`));
             });
             for (const s of this.faceSuggestions) {
                 const isSuggested = Boolean(s.suggestedName);
@@ -2261,7 +2537,8 @@ export default class PiGallery2XMPEditorElement {
             chipsEl.hidden = false;
             this.confirmedFaces.forEach((face, idx) => {
                 const key = `c:${idx}`;
-                const chip = el('button', `face-chip confirmed${this.selectedFaceKey === key ? ' selected' : ''}`, face.name);
+                const isUnsaved = this.isFaceUnsaved(face);
+                const chip = el('button', `face-chip confirmed${isUnsaved ? ' unsaved' : ''}${this.selectedFaceKey === key ? ' selected' : ''}`, face.name);
                 chip.type = 'button';
                 chip.addEventListener('click', () => this.selectFace(key));
                 chipsEl.appendChild(chip);
@@ -2296,7 +2573,9 @@ export default class PiGallery2XMPEditorElement {
         quickRow.replaceChildren();
         quickRow.hidden = true;
         if (selected.type === 'confirmed') {
-            badge.textContent = this.tr('editor.faceConfirmedBadge');
+            badge.textContent = this.isFaceUnsaved(selected.item)
+                ? this.tr('editor.faceUnsavedBadge')
+                : this.tr('editor.faceConfirmedBadge');
             removeBtn.textContent = this.tr('editor.removeFaceBtn');
         }
         else if (selected.type === 'draft') {
@@ -2529,11 +2808,22 @@ export default class PiGallery2XMPEditorElement {
         }
     }
     renderFooter() {
+        const unsavedBanner = this.q('#unsaved-banner');
         const progressEl = this.q('#save-progress');
         const footerEl = this.q('#editor-footer');
         const statusEl = this.q('#save-status');
         const saveBtn = this.q('#save-btn');
         const isBusy = this.saving;
+        if (unsavedBanner) {
+            const showUnsaved = this.unsavedCloseWarning && !isBusy && this.hasUnsavedChanges();
+            unsavedBanner.hidden = !showUnsaved;
+            if (showUnsaved) {
+                this.q('#unsaved-banner-text').textContent = this.tr('editor.unsavedWarning');
+                this.q('#unsaved-keep-btn').textContent = this.tr('editor.unsavedKeepBtn');
+                this.q('#unsaved-discard-btn').textContent = this.tr('editor.unsavedDiscardBtn');
+                this.q('#unsaved-save-btn').textContent = this.tr('editor.save');
+            }
+        }
         if (progressEl) {
             progressEl.hidden = !isBusy;
             progressEl.classList.toggle('phase-refreshing', this.savePhase === 'refreshing');
@@ -2541,6 +2831,7 @@ export default class PiGallery2XMPEditorElement {
         if (footerEl) {
             footerEl.classList.toggle('has-progress', isBusy);
         }
+        const versionEl = this.q('#editor-version');
         if (statusEl) {
             statusEl.replaceChildren();
             statusEl.className = 'save-status';
@@ -2566,6 +2857,13 @@ export default class PiGallery2XMPEditorElement {
             }
             else {
                 statusEl.hidden = true;
+            }
+        }
+        if (versionEl) {
+            const showVersion = Boolean(this.extensionVersion) && (!statusEl || statusEl.hidden);
+            versionEl.hidden = !showVersion;
+            if (showVersion) {
+                versionEl.textContent = `v${this.extensionVersion}`;
             }
         }
         saveBtn.disabled = isBusy;

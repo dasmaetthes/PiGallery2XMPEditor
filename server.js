@@ -9,6 +9,7 @@ const {
 const { clearTaxonomyCache } = require('./features/db-sync');
 const { clearI18nCache } = require('./features/xliff-i18n');
 const { FaceRecognitionEngine } = require('./features/face-engine');
+const { version: EXTENSION_VERSION } = require('./package.json');
 
 let faceEngine = null;
 
@@ -23,7 +24,9 @@ let faceEngine = null;
  * - Opt-in local ONNX face detection & recognition (isolated low-priority worker + MediaJob)
  */
 const init = async (extension) => {
-  extension.Logger.info('Initializing PiGallery2XMPEditor (v4.0)...');
+  extension.Logger.info(
+    `Initializing PiGallery2XMPEditor v${EXTENSION_VERSION}...`
+  );
 
   await diagnoseImageMount(extension);
   faceEngine = new FaceRecognitionEngine(extension);
@@ -32,7 +35,9 @@ const init = async (extension) => {
   registerMetadataHook(extension);
   registerTagActions(extension, { faceEngine });
 
-  extension.Logger.info('PiGallery2XMPEditor loaded.');
+  extension.Logger.info(
+    `PiGallery2XMPEditor v${EXTENSION_VERSION} loaded.`
+  );
 };
 
 const cleanUp = async (extension) => {
@@ -49,7 +54,9 @@ const cleanUp = async (extension) => {
   clearTaxonomyCache();
   clearEmbeddedXmpCache();
   clearI18nCache();
-  extension.Logger.info('Unloading PiGallery2XMPEditor.');
+  extension.Logger.info(
+    `Unloading PiGallery2XMPEditor v${EXTENSION_VERSION}.`
+  );
 };
 
-module.exports = { init, cleanUp };
+module.exports = { init, cleanUp, version: EXTENSION_VERSION };

@@ -287,11 +287,24 @@ const STYLES = `
   gap: 0.2rem;
 }
 
+.header-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
 .header h1 {
   margin: 0;
   font-size: 1.35rem;
   font-weight: 600;
   color: var(--pg-fg-emphasis);
+}
+
+.version-tag {
+  font-size: 0.78rem;
+  color: var(--pg-muted);
+  opacity: 0.8;
+  white-space: nowrap;
 }
 
 .subtitle {
@@ -1014,7 +1027,10 @@ const TEMPLATE = `
 <div class="review-page" id="review-root">
   <div class="header">
     <div class="header-left">
-      <h1 id="page-title"></h1>
+      <div class="header-title-row">
+        <h1 id="page-title"></h1>
+        <span class="version-tag" id="page-version" hidden></span>
+      </div>
       <div class="subtitle" id="page-subtitle"></div>
     </div>
     <div class="header-actions">
@@ -1075,6 +1091,14 @@ export default class FaceReviewPage {
 
     renderHeaderLabels() {
         this.q('#page-title').textContent = this.tr('faceReview.title');
+        const versionEl = this.q('#page-version');
+        if (versionEl) {
+            const ver = this.data?.extensionVersion;
+            versionEl.hidden = !ver;
+            if (ver) {
+                versionEl.textContent = `v${ver}`;
+            }
+        }
         const batchBtn = this.q('#batch-mode-btn');
         if (batchBtn) {
             batchBtn.textContent =
@@ -1196,6 +1220,7 @@ export default class FaceReviewPage {
             if (this.destroyed)
                 return;
             this.data = res;
+            this.renderHeaderLabels();
             // If current person/cluster is now empty, return cleanly to overview
             if (this.view.mode === 'person') {
                 const exists = (res.people || []).some((p) => p.name.toLowerCase() === this.view.name.toLowerCase());
