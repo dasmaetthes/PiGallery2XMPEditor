@@ -46,9 +46,17 @@ const VIDEO_EXTENSIONS = [
   '.ts',
 ];
 
+function isVideoMedia(media) {
+  if (!media) return false;
+  if (media.metadata && typeof media.metadata.duration === 'number') {
+    return true;
+  }
+  const lower = String(media.name || '').toLowerCase();
+  return VIDEO_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
 function isPhotoMedia(media) {
-  const lower = String((media && media.name) || '').toLowerCase();
-  return !VIDEO_EXTENSIONS.some((ext) => lower.endsWith(ext));
+  return !isVideoMedia(media);
 }
 
 const TAG_ICON_SVG = {
@@ -471,12 +479,13 @@ async function persistMetadataAndSyncDb({
   faces = undefined,
   dismissFaceIds = [],
 }) {
-  if (!isPhotoMedia(media)) {
-    throw createExtensionError(
-      400,
-      'XMP sidecar editing is supported for photos only.'
-    );
+  if (!media || !media.name) {
+    throw createExtensionError(400, 'Invalid media item.');
   }
+
+  const isPhoto = isPhotoMedia(media);
+  const effectiveFaces = faces;
+  const effectiveDismissFaceIds = dismissFaceIds;
 
   const config = extension.config.getConfig();
   const delim = '|';
@@ -498,12 +507,20 @@ async function persistMetadataAndSyncDb({
       existingRating,
       dims
     );
+    const faceTagsToAdd =
+      !isPhoto && Array.isArray(effectiveFaces)
+        ? effectiveFaces.map((f) => f && f.name).filter(Boolean)
+        : [];
+    const combinedAddTags = [...addTags, ...faceTagsToAdd];
     targetTags = applyIncrementalTagChanges(
       preloadedCurrent.activeTags,
-      addTags,
+      combinedAddTags,
       removeTags,
       delim
     );
+    if (faceTagsToAdd.length > 0) {
+      recordRecentTags(faceTagsToAdd, delim);
+    }
   }
 
   recordRecentTags(newlyAdded, delim);
@@ -516,7 +533,7 @@ async function persistMetadataAndSyncDb({
     normalizedRating,
     existingRating,
     preloadedCurrent,
-    faces !== undefined ? dedupeFaceRegions(faces) : undefined,
+    effectiveFaces !== undefined ? dedupeFaceRegions(effectiveFaces) : undefined,
     dims
   );
 
@@ -528,7 +545,7 @@ async function persistMetadataAndSyncDb({
       media,
       updated.activeTags,
       normalizedRating !== undefined ? normalizedRating : updated.activeRating,
-      faces !== undefined ? updated.activeFaceRegions : undefined
+      isPhoto && effectiveFaces !== undefined ? updated.activeFaceRegions : undefined
     );
     dbSynced = true;
   }
@@ -539,13 +556,14 @@ async function persistMetadataAndSyncDb({
 
   if (
     faceEngine &&
-    (faces !== undefined || (Array.isArray(dismissFaceIds) && dismissFaceIds.length > 0))
+    (effectiveFaces !== undefined ||
+      (Array.isArray(effectiveDismissFaceIds) && effectiveDismissFaceIds.length > 0))
   ) {
     faceEngine.onFacesSaved(
       media,
       mediaPath,
-      faces !== undefined ? faces : updated.activeFaceRegions,
-      dismissFaceIds
+      effectiveFaces !== undefined ? effectiveFaces : updated.activeFaceRegions,
+      effectiveDismissFaceIds
     );
   }
 
@@ -602,18 +620,16 @@ const registerTagActions = (extension, options = {}) => {
     }
   );
 
-  // Read XMP metadata (embedded + companion sidecar) for a specific photo
+  // Read XMP metadata (embedded + companion sidecar) for a specific photo or video
   extension.RESTApi.get.mediaJsonResponse(
     ['/xmp/photo/*mediaPath'],
     minRole,
     false,
     async ({ media, session }) => {
-      if (!isPhotoMedia(media)) {
-        throw createExtensionError(
-          400,
-          'XMP sidecar reading is supported for photos only.'
-        );
+      if (!media || !media.name) {
+        throw createExtensionError(400, 'Invalid media item.');
       }
+      const isPhoto = isPhotoMedia(media);
       const config = cfg();
       const delim = '|';
       const mediaPath = getRelativeMediaPath(media);
@@ -630,18 +646,27 @@ const registerTagActions = (extension, options = {}) => {
         collectFolderTagsForSession(extension, session, media),
       ]);
 
-      const faces = faceEngine
-        ? faceEngine.getPhotoFaces(media, resolved)
-        : {
-            enabled: false,
-            status: 'disabled',
-            problem: null,
-            regions: resolved.activeFaceRegions || [],
-            suggestions: [],
-          };
+      let faces = {
+        enabled: false,
+        status: 'disabled',
+        problem: null,
+        regions: [],
+        suggestions: [],
+      };
+      if (faceEngine) {
+        if (isPhoto) {
+          faces = faceEngine.getPhotoFaces(media, resolved);
+        } else {
+          const videoFaces = faceEngine.getPhotoFaces(media, resolved);
+          if (videoFaces.regions.length > 0 || videoFaces.suggestions.length > 0) {
+            faces = videoFaces;
+          }
+        }
+      }
 
       return {
         delimiter: delim,
+        mediaType: isPhoto ? 'photo' : 'video',
         originalPath: mediaPath,
         sidecarFile: path.basename(resolved.sidecarPath),
         origin: resolved.origin,
@@ -714,11 +739,8 @@ const registerTagActions = (extension, options = {}) => {
     minRole,
     false,
     async ({ media }) => {
-      if (!isPhotoMedia(media)) {
-        throw createExtensionError(
-          400,
-          'Face region editing is supported for photos only.'
-        );
+      if (!media || !media.name) {
+        throw createExtensionError(400, 'Invalid media item.');
       }
       const config = cfg();
       const delim = '|';
@@ -771,14 +793,8 @@ const registerTagActions = (extension, options = {}) => {
       ? sanitizeDismissFaceIds(obj.dismissFaceIds)
       : [];
 
-    // Dismiss-only update does not need to touch the photo's XMP sidecar
+    // Dismiss-only update does not need to touch the media's XMP sidecar
     if (regions === undefined) {
-      if (!isPhotoMedia(media)) {
-        throw createExtensionError(
-          400,
-          'Face region editing is supported for photos only.'
-        );
-      }
       const config = cfg();
       const delim = '|';
       const mediaPath = getRelativeMediaPath(media);
@@ -884,24 +900,32 @@ const registerTagActions = (extension, options = {}) => {
       dismissFaceIds: parsed.dismissFaceIds,
     });
 
+    const isPhoto = isPhotoMedia(media);
+    let facesPayload = {
+      enabled: false,
+      status: 'disabled',
+      problem: null,
+      regions: [],
+      suggestions: [],
+    };
+    if (faceEngine) {
+      const nextFaces = faceEngine.getPhotoFaces(media, updated);
+      if (isPhoto || nextFaces.regions.length > 0 || nextFaces.suggestions.length > 0) {
+        facesPayload = nextFaces;
+      }
+    }
+
     const response = {
       saved: true,
       dbSynced,
+      mediaType: isPhoto ? 'photo' : 'video',
       originalPath: updated.relativePath,
       sidecarFile: path.basename(updated.sidecarPath),
       origin: updated.origin,
       conflictStatus: updated.conflictStatus,
       tags: updated.activeTags,
       rating: updated.activeRating ?? 0,
-      faces: faceEngine
-        ? faceEngine.getPhotoFaces(media, updated)
-        : {
-            enabled: false,
-            status: 'disabled',
-            problem: null,
-            regions: updated.activeFaceRegions || [],
-            suggestions: [],
-          },
+      faces: facesPayload,
     };
 
     if (query && (query.includeTaxonomy === 'true' || query.includeTaxonomy === '1')) {
@@ -1151,12 +1175,12 @@ const registerTagActions = (extension, options = {}) => {
 
       for (const [relPath, group] of byPath.entries()) {
         const media = mediaByPath.get(relPath);
-        if (!media || !isPhotoMedia(media)) {
+        if (!media) {
           failedCount += group.confirms.length + group.dismissIds.length;
           results.push({
             relativePath: relPath,
             ok: false,
-            error: 'Photo not found or not accessible.',
+            error: 'Media not found or not accessible.',
           });
           continue;
         }
@@ -1294,7 +1318,6 @@ const registerTagActions = (extension, options = {}) => {
       lightbox: {},
     },
     when: {
-      media: 'photo',
       minRole,
     },
     action: {

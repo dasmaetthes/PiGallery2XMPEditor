@@ -224,14 +224,14 @@ async function resolveOriginalMediaLocation(
   } catch {
     throw createExtensionError(
       404,
-      `Original photo not found at "${logicalReadPath}" (ImageFolder: "${imageRoot}").`
+      `Original media not found at "${logicalReadPath}" (ImageFolder: "${imageRoot}").`
     );
   }
 
   if (!readStat.isFile()) {
     throw createExtensionError(
       400,
-      `Path does not point to an image file: ${logicalReadPath}`
+      `Path does not point to a media file: ${logicalReadPath}`
     );
   }
 

@@ -25,9 +25,40 @@ const IMAGE_EXTENSIONS = new Set([
   '.bmp',
 ]);
 
+const VIDEO_EXTENSIONS = new Set([
+  '.mp4',
+  '.webm',
+  '.ogv',
+  '.ogg',
+  '.avi',
+  '.mkv',
+  '.mov',
+  '.wmv',
+  '.flv',
+  '.mts',
+  '.m2ts',
+  '.mpg',
+  '.mpeg',
+  '.3gp',
+  '.m4v',
+  '.vob',
+  '.divx',
+  '.xvid',
+  '.ts',
+]);
+
 function isSupportedPhotoPath(relPath) {
   const ext = path.extname(String(relPath || '')).toLowerCase();
   return IMAGE_EXTENSIONS.has(ext);
+}
+
+function isVideoPathOrMedia(media, relPath) {
+  if (media && media.metadata && typeof media.metadata.duration === 'number') {
+    return true;
+  }
+  const candidate = relPath || (media && media.name) || '';
+  const ext = path.extname(String(candidate)).toLowerCase();
+  return VIDEO_EXTENSIONS.has(ext);
 }
 
 function getRelativePathFromMedia(media) {
@@ -171,6 +202,11 @@ class FaceRecognitionEngine {
       } catch {
         // Fall through to original image path
       }
+    }
+
+    // Never feed a raw video file path to sharp/ONNX if thumbnail is unavailable
+    if (isVideoPathOrMedia(media, relativePath)) {
+      return null;
     }
 
     const imageFolder =
@@ -701,9 +737,13 @@ class FaceRecognitionEngine {
         ? this.store.matchEmbedding(entry.embedding, statusInfo.threshold)
         : { suggestedName: null, confidence: 0, candidates: [] };
 
+      const media = visibleMap.get(entry.relativePath);
+      const isVideo = isVideoPathOrMedia(media, entry.relativePath);
+
       const baseItem = {
         id: entry.id,
         relativePath: entry.relativePath,
+        mediaType: isVideo ? 'video' : 'photo',
         x: entry.x,
         y: entry.y,
         w: entry.w,

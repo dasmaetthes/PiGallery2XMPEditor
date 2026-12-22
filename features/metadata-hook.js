@@ -7,63 +7,74 @@ const {
   normalizedFacesToPiGalleryFaces,
 } = require('./db-sync');
 
-const registerMetadataHook = (extension) => {
-  extension.events.gallery.MetadataLoader.loadPhotoMetadata.after(
-    async ({ input, output }) => {
-      try {
-        const fullPath = path.resolve(input[0]);
-        const imageFolder = path.resolve(extension.paths.ImageFolder);
-        const relPath = path.relative(imageFolder, fullPath);
-        if (!relPath || relPath.startsWith('..') || path.isAbsolute(relPath)) {
-          return output;
-        }
-
-        const nativeEmbeddedKeywords = Array.isArray(output.keywords)
-          ? output.keywords.map(String)
-          : [];
-        const nativeEmbeddedRating =
-          typeof output.rating === 'number' ? output.rating : undefined;
-
-        const resolved = await readPhotoXmp(
-          imageFolder,
-          relPath,
-          extension.config.getConfig(),
-          nativeEmbeddedKeywords,
-          nativeEmbeddedRating
-        );
-
-        if (resolved.sidecar.rawXml || resolved.activeTags.length > 0) {
-          output.keywords = resolved.activeTags;
-        }
-        if (resolved.sidecar.rating !== undefined) {
-          output.rating =
-            resolved.sidecar.rating > 0 ? resolved.sidecar.rating : undefined;
-        } else if (
-          output.rating === undefined &&
-          resolved.activeRating !== undefined &&
-          resolved.activeRating > 0
-        ) {
-          output.rating = resolved.activeRating;
-        }
-        if (resolved.sidecar.hasFaceRegionSection) {
-          const dims =
-            output.size && output.size.width > 0 && output.size.height > 0
-              ? { w: output.size.width, h: output.size.height }
-              : resolved.appliedToDimensions;
-          output.faces = normalizedFacesToPiGalleryFaces(
-            resolved.activeFaceRegions,
-            dims
-          );
-        }
-      } catch (err) {
-        extension.Logger.warn(
-          'Failed to reconcile XMP sidecar during indexing:',
-          err
-        );
-      }
+async function reconcileLoadedMetadata(extension, input, output, isVideo) {
+  try {
+    const fullPath = path.resolve(input[0]);
+    const imageFolder = path.resolve(extension.paths.ImageFolder);
+    const relPath = path.relative(imageFolder, fullPath);
+    if (!relPath || relPath.startsWith('..') || path.isAbsolute(relPath)) {
       return output;
     }
+
+    const nativeEmbeddedKeywords = Array.isArray(output.keywords)
+      ? output.keywords.map(String)
+      : [];
+    const nativeEmbeddedRating =
+      typeof output.rating === 'number' ? output.rating : undefined;
+
+    const resolved = await readPhotoXmp(
+      imageFolder,
+      relPath,
+      extension.config.getConfig(),
+      nativeEmbeddedKeywords,
+      nativeEmbeddedRating
+    );
+
+    if (resolved.sidecar.rawXml || resolved.activeTags.length > 0) {
+      output.keywords = resolved.activeTags;
+    }
+    if (resolved.sidecar.rating !== undefined) {
+      output.rating =
+        resolved.sidecar.rating > 0 ? resolved.sidecar.rating : undefined;
+    } else if (
+      output.rating === undefined &&
+      resolved.activeRating !== undefined &&
+      resolved.activeRating > 0
+    ) {
+      output.rating = resolved.activeRating;
+    }
+    if (!isVideo && resolved.sidecar.hasFaceRegionSection) {
+      const dims =
+        output.size && output.size.width > 0 && output.size.height > 0
+          ? { w: output.size.width, h: output.size.height }
+          : resolved.appliedToDimensions;
+      output.faces = normalizedFacesToPiGalleryFaces(
+        resolved.activeFaceRegions,
+        dims
+      );
+    }
+  } catch (err) {
+    extension.Logger.warn(
+      'Failed to reconcile XMP sidecar during indexing:',
+      err
+    );
+  }
+  return output;
+}
+
+const registerMetadataHook = (extension) => {
+  extension.events.gallery.MetadataLoader.loadPhotoMetadata.after(
+    ({ input, output }) => reconcileLoadedMetadata(extension, input, output, false)
   );
+
+  if (
+    extension.events.gallery.MetadataLoader &&
+    extension.events.gallery.MetadataLoader.loadVideoMetadata
+  ) {
+    extension.events.gallery.MetadataLoader.loadVideoMetadata.after(
+      ({ input, output }) => reconcileLoadedMetadata(extension, input, output, true)
+    );
+  }
 
   if (
     extension.events.gallery.IndexingManager &&

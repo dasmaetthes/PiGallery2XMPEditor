@@ -160,6 +160,36 @@ function el(tag, className, text) {
 function clamp01(v) {
     return v < 0 ? 0 : v > 1 ? 1 : v;
 }
+const CLIENT_VIDEO_EXTENSIONS = [
+    '.mp4',
+    '.webm',
+    '.ogv',
+    '.ogg',
+    '.avi',
+    '.mkv',
+    '.mov',
+    '.wmv',
+    '.flv',
+    '.mts',
+    '.m2ts',
+    '.mpg',
+    '.mpeg',
+    '.3gp',
+    '.m4v',
+    '.vob',
+    '.divx',
+    '.xvid',
+    '.ts',
+];
+function isVideoMediaClient(media) {
+    if (!media)
+        return false;
+    if (media.metadata && typeof media.metadata.duration === 'number') {
+        return true;
+    }
+    const lower = String(media.name || '').toLowerCase();
+    return CLIENT_VIDEO_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
 function getMediaSegments(media) {
     const parts = [];
     if (media?.directory?.path) {
@@ -1015,6 +1045,7 @@ export default class PiGallery2XMPEditorElement {
     faceNameQuery = '';
     faceHighlightIdx = -1;
     userEditedFaces = false;
+    isVideo = false;
     sizedModalDialog = null;
     prevModalStyles = null;
     normalizeTagList(list) {
@@ -1115,6 +1146,7 @@ export default class PiGallery2XMPEditorElement {
         this.draftNewBox = null;
         this.drawingMode = false;
         this.media = ui.items[0] ?? null;
+        this.isVideo = isVideoMediaClient(this.media);
         this.locale = resolveLocale(context.locale);
         const cachedMessages = readCachedCatalog(this.locale);
         if (cachedMessages) {
@@ -1194,7 +1226,16 @@ export default class PiGallery2XMPEditorElement {
         if (Array.isArray(photoRes.folderTags) && photoRes.folderTags.length > 0) {
             this.mergeKnownTags(photoRes.folderTags);
         }
-        if (photoRes.faces && !this.userEditedFaces) {
+        if (photoRes.mediaType === 'video') {
+            this.isVideo = true;
+        }
+        if (this.isVideo) {
+            this.faceRecognitionEnabled = false;
+            this.faceProblem = null;
+            this.confirmedFaces = [];
+            this.faceSuggestions = [];
+        }
+        else if (photoRes.faces && !this.userEditedFaces) {
             this.faceRecognitionEnabled = Boolean(photoRes.faces.enabled);
             this.faceProblem = photoRes.faces.problem || null;
             this.confirmedFaces = Array.isArray(photoRes.faces.regions)
@@ -1771,7 +1812,7 @@ export default class PiGallery2XMPEditorElement {
             newlyAdded: activeNewlyAdded,
             rating: this.rating,
         };
-        if (this.userEditedFaces) {
+        if (!this.isVideo && this.userEditedFaces) {
             payload.faces = this.confirmedFaces.map((f) => ({
                 ...(f.id ? { id: f.id } : {}),
                 name: f.name,
@@ -1824,10 +1865,12 @@ export default class PiGallery2XMPEditorElement {
         const warning = this.q('#face-warning');
         const chipsEl = this.q('#face-chips');
         const editorCard = this.q('#face-editor-card');
-        const hasAnyFaceFeature = this.faceRecognitionEnabled ||
-            this.confirmedFaces.length > 0 ||
-            this.faceSuggestions.length > 0 ||
-            Boolean(this.draftNewBox);
+        const hasAnyFaceFeature =
+            !this.isVideo &&
+            (this.faceRecognitionEnabled ||
+                this.confirmedFaces.length > 0 ||
+                this.faceSuggestions.length > 0 ||
+                Boolean(this.draftNewBox));
         if (!hasAnyFaceFeature) {
             toolbar.hidden = true;
             overlay.hidden = true;
