@@ -118,7 +118,8 @@ class FaceStore {
             relative_path TEXT PRIMARY KEY,
             mtime_ms REAL NOT NULL,
             file_size INTEGER NOT NULL,
-            scanned_at INTEGER NOT NULL
+            scanned_at INTEGER NOT NULL,
+            full_scan INTEGER NOT NULL DEFAULT 0
           );
           CREATE TABLE IF NOT EXISTS face_entries (
             id TEXT PRIMARY KEY,
@@ -138,17 +139,29 @@ class FaceStore {
           CREATE INDEX IF NOT EXISTS idx_face_entries_status ON face_entries(status);
         `);
 
+        const scannedCols = this.db.pragma('table_info(scanned_photos)');
+        if (!scannedCols.some((c) => c.name === 'full_scan')) {
+          this.db.exec(
+            `ALTER TABLE scanned_photos ADD COLUMN full_scan INTEGER NOT NULL DEFAULT 0;
+             UPDATE scanned_photos SET full_scan = 1
+             WHERE relative_path NOT IN (
+               SELECT DISTINCT relative_path FROM face_entries WHERE status = 'confirmed'
+             );`
+          );
+        }
+
         this.stmts = {
           getScanned: this.db.prepare(
-            'SELECT relative_path, mtime_ms, file_size, scanned_at FROM scanned_photos WHERE relative_path = ?'
+            'SELECT relative_path, mtime_ms, file_size, scanned_at, full_scan FROM scanned_photos WHERE relative_path = ?'
           ),
           upsertScanned: this.db.prepare(
-            `INSERT INTO scanned_photos (relative_path, mtime_ms, file_size, scanned_at)
-             VALUES (@relativePath, @mtimeMs, @fileSize, @scannedAt)
+            `INSERT INTO scanned_photos (relative_path, mtime_ms, file_size, scanned_at, full_scan)
+             VALUES (@relativePath, @mtimeMs, @fileSize, @scannedAt, @fullScan)
              ON CONFLICT(relative_path) DO UPDATE SET
                mtime_ms = excluded.mtime_ms,
                file_size = excluded.file_size,
-               scanned_at = excluded.scanned_at`
+               scanned_at = excluded.scanned_at,
+               full_scan = excluded.full_scan`
           ),
           getFacesByPath: this.db.prepare(
             `SELECT id, relative_path, source, status, person_name, x, y, w, h, det_score, embedding, updated_at
@@ -294,11 +307,12 @@ class FaceStore {
     }
   }
 
-  isPhotoScanned(relativePath, mtimeMs, fileSize) {
+  isPhotoScanned(relativePath, mtimeMs, fileSize, requireFullScan = false) {
     this.init();
     if (this.mode === 'sqlite') {
       const row = this.stmts.getScanned.get(relativePath);
       if (!row) return false;
+      if (requireFullScan && !row.full_scan) return false;
       if (mtimeMs !== undefined && fileSize !== undefined) {
         return (
           Math.abs(row.mtime_ms - mtimeMs) < 1000 &&
@@ -309,6 +323,15 @@ class FaceStore {
     }
     const row = this.jsonState.scanned[relativePath];
     if (!row) return false;
+    if (requireFullScan) {
+      const hasFull =
+        typeof row.fullScan === 'boolean'
+          ? row.fullScan
+          : !(this.jsonState.faces[relativePath] || []).some(
+              (f) => f.status === 'confirmed'
+            );
+      if (!hasFull) return false;
+    }
     if (mtimeMs !== undefined && fileSize !== undefined) {
       return (
         Math.abs(row.mtimeMs - mtimeMs) < 1000 &&
@@ -318,7 +341,7 @@ class FaceStore {
     return true;
   }
 
-  markPhotoScanned(relativePath, mtimeMs = 0, fileSize = 0) {
+  markPhotoScanned(relativePath, mtimeMs = 0, fileSize = 0, fullScan = false) {
     this.init();
     const now = Date.now();
     if (this.mode === 'sqlite') {
@@ -327,6 +350,7 @@ class FaceStore {
         mtimeMs: Number(mtimeMs) || 0,
         fileSize: Math.round(Number(fileSize) || 0),
         scannedAt: now,
+        fullScan: fullScan ? 1 : 0,
       });
       return;
     }
@@ -334,6 +358,7 @@ class FaceStore {
       mtimeMs: Number(mtimeMs) || 0,
       fileSize: Math.round(Number(fileSize) || 0),
       scannedAt: now,
+      fullScan: Boolean(fullScan),
     };
     this.scheduleJsonFlush();
   }

@@ -57,6 +57,7 @@ class XmpSidecarConfig {
     this.alwaysShowOverlayButton = true;
     this.minEditRole = MinEditRole.Admin;
     this.enableFaceRecognition = false;
+    this.detectNewFacesOnTaggedPhotos = false;
     this.faceMatchThreshold = 0.4;
     this.faceThreads = 2;
   }
@@ -140,6 +141,18 @@ decorateProp(
     tags: { name: 'Enable face recognition' },
     description:
       'Enable local Raspberry Pi 4-friendly face detection & recognition (YuNet + SFace INT8 via ONNX). Off by default; requires a Debian/glibc PiGallery2 image and running the "Scan and Learn Faces" job. Always suggests first and only writes MWG-RS XMP face regions after user confirmation.',
+  },
+  Boolean
+);
+
+decorateProp(
+  XmpSidecarConfig.prototype,
+  'detectNewFacesOnTaggedPhotos',
+  {
+    type: 'boolean',
+    tags: { name: 'Scan tagged photos for additional faces' },
+    description:
+      'When enabled, the "Scan and Learn Faces" job and "Face Review" page also detect and show remaining untagged faces on photos that already have one or more confirmed face regions.',
   },
   Boolean
 );

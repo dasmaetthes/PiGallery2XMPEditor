@@ -132,6 +132,7 @@ class FaceRecognitionEngine {
         : (this.extension && this.extension.config) || {};
     return {
       enableFaceRecognition: Boolean(extCfg.enableFaceRecognition),
+      detectNewFacesOnTaggedPhotos: Boolean(extCfg.detectNewFacesOnTaggedPhotos),
       faceMatchThreshold: clampThreshold(extCfg.faceMatchThreshold),
       faceThreads: clampThreads(extCfg.faceThreads),
       sidecarNaming: extCfg.sidecarNaming || 'append',
@@ -329,8 +330,9 @@ class FaceRecognitionEngine {
     const relativePath = getRelativePathFromMedia(media);
     if (!relativePath || !isSupportedPhotoPath(relativePath)) return;
 
+    const requireFullScan = Boolean(cfg.detectNewFacesOnTaggedPhotos);
     const { mtimeMs, fileSize } = await this.getFileFingerprint(relativePath);
-    if (this.store.isPhotoScanned(relativePath, mtimeMs, fileSize)) {
+    if (this.store.isPhotoScanned(relativePath, mtimeMs, fileSize, requireFullScan)) {
       return;
     }
 
@@ -362,7 +364,7 @@ class FaceRecognitionEngine {
     }
 
     const existingConfirmed = this.collectConfirmedRegions(media, resolvedXmp);
-    if (existingConfirmed.length > 0) {
+    if (existingConfirmed.length > 0 && !cfg.detectNewFacesOnTaggedPhotos) {
       // Photo already has confirmed faces: learn their embeddings only — do NOT look for new faces.
       const boxes = existingConfirmed.map((r, idx) => ({
         id: `existing_${idx}`,
@@ -396,37 +398,67 @@ class FaceRecognitionEngine {
         };
       });
       this.store.storeScanResults(relativePath, storeEntries);
-      this.store.markPhotoScanned(relativePath, mtimeMs, fileSize);
+      this.store.markPhotoScanned(relativePath, mtimeMs, fileSize, false);
       return;
     }
 
-    // No existing faces on this photo: run YuNet detection for new pending faces
+    // Run YuNet detection (either no existing faces yet, or detectNewFacesOnTaggedPhotos is enabled)
+    const extraBoxes = existingConfirmed.map((r, idx) => ({
+      id: `existing_${idx}`,
+      x: r.x,
+      y: r.y,
+      w: r.w,
+      h: r.h,
+    }));
     const analysis = await this.worker.analyseImage(
       yunetPath,
       sfacePath,
       cfg.faceThreads,
       inferenceImagePath,
-      []
+      extraBoxes
     );
 
     const detectedFaces = Array.isArray(analysis && analysis.faces)
       ? analysis.faces
       : [];
+    const extraEmbeddings = Array.isArray(analysis && analysis.extraEmbeddings)
+      ? analysis.extraEmbeddings
+      : [];
 
-    const storeEntries = detectedFaces.map((det) => ({
-      source: 'detected',
-      status: 'pending',
-      personName: null,
-      x: det.x,
-      y: det.y,
-      w: det.w,
-      h: det.h,
-      detScore: det.score,
-      embedding: det.embedding,
-    }));
+    const storeEntries = existingConfirmed.map((region, i) => {
+      const found = extraEmbeddings.find((e) => e.id === `existing_${i}`);
+      return {
+        source: 'xmp',
+        status: 'confirmed',
+        personName: region.name,
+        x: region.x,
+        y: region.y,
+        w: region.w,
+        h: region.h,
+        detScore: 1.0,
+        embedding: found ? found.embedding : null,
+      };
+    });
+
+    for (const det of detectedFaces) {
+      if (existingConfirmed.some((c) => isOverlappingConfirmedBox(det, c))) {
+        continue;
+      }
+      storeEntries.push({
+        source: 'detected',
+        status: 'pending',
+        personName: null,
+        x: det.x,
+        y: det.y,
+        w: det.w,
+        h: det.h,
+        detScore: det.score,
+        embedding: det.embedding,
+      });
+    }
 
     this.store.storeScanResults(relativePath, storeEntries);
-    this.store.markPhotoScanned(relativePath, mtimeMs, fileSize);
+    this.store.markPhotoScanned(relativePath, mtimeMs, fileSize, true);
   }
 
   /**
@@ -561,7 +593,7 @@ class FaceRecognitionEngine {
 
     this.store.storeScanResults(relativePath, storeEntries);
     const { mtimeMs, fileSize } = await this.getFileFingerprint(relativePath);
-    this.store.markPhotoScanned(relativePath, mtimeMs, fileSize);
+    this.store.markPhotoScanned(relativePath, mtimeMs, fileSize, true);
 
     const facesResult = this.getPhotoFaces(media, resolvedXmp);
     const activeConfirmed = Array.isArray(options.confirmedRegions)
@@ -602,12 +634,13 @@ class FaceRecognitionEngine {
           return [];
         }
         if (!Array.isArray(batch)) return [];
+        const requireFullScan = Boolean(cfg.detectNewFacesOnTaggedPhotos);
         const todo = [];
         for (const media of batch) {
           const rel = getRelativePathFromMedia(media);
           if (!rel || !isSupportedPhotoPath(rel)) continue;
           const { mtimeMs, fileSize } = await this.getFileFingerprint(rel);
-          if (!this.store.isPhotoScanned(rel, mtimeMs, fileSize)) {
+          if (!this.store.isPhotoScanned(rel, mtimeMs, fileSize, requireFullScan)) {
             todo.push(media);
           }
         }
@@ -893,6 +926,20 @@ class FaceRecognitionEngine {
       return result;
     };
 
+    const cfg = this.getConfig();
+    const confirmedBoxesCache = new Map();
+    const getConfirmedBoxes = (relPath) => {
+      if (confirmedBoxesCache.has(relPath)) return confirmedBoxesCache.get(relPath);
+      const media = visibleMap.get(relPath);
+      const dbBoxes = extractMediaFaceRegions(media);
+      const storeBoxes = this.store
+        .getFacesForPhoto(relPath)
+        .filter((f) => f.status === 'confirmed');
+      const all = [...dbBoxes, ...storeBoxes];
+      confirmedBoxesCache.set(relPath, all);
+      return all;
+    };
+
     const knownPeople = await this.listPeople(session, '', 300);
     const confirmedCountByLower = new Map();
     for (const kp of knownPeople) {
@@ -904,7 +951,14 @@ class FaceRecognitionEngine {
 
     for (const entry of rawPending) {
       if (!visibleMap.has(entry.relativePath)) continue;
-      if (photoAlreadyHasFaces(entry.relativePath)) continue;
+      if (cfg.detectNewFacesOnTaggedPhotos) {
+        const confirmedBoxes = getConfirmedBoxes(entry.relativePath);
+        if (confirmedBoxes.some((c) => isOverlappingConfirmedBox(entry, c))) {
+          continue;
+        }
+      } else if (photoAlreadyHasFaces(entry.relativePath)) {
+        continue;
+      }
 
       const match = entry.embedding
         ? this.store.matchEmbedding(entry.embedding, statusInfo.threshold)
