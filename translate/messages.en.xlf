@@ -475,6 +475,22 @@
         <source>{count} faces</source>
         <target>{count} faces</target>
       </trans-unit>
+      <trans-unit id="faceReview.batchAllFolders" datatype="html">
+        <source>All folders ({count})</source>
+        <target>All folders ({count})</target>
+      </trans-unit>
+      <trans-unit id="faceReview.batchRootFolder" datatype="html">
+        <source>Root folder</source>
+        <target>Root folder</target>
+      </trans-unit>
+      <trans-unit id="faceReview.batchFolderAria" datatype="html">
+        <source>Filter by folder</source>
+        <target>Filter by folder</target>
+      </trans-unit>
+      <trans-unit id="faceReview.batchMediaAria" datatype="html">
+        <source>Filter by media type</source>
+        <target>Filter by media type</target>
+      </trans-unit>
       <trans-unit id="faceReview.selectFileAria" datatype="html">
         <source>Select all faces in {name}</source>
         <target>Select all faces in {name}</target>

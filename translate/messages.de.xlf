@@ -475,6 +475,22 @@
         <source>{count} faces</source>
         <target>{count} Gesichter</target>
       </trans-unit>
+      <trans-unit id="faceReview.batchAllFolders" datatype="html">
+        <source>All folders ({count})</source>
+        <target>Alle Ordner ({count})</target>
+      </trans-unit>
+      <trans-unit id="faceReview.batchRootFolder" datatype="html">
+        <source>Root folder</source>
+        <target>Hauptordner</target>
+      </trans-unit>
+      <trans-unit id="faceReview.batchFolderAria" datatype="html">
+        <source>Filter by folder</source>
+        <target>Nach Ordner filtern</target>
+      </trans-unit>
+      <trans-unit id="faceReview.batchMediaAria" datatype="html">
+        <source>Filter by media type</source>
+        <target>Nach Medientyp filtern</target>
+      </trans-unit>
       <trans-unit id="faceReview.selectFileAria" datatype="html">
         <source>Select all faces in {name}</source>
         <target>Alle Gesichter in {name} auswählen</target>
