@@ -160,9 +160,14 @@ function extractRdfItemsForNamespace(xml, uri, localName, fallbackPrefixes) {
 
 function extractField(xml, name) {
   const escaped = escapeRegExp(name);
-  const attr = xml.match(new RegExp(`\\b${escaped}\\s*=\\s*"([^"]*)"`, 'i'));
-  if (attr && attr[1].trim()) {
-    return unescapeXml(attr[1]);
+  const attr = xml.match(
+    new RegExp(`(?:^|[\\s<])${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i')
+  );
+  if (attr) {
+    const rawAttr = attr[1] !== undefined ? attr[1] : attr[2];
+    if (rawAttr && rawAttr.trim()) {
+      return unescapeXml(rawAttr);
+    }
   }
   const el = xml.match(
     new RegExp(
@@ -177,6 +182,14 @@ function extractField(xml, name) {
     if (li && li[1].trim()) return unescapeXml(li[1]);
     const text = el[1].replace(/<[^>]+>/g, '').trim();
     if (text) return unescapeXml(text);
+  }
+  return undefined;
+}
+
+function extractFieldForPrefixes(xml, prefixes, localName) {
+  for (const prefix of prefixes) {
+    const val = extractField(xml, `${prefix}:${localName}`);
+    if (val !== undefined) return val;
   }
   return undefined;
 }
@@ -224,11 +237,15 @@ function extractAcdseeCategories(xml, delimiter) {
   const tags = [];
   for (const prefix of prefixes) {
     const escaped = escapeRegExp(`${prefix}:categories`);
-    const attrRe = new RegExp(`\\b${escaped}\\s*=\\s*"([^"]*)"`, 'gi');
+    const attrRe = new RegExp(
+      `(?:^|[\\s<])${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`,
+      'gi'
+    );
     let m;
     while ((m = attrRe.exec(xml)) !== null) {
-      if (m[1]) {
-        tags.push(...parseAcdseeCategoriesTree(unescapeXml(m[1]), delimiter));
+      const val = m[1] !== undefined ? m[1] : m[2];
+      if (val) {
+        tags.push(...parseAcdseeCategoriesTree(unescapeXml(val), delimiter));
       }
     }
     const elRe = new RegExp(
@@ -1120,12 +1137,15 @@ function parseXmpXml(xml, delimiter = DEFAULT_DELIM) {
     )
   );
 
+  const pg2Prefixes = collectPrefixesForUri(xml, XMP_NS_URIS.pg2, ['pg2']);
+  const xmpPrefixes = collectPrefixesForUri(xml, XMP_NS_URIS.xmp, ['xmp', 'xap']);
+
   const authoritativeKeywords =
-    (extractField(xml, 'pg2:AuthoritativeKeywords') || '').toLowerCase() ===
+    (extractFieldForPrefixes(xml, pg2Prefixes, 'AuthoritativeKeywords') || '').toLowerCase() ===
     'true';
 
-  const ratingRaw = extractField(xml, 'xmp:Rating');
-  const msRatingRaw = extractField(xml, 'MicrosoftPhoto:Rating');
+  const ratingRaw = extractFieldForPrefixes(xml, xmpPrefixes, 'Rating');
+  const msRatingRaw = extractFieldForPrefixes(xml, msPrefixes, 'Rating');
   let rating = normalizeStarRating(ratingRaw);
   if (rating === undefined && msRatingRaw !== undefined) {
     const msNum = Number(msRatingRaw);
@@ -1152,16 +1172,18 @@ function parseXmpXml(xml, delimiter = DEFAULT_DELIM) {
     appliedToDimensions: facesParsed.appliedToDimensions,
     hasFaceRegionSection: facesParsed.hasFaceRegionSection,
     tiffOrientation,
-    label: extractField(xml, 'xmp:Label'),
-    title: extractField(xml, 'dc:title'),
-    description: extractField(xml, 'dc:description'),
-    creatorTool: extractField(xml, 'xmp:CreatorTool'),
-    metadataDate: extractField(xml, 'xmp:MetadataDate'),
+    label: extractFieldForPrefixes(xml, xmpPrefixes, 'Label'),
+    title: extractFieldForPrefixes(xml, dcPrefixes, 'title'),
+    description: extractFieldForPrefixes(xml, dcPrefixes, 'description'),
+    creatorTool: extractFieldForPrefixes(xml, xmpPrefixes, 'CreatorTool'),
+    metadataDate: extractFieldForPrefixes(xml, xmpPrefixes, 'MetadataDate'),
     rawXml: xml,
   };
 }
 
 module.exports = {
+  XMP_NS_URIS,
+  collectPrefixesForUri,
   normalizeStarRating,
   starsToMicrosoftRating,
   microsoftRatingToStars,

@@ -498,20 +498,24 @@ class FaceRecognitionEngine {
       this.extension.paths &&
       this.extension.paths.ImageFolder;
 
-    let inferenceImagePath = null;
-    if (imageFolder) {
-      const fullOriginal = path.resolve(imageFolder, relativePath);
-      if (fs.existsSync(fullOriginal)) {
-        inferenceImagePath = fullOriginal;
-      }
+    const fullOriginal = imageFolder
+      ? path.resolve(imageFolder, relativePath)
+      : null;
+    const hasOriginal = Boolean(fullOriginal && fs.existsSync(fullOriginal));
+    const thumbOrFallback = await this.resolveImagePathForInference(
+      media,
+      relativePath
+    );
+
+    const attempts = [];
+    if (hasOriginal) {
+      attempts.push({ imagePath: fullOriginal, maxSide: 1280, label: 'original@1280' });
+      attempts.push({ imagePath: fullOriginal, maxSide: 640, label: 'original@640' });
     }
-    if (!inferenceImagePath) {
-      inferenceImagePath = await this.resolveImagePathForInference(
-        media,
-        relativePath
-      );
+    if (thumbOrFallback && thumbOrFallback !== fullOriginal) {
+      attempts.push({ imagePath: thumbOrFallback, maxSide: 640, label: 'thumbnail@640' });
     }
-    if (!inferenceImagePath) {
+    if (attempts.length === 0) {
       throw Object.assign(
         new Error('Could not locate photo file for face scanning.'),
         { status: 404, isExtensionError: true }
@@ -543,14 +547,50 @@ class FaceRecognitionEngine {
       h: r.h,
     }));
 
-    const analysis = await this.worker.analyseImage(
-      yunetPath,
-      sfacePath,
-      cfg.faceThreads,
-      inferenceImagePath,
-      extraBoxes,
-      { maxSide: 1280 }
-    );
+    let analysis = null;
+    let lastErr = null;
+    for (let i = 0; i < attempts.length; i++) {
+      const attempt = attempts[i];
+      try {
+        analysis = await this.worker.analyseImage(
+          yunetPath,
+          sfacePath,
+          cfg.faceThreads,
+          attempt.imagePath,
+          extraBoxes,
+          { maxSide: attempt.maxSide }
+        );
+        break;
+      } catch (err) {
+        lastErr = err;
+        const msg = (err && err.message) || String(err);
+        if (this.logger && i < attempts.length - 1) {
+          this.logger.warn(
+            `Face rescan (${attempt.label}) failed on "${relativePath}": ${msg}; retrying with fallback...`
+          );
+        }
+        // Fatal runtime/environment errors won't be resolved by retrying another image size
+        if (
+          msg.includes('Alpine Linux') ||
+          msg.includes('onnxruntime-node') ||
+          msg.includes('shut down')
+        ) {
+          break;
+        }
+      }
+    }
+
+    if (!analysis) {
+      const reason =
+        (lastErr && lastErr.message) || 'Face recognition worker failed.';
+      if (this.logger) {
+        this.logger.warn(`Face rescan failed on "${relativePath}": ${reason}`);
+      }
+      throw Object.assign(new Error(reason), {
+        status: 500,
+        isExtensionError: true,
+      });
+    }
 
     const detectedFaces = Array.isArray(analysis && analysis.faces)
       ? analysis.faces

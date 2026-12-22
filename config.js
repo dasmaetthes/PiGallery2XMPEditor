@@ -32,6 +32,15 @@ const XmpConflictStrategy = {
   Union: 'union',
 };
 
+const TileOverlayButtonMode = {
+  /** Always show the edit button on gallery media tiles. */
+  Always: 'always',
+  /** Show the edit button only when hovering over a gallery media tile. */
+  Hover: 'hover',
+  /** Hide the edit button on gallery media tiles (only show in the lightbox). */
+  Never: 'never',
+};
+
 /**
  * Standard TypeScript-compatible decorator helper matching PiGallery2's own
  * compiled JS extensions (e.g. smart-search-extension). Captures any returned
@@ -54,7 +63,8 @@ class XmpSidecarConfig {
     this.sidecarNaming = SidecarNamingMode.Append;
     this.conflictStrategy = XmpConflictStrategy.MergePreserveEmbedded;
     this.immediateDbSync = true;
-    this.alwaysShowOverlayButton = true;
+    this.reloadGalleryAfterSave = true;
+    this.tileOverlayButtonMode = TileOverlayButtonMode.Always;
     this.minEditRole = MinEditRole.Admin;
     this.enableFaceRecognition = false;
     this.detectNewFacesOnTaggedPhotos = false;
@@ -111,14 +121,33 @@ decorateProp(
 
 decorateProp(
   XmpSidecarConfig.prototype,
-  'alwaysShowOverlayButton',
+  'reloadGalleryAfterSave',
   {
     type: 'boolean',
-    tags: { name: 'Always show tile edit button' },
+    tags: { name: 'Reload gallery after save' },
     description:
-      'Show the official PiGallery2 overlay tag button permanently on media tiles (true) or only on hover (false). Reload the extension (↻) or restart PiGallery2 after changing this setting.',
+      'Reload the current gallery folder after saving so PiGallery2 info panels update immediately (true), or close the editor instantly for fast consecutive tagging (false; PiGallery2 updates on next folder change or manual reload). Reload the extension (↻) or restart PiGallery2 after changing this setting.',
   },
   Boolean
+);
+
+decorateProp(
+  XmpSidecarConfig.prototype,
+  'tileOverlayButtonMode',
+  {
+    type: 'string',
+    tags: {
+      name: 'Tile overlay edit button',
+      uiOptions: [
+        TileOverlayButtonMode.Always,
+        TileOverlayButtonMode.Hover,
+        TileOverlayButtonMode.Never,
+      ],
+    },
+    description:
+      'Controls when the edit button appears on gallery media tiles: "always", "hover" (only on hover), or "never" (lightbox only). Reload the extension (↻) or restart PiGallery2 after changing this setting.',
+  },
+  String
 );
 
 decorateProp(
@@ -196,6 +225,7 @@ module.exports = {
   MinEditRole,
   SidecarNamingMode,
   XmpConflictStrategy,
+  TileOverlayButtonMode,
   XmpSidecarConfig: DecoratedXmpSidecarConfig,
   initConfig,
 };

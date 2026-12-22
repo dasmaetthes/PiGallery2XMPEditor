@@ -69,6 +69,26 @@
         <source>Saving…</source>
         <target>Saving…</target>
       </trans-unit>
+      <trans-unit id="editor.savingSidecar" datatype="html">
+        <source>Saving sidecar &amp; database…</source>
+        <target>Saving sidecar &amp; database…</target>
+      </trans-unit>
+      <trans-unit id="editor.refreshingGallery" datatype="html">
+        <source>Sidecar saved — refreshing gallery…</source>
+        <target>Sidecar saved — refreshing gallery…</target>
+      </trans-unit>
+      <trans-unit id="editor.savedStatus" datatype="html">
+        <source>Sidecar saved</source>
+        <target>Sidecar saved</target>
+      </trans-unit>
+      <trans-unit id="editor.savedBtn" datatype="html">
+        <source>Saved</source>
+        <target>Saved</target>
+      </trans-unit>
+      <trans-unit id="editor.saveError" datatype="html">
+        <source>Save failed</source>
+        <target>Save failed</target>
+      </trans-unit>
       <trans-unit id="editor.savedToast" datatype="html">
         <source>Sidecar &amp; PiGallery2 DB saved</source>
         <target>Sidecar &amp; PiGallery2 DB saved</target>

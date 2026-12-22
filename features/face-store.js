@@ -388,20 +388,28 @@ class FaceStore {
   saveFacesForPhoto(relativePath, entries) {
     this.init();
     const now = Date.now();
-    const cleanEntries = entries.map((e) => ({
-      id: e.id || generateFaceId(),
-      relativePath,
-      source: e.source || 'detected',
-      status: e.status || 'pending',
-      personName: e.personName ? String(e.personName).trim() : null,
-      x: roundBox(e.x),
-      y: roundBox(e.y),
-      w: roundBox(e.w),
-      h: roundBox(e.h),
-      detScore: Number.isFinite(e.detScore) ? Number(e.detScore) : 1.0,
-      embedding: e.embedding ? normalizeEmbedding(e.embedding) : null,
-      updatedAt: e.updatedAt || now,
-    }));
+    const usedIds = new Set();
+    const cleanEntries = entries.map((e) => {
+      let id = e.id || generateFaceId();
+      while (usedIds.has(id)) {
+        id = generateFaceId();
+      }
+      usedIds.add(id);
+      return {
+        id,
+        relativePath,
+        source: e.source || 'detected',
+        status: e.status || 'pending',
+        personName: e.personName ? String(e.personName).trim() : null,
+        x: roundBox(e.x),
+        y: roundBox(e.y),
+        w: roundBox(e.w),
+        h: roundBox(e.h),
+        detScore: Number.isFinite(e.detScore) ? Number(e.detScore) : 1.0,
+        embedding: e.embedding ? normalizeEmbedding(e.embedding) : null,
+        updatedAt: e.updatedAt || now,
+      };
+    });
 
     if (this.mode === 'sqlite') {
       const tx = this.db.transaction((rel, list) => {
@@ -441,16 +449,30 @@ class FaceStore {
     const existing = this.getFacesForPhoto(relativePath);
     const dismissed = existing.filter((e) => e.status === 'dismissed');
 
+    const usedIds = new Set();
+    const claimId = (preferredId) => {
+      if (preferredId && !usedIds.has(preferredId)) {
+        usedIds.add(preferredId);
+        return preferredId;
+      }
+      let nextId = generateFaceId();
+      while (usedIds.has(nextId)) {
+        nextId = generateFaceId();
+      }
+      usedIds.add(nextId);
+      return nextId;
+    };
+
     const merged = [];
     for (const entry of newEntries) {
       if (entry.status === 'pending') {
         const wasDismissed = dismissed.find(
-          (d) => faceBoxIoU(d, entry) >= 0.45
+          (d) => !usedIds.has(d.id) && faceBoxIoU(d, entry) >= 0.45
         );
         if (wasDismissed) {
           merged.push({
             ...entry,
-            id: wasDismissed.id,
+            id: claimId(wasDismissed.id),
             status: 'dismissed',
             personName: null,
           });
@@ -458,24 +480,27 @@ class FaceStore {
         }
         // Keep stable ID if already present as pending
         const prevPending = existing.find(
-          (p) => p.status === 'pending' && faceBoxIoU(p, entry) >= 0.45
+          (p) =>
+            p.status === 'pending' &&
+            !usedIds.has(p.id) &&
+            faceBoxIoU(p, entry) >= 0.45
         );
         merged.push({
           ...entry,
-          id: prevPending ? prevPending.id : entry.id || generateFaceId(),
+          id: claimId(prevPending ? prevPending.id : entry.id),
         });
       } else {
         merged.push({
           ...entry,
-          id: entry.id || generateFaceId(),
+          id: claimId(entry.id),
         });
       }
     }
 
     // Preserve dismissed entries that weren't re-detected this pass
     for (const d of dismissed) {
-      if (!merged.some((m) => m.id === d.id)) {
-        merged.push(d);
+      if (!usedIds.has(d.id)) {
+        merged.push({ ...d, id: claimId(d.id) });
       }
     }
 

@@ -146,11 +146,15 @@ class FaceWorkerProcess {
     this.child = child;
     this.childReady = false;
 
+    let lastStderr = '';
     if (child.stderr) {
       child.stderr.on('data', (chunk) => {
         const text = String(chunk).trim();
-        if (text && this.logger) {
-          this.logger.debug(`[face-worker stderr] ${text}`);
+        if (text) {
+          lastStderr = text.slice(-400);
+          if (this.logger) {
+            this.logger.debug(`[face-worker stderr] ${text}`);
+          }
         }
       });
     }
@@ -173,7 +177,9 @@ class FaceWorkerProcess {
       this.child = null;
       this.childReady = false;
       this.clearIdleTimer();
-      const reason = `exit code=${code} signal=${signal}`;
+      const reason = `exit code=${code} signal=${signal}${
+        lastStderr ? `: ${lastStderr}` : ''
+      }`;
       if (this.pending.size > 0) {
         const err = new Error(`Face worker exited unexpectedly (${reason})`);
         for (const entry of this.pending.values()) {

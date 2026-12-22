@@ -26,6 +26,11 @@ const DEFAULT_MESSAGES = {
     'editor.lastFive': 'Last 5',
     'editor.save': 'Save',
     'editor.saving': 'Saving…',
+    'editor.savingSidecar': 'Saving sidecar & database…',
+    'editor.refreshingGallery': 'Sidecar saved — refreshing gallery…',
+    'editor.savedStatus': 'Sidecar saved',
+    'editor.savedBtn': 'Saved',
+    'editor.saveError': 'Save failed',
     'editor.savedToast': 'Sidecar & PiGallery2 DB saved',
     'editor.faceWord.one': '{count} face',
     'editor.faceWord.other': '{count} faces',
@@ -936,15 +941,106 @@ const STYLES = `
   font-weight: 500;
 }
 
+.save-progress-track {
+  position: relative;
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--pg-surface-2);
+  overflow: hidden;
+  margin-top: 0.75rem;
+}
+
+.save-progress-bar {
+  position: absolute;
+  inset: 0;
+  width: 40%;
+  border-radius: 999px;
+  background: var(--pg-primary);
+  animation: xmp-progress-slide 1.15s ease-in-out infinite;
+}
+
+.save-progress-track.phase-refreshing .save-progress-bar {
+  background: var(--pg-pill-new-fg);
+  opacity: 0.85;
+}
+
+@keyframes xmp-progress-slide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
+@keyframes xmp-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.xmp-spinner {
+  display: inline-block;
+  width: 0.85rem;
+  height: 0.85rem;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: xmp-spin 0.7s linear infinite;
+  flex-shrink: 0;
+}
+
 .footer {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
   padding-top: 0.9rem;
   border-top: 1px solid var(--pg-separator);
   margin-top: 0.5rem;
 }
 
+.footer.has-progress {
+  margin-top: 0.35rem;
+  border-top: none;
+  padding-top: 0.55rem;
+}
+
+.save-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--pg-muted);
+}
+
+.save-status.phase-refreshing {
+  color: var(--pg-pill-new-fg);
+}
+
+.save-status.phase-error {
+  color: var(--pg-danger);
+}
+
+.save-status-check {
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.save-status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
   background: var(--pg-primary);
   color: #ffffff;
   border: 1px solid var(--pg-primary);
@@ -955,6 +1051,8 @@ const STYLES = `
   font-size: 0.875rem;
   line-height: 1.4;
   cursor: pointer;
+  flex-shrink: 0;
+  margin-left: auto;
   transition: background-color 0.15s var(--pg-ease), border-color 0.15s var(--pg-ease);
 }
 
@@ -964,7 +1062,7 @@ const STYLES = `
 }
 
 .btn-primary:disabled {
-  opacity: 0.65;
+  opacity: 0.72;
   cursor: wait;
 }
 `;
@@ -1035,7 +1133,11 @@ const TEMPLATE = `
     </div>
   </div>
 
-  <div class="footer">
+  <div class="save-progress-track" id="save-progress" hidden>
+    <div class="save-progress-bar"></div>
+  </div>
+  <div class="footer" id="editor-footer">
+    <div class="save-status" id="save-status" role="status" aria-live="polite" hidden></div>
     <button type="button" class="btn-primary" id="save-btn"></button>
   </div>
 </div>
@@ -1064,6 +1166,9 @@ export default class PiGallery2XMPEditorElement {
     userEditedRating = false;
     hoverRating = 0;
     saving = false;
+    savePhase = 'idle'; // 'idle' | 'writing' | 'refreshing' | 'error'
+    saveError = null;
+    reloadGalleryAfterSave = true;
     // Face recognition & MWG-RS face box state
     faceRecognitionEnabled = false;
     rescanningFaces = false;
@@ -1179,6 +1284,9 @@ export default class PiGallery2XMPEditorElement {
         this.userEditedRating = false;
         this.userEditedFaces = false;
         this.hoverRating = 0;
+        this.saving = false;
+        this.savePhase = 'idle';
+        this.saveError = null;
         this.rescanningFaces = false;
         this.confirmedFaces = [];
         this.faceSuggestions = [];
@@ -1258,6 +1366,9 @@ export default class PiGallery2XMPEditorElement {
             return;
         if (typeof photoRes.delimiter === 'string' && photoRes.delimiter.length > 0) {
             this.delimiter = photoRes.delimiter;
+        }
+        if (typeof photoRes.reloadGalleryAfterSave === 'boolean') {
+            this.reloadGalleryAfterSave = photoRes.reloadGalleryAfterSave;
         }
         if (Array.isArray(photoRes.tags)) {
             this.savedTags = this.normalizeTagList(photoRes.tags);
@@ -1697,6 +1808,7 @@ export default class PiGallery2XMPEditorElement {
         if (!selected)
             return;
         this.userEditedFaces = true;
+        this.clearSaveError();
         this.rememberKnownPerson(cleanName);
         if (selected.type === 'confirmed') {
             this.confirmedFaces[selected.index] = {
@@ -1749,6 +1861,7 @@ export default class PiGallery2XMPEditorElement {
             return;
         }
         this.userEditedFaces = true;
+        this.clearSaveError();
         if (selected.type === 'confirmed') {
             this.confirmedFaces = this.confirmedFaces.filter((_, i) => i !== selected.index);
         }
@@ -1785,6 +1898,7 @@ export default class PiGallery2XMPEditorElement {
         if (!tag)
             return;
         this.userEditedTags = true;
+        this.clearSaveError();
         if (!this.hasTag(this.tags, tag)) {
             this.tags = [...this.tags, tag];
             if (!this.hasTag(this.newlyAdded, tag)) {
@@ -1808,6 +1922,7 @@ export default class PiGallery2XMPEditorElement {
     }
     toggleTag(tag) {
         this.userEditedTags = true;
+        this.clearSaveError();
         if (this.hasTag(this.tags, tag)) {
             const lower = tag.toLowerCase();
             this.tags = this.tags.filter((t) => t.toLowerCase() !== lower);
@@ -1819,6 +1934,7 @@ export default class PiGallery2XMPEditorElement {
     }
     setRating(stars) {
         this.userEditedRating = true;
+        this.clearSaveError();
         const next = Math.max(0, Math.min(5, Math.round(stars)));
         this.rating = this.rating === next ? 0 : next;
         this.renderRating();
@@ -1843,10 +1959,20 @@ export default class PiGallery2XMPEditorElement {
         }
         return [...prefixMatches, ...otherMatches].slice(0, 6);
     }
+    clearSaveError() {
+        if (this.savePhase === 'error' || this.saveError) {
+            this.savePhase = 'idle';
+            this.saveError = null;
+            this.renderFooter();
+        }
+    }
     async saveSidecar() {
         if (this.saving)
             return;
         this.saving = true;
+        this.savePhase = 'writing';
+        this.saveError = null;
+        this.renderFaces();
         this.renderFooter();
         const activeNewlyAdded = this.newlyAdded.filter((tag) => this.hasTag(this.tags, tag));
         const payload = {
@@ -1867,24 +1993,88 @@ export default class PiGallery2XMPEditorElement {
                 payload.dismissFaceIds = this.dismissedFaceIds;
             }
         }
+        const canDirectSave = Boolean(
+            this.media &&
+            this.ctx?.api &&
+            typeof this.ctx.api.postJson === 'function' &&
+            typeof this.ctx.api.mediaPath === 'function'
+        );
         try {
-            await this.ui.submit(payload);
-            this.savedTags = [...this.tags];
-            this.newlyAdded = [];
-            this.renderAssignedPills();
-            const userKey = getUserCacheKey(this.ctx?.user);
-            const cached = clientTaxonomyCache.get(userKey);
-            if (cached?.data) {
-                cached.data.lastFive = this.lastFive;
+            if (canDirectSave) {
+                const saveRes = await this.ctx.api.postJson(
+                    this.ctx.api.mediaPath('/xmp/photo', this.media),
+                    payload
+                );
+                if (this.destroyed)
+                    return;
+                if (typeof saveRes?.reloadGalleryAfterSave === 'boolean') {
+                    this.reloadGalleryAfterSave = saveRes.reloadGalleryAfterSave;
+                }
+                this.savedTags = [...this.tags];
+                this.newlyAdded = [];
+                this.userEditedTags = false;
+                this.userEditedRating = false;
+                this.userEditedFaces = false;
+                // Update in-memory media metadata immediately so live Angular views reflect edits even when gallery reload is disabled
+                if (this.media) {
+                    if (!this.media.metadata) {
+                        this.media.metadata = {};
+                    }
+                    this.media.metadata.keywords = [...this.tags];
+                    this.media.metadata.rating = this.rating;
+                    if (!this.isVideo && payload.faces) {
+                        const dims = this.media.metadata.size;
+                        if (dims && dims.width > 0 && dims.height > 0) {
+                            this.media.metadata.faces = payload.faces.map((f) => {
+                                const left = Math.max(0, Math.min(dims.width - 1, Math.round((f.x - f.w / 2) * dims.width)));
+                                const top = Math.max(0, Math.min(dims.height - 1, Math.round((f.y - f.h / 2) * dims.height)));
+                                const width = Math.max(1, Math.min(dims.width - left, Math.round(f.w * dims.width)));
+                                const height = Math.max(1, Math.min(dims.height - top, Math.round(f.h * dims.height)));
+                                return { name: f.name, box: { left, top, width, height } };
+                            });
+                        }
+                        else {
+                            this.media.metadata.faces = payload.faces.map((f) => ({ name: f.name }));
+                        }
+                    }
+                }
+                this.renderAssignedPills();
+                const userKey = getUserCacheKey(this.ctx?.user);
+                const cached = clientTaxonomyCache.get(userKey);
+                if (cached?.data) {
+                    cached.data.lastFive = this.lastFive;
+                }
+                this.savePhase = 'refreshing';
+                this.renderFooter();
+                await this.ui.submit({ _alreadySaved: true });
             }
-            this.ctx.toast.success(this.tr('editor.savedToast'));
+            else {
+                await this.ui.submit(payload);
+                this.savedTags = [...this.tags];
+                this.newlyAdded = [];
+                this.renderAssignedPills();
+                const userKey = getUserCacheKey(this.ctx?.user);
+                const cached = clientTaxonomyCache.get(userKey);
+                if (cached?.data) {
+                    cached.data.lastFive = this.lastFive;
+                }
+                this.ctx.toast?.success?.(this.tr('editor.savedToast'));
+            }
         }
-        catch {
-            // PiGallery2's modal already displays the server error when ui.submit() rejects
+        catch (err) {
+            if (!this.destroyed && canDirectSave && this.savePhase === 'writing') {
+                const msg = err && err.message ? String(err.message) : this.tr('editor.saveError');
+                this.savePhase = 'error';
+                this.saveError = msg;
+                this.ctx.toast?.error?.(msg);
+            }
         }
         finally {
             if (!this.destroyed) {
                 this.saving = false;
+                if (this.savePhase !== 'error') {
+                    this.savePhase = 'idle';
+                }
                 this.renderFaces();
                 this.renderFooter();
             }
@@ -2249,6 +2439,7 @@ export default class PiGallery2XMPEditorElement {
             clearBtn.title = this.tr('editor.clearRating');
             clearBtn.addEventListener('click', () => {
                 this.userEditedRating = true;
+                this.clearSaveError();
                 this.hoverRating = 0;
                 this.rating = 0;
                 this.renderRating();
@@ -2338,10 +2529,56 @@ export default class PiGallery2XMPEditorElement {
         }
     }
     renderFooter() {
+        const progressEl = this.q('#save-progress');
+        const footerEl = this.q('#editor-footer');
+        const statusEl = this.q('#save-status');
         const saveBtn = this.q('#save-btn');
-        saveBtn.disabled = this.saving;
-        saveBtn.textContent = this.saving
-            ? this.tr('editor.saving')
-            : this.tr('editor.save');
+        const isBusy = this.saving;
+        if (progressEl) {
+            progressEl.hidden = !isBusy;
+            progressEl.classList.toggle('phase-refreshing', this.savePhase === 'refreshing');
+        }
+        if (footerEl) {
+            footerEl.classList.toggle('has-progress', isBusy);
+        }
+        if (statusEl) {
+            statusEl.replaceChildren();
+            statusEl.className = 'save-status';
+            if (this.savePhase === 'writing') {
+                statusEl.hidden = false;
+                statusEl.appendChild(el('span', 'xmp-spinner'));
+                statusEl.appendChild(el('span', 'save-status-text', this.tr('editor.savingSidecar')));
+            }
+            else if (this.savePhase === 'refreshing') {
+                statusEl.hidden = false;
+                statusEl.classList.add('phase-refreshing');
+                statusEl.appendChild(el('span', 'save-status-check', '✓'));
+                const statusKey = this.reloadGalleryAfterSave
+                    ? 'editor.refreshingGallery'
+                    : 'editor.savedStatus';
+                statusEl.appendChild(el('span', 'save-status-text', this.tr(statusKey)));
+            }
+            else if (this.savePhase === 'error' && this.saveError) {
+                statusEl.hidden = false;
+                statusEl.classList.add('phase-error');
+                statusEl.title = this.saveError;
+                statusEl.appendChild(el('span', 'save-status-text', this.saveError));
+            }
+            else {
+                statusEl.hidden = true;
+            }
+        }
+        saveBtn.disabled = isBusy;
+        saveBtn.replaceChildren();
+        if (this.savePhase === 'writing') {
+            saveBtn.appendChild(el('span', 'xmp-spinner'));
+            saveBtn.appendChild(el('span', undefined, this.tr('editor.saving')));
+        }
+        else if (this.savePhase === 'refreshing') {
+            saveBtn.appendChild(el('span', undefined, `✓ ${this.tr('editor.savedBtn')}`));
+        }
+        else {
+            saveBtn.textContent = this.tr('editor.save');
+        }
     }
 }

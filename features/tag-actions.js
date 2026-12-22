@@ -675,6 +675,7 @@ const registerTagActions = (extension, options = {}) => {
         rating: resolved.activeRating ?? 0,
         folderTags,
         faces,
+        reloadGalleryAfterSave: config.reloadGalleryAfterSave !== false,
       };
     }
   );
@@ -795,23 +796,30 @@ const registerTagActions = (extension, options = {}) => {
       const config = cfg();
       const delim = '|';
       const mediaPath = getRelativeMediaPath(media);
-      const resolved = await readPhotoXmp(
-        extension.paths.ImageFolder,
-        mediaPath,
-        config,
-        extractMediaKeywords(media, delim),
-        extractMediaRating(media),
-        getMediaDimensions(media)
-      );
-      const faces = await faceEngine.rescanPhoto(media, {
-        resolvedXmp: resolved,
-        confirmedRegions,
-      });
-      return {
-        rescanned: true,
-        originalPath: mediaPath,
-        ...faces,
-      };
+      try {
+        const resolved = await readPhotoXmp(
+          extension.paths.ImageFolder,
+          mediaPath,
+          config,
+          extractMediaKeywords(media, delim),
+          extractMediaRating(media),
+          getMediaDimensions(media)
+        );
+        const faces = await faceEngine.rescanPhoto(media, {
+          resolvedXmp: resolved,
+          confirmedRegions,
+        });
+        return {
+          rescanned: true,
+          originalPath: mediaPath,
+          ...faces,
+        };
+      } catch (err) {
+        if (err && err.isExtensionError) throw err;
+        const msg = (err && err.message) || String(err);
+        extension.Logger.warn(`Face rescan failed for "${mediaPath}": ${msg}`);
+        throw createExtensionError(500, msg || 'Face scan failed.');
+      }
     }
   );
 
@@ -931,53 +939,61 @@ const registerTagActions = (extension, options = {}) => {
       );
     }
 
-    const { updated, dbSynced } = await persistMetadataAndSyncDb({
-      extension,
-      faceEngine,
-      media,
-      repository,
-      session,
-      tags: parsed.tags,
-      addTags: parsed.addTags,
-      removeTags: parsed.removeTags,
-      newlyAdded: parsed.newlyAdded,
-      rating: parsed.rating,
-      faces: parsed.faces,
-      dismissFaceIds: parsed.dismissFaceIds,
-    });
+    try {
+      const { updated, dbSynced } = await persistMetadataAndSyncDb({
+        extension,
+        faceEngine,
+        media,
+        repository,
+        session,
+        tags: parsed.tags,
+        addTags: parsed.addTags,
+        removeTags: parsed.removeTags,
+        newlyAdded: parsed.newlyAdded,
+        rating: parsed.rating,
+        faces: parsed.faces,
+        dismissFaceIds: parsed.dismissFaceIds,
+      });
 
-    const isPhoto = isPhotoMedia(media);
-    let facesPayload = {
-      enabled: false,
-      status: 'disabled',
-      problem: null,
-      regions: [],
-      suggestions: [],
-    };
-    if (faceEngine) {
-      const nextFaces = faceEngine.getPhotoFaces(media, updated);
-      if (isPhoto || nextFaces.regions.length > 0 || nextFaces.suggestions.length > 0) {
-        facesPayload = nextFaces;
+      const isPhoto = isPhotoMedia(media);
+      let facesPayload = {
+        enabled: false,
+        status: 'disabled',
+        problem: null,
+        regions: [],
+        suggestions: [],
+      };
+      if (faceEngine) {
+        const nextFaces = faceEngine.getPhotoFaces(media, updated);
+        if (isPhoto || nextFaces.regions.length > 0 || nextFaces.suggestions.length > 0) {
+          facesPayload = nextFaces;
+        }
       }
-    }
 
-    const response = {
-      saved: true,
-      dbSynced,
-      mediaType: isPhoto ? 'photo' : 'video',
-      originalPath: updated.relativePath,
-      sidecarFile: path.basename(updated.sidecarPath),
-      origin: updated.origin,
-      conflictStatus: updated.conflictStatus,
-      tags: updated.activeTags,
-      rating: updated.activeRating ?? 0,
-      faces: facesPayload,
-    };
+      const response = {
+        saved: true,
+        dbSynced,
+        mediaType: isPhoto ? 'photo' : 'video',
+        originalPath: updated.relativePath,
+        sidecarFile: path.basename(updated.sidecarPath),
+        origin: updated.origin,
+        conflictStatus: updated.conflictStatus,
+        tags: updated.activeTags,
+        rating: updated.activeRating ?? 0,
+        faces: facesPayload,
+        reloadGalleryAfterSave: cfg().reloadGalleryAfterSave !== false,
+      };
 
-    if (query && (query.includeTaxonomy === 'true' || query.includeTaxonomy === '1')) {
-      response.taxonomy = await collectGalleryTaxonomy(extension, session);
+      if (query && (query.includeTaxonomy === 'true' || query.includeTaxonomy === '1')) {
+        response.taxonomy = await collectGalleryTaxonomy(extension, session);
+      }
+      return response;
+    } catch (err) {
+      if (err && err.isExtensionError) throw err;
+      const msg = (err && err.message) || String(err);
+      extension.Logger.warn(`Photo metadata write failed: ${msg}`);
+      throw createExtensionError(500, msg || 'Failed to save photo metadata.');
     }
-    return response;
   };
 
   // Write/update XMP sidecar via REST API (POST or PUT; full or incremental)
@@ -1347,11 +1363,60 @@ const registerTagActions = (extension, options = {}) => {
     { minRole }
   );
 
-  const mediaTilePlacement = {};
-  Object.defineProperty(mediaTilePlacement, 'show', {
+  const resolveTileButtonMode = () => {
+    const config = cfg();
+    const mode = config && config.tileOverlayButtonMode;
+    if (mode === 'never' || mode === 'hover' || mode === 'always') {
+      return mode;
+    }
+    if (config && config.alwaysShowOverlayButton === false) {
+      return 'hover';
+    }
+    return 'always';
+  };
+
+  const placements = {
+    lightbox: {},
+  };
+  if (resolveTileButtonMode() !== 'never') {
+    Object.defineProperty(placements, 'mediaTile', {
+      enumerable: true,
+      configurable: true,
+      get: () => {
+        const mode = resolveTileButtonMode();
+        if (mode === 'never') return undefined;
+        return { show: mode === 'hover' ? 'hover' : 'always' };
+      },
+    });
+  }
+
+  const editorActionConfig = {
+    element: popupEditorElement,
+    invalidateDirectory: false,
+    handler: async ({ media, data, repository, session }) => {
+      if (data && data._alreadySaved === true) {
+        return;
+      }
+      const parsed = parseSubmitPayload(data);
+      await persistMetadataAndSyncDb({
+        extension,
+        faceEngine,
+        media,
+        repository,
+        session,
+        tags: parsed.tags ?? [],
+        newlyAdded: parsed.newlyAdded,
+        rating: parsed.rating,
+        faces: parsed.faces,
+        dismissFaceIds: parsed.dismissFaceIds,
+      });
+    },
+  };
+  Object.defineProperty(editorActionConfig, 'after', {
     enumerable: true,
     configurable: true,
-    get: () => (cfg().alwaysShowOverlayButton ? 'always' : 'hover'),
+    get: () =>
+      cfg().reloadGalleryAfterSave === false ? 'none' : 'reloadContent',
   });
 
   extension.ui.addAction({
@@ -1359,33 +1424,11 @@ const registerTagActions = (extension, options = {}) => {
     label: 'Edit metadata',
     svgIcon: TAG_ICON_SVG,
     target: 'media',
-    placements: {
-      mediaTile: mediaTilePlacement,
-      lightbox: {},
-    },
+    placements,
     when: {
       minRole,
     },
-    action: {
-      element: popupEditorElement,
-      after: 'reloadContent',
-      invalidateDirectory: false,
-      handler: async ({ media, data, repository, session }) => {
-        const parsed = parseSubmitPayload(data);
-        await persistMetadataAndSyncDb({
-          extension,
-          faceEngine,
-          media,
-          repository,
-          session,
-          tags: parsed.tags ?? [],
-          newlyAdded: parsed.newlyAdded,
-          rating: parsed.rating,
-          faces: parsed.faces,
-          dismissFaceIds: parsed.dismissFaceIds,
-        });
-      },
-    },
+    action: editorActionConfig,
   });
 
   if (

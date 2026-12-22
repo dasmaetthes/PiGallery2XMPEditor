@@ -356,19 +356,30 @@ function cropBoxToSFaceTensor(rgbBuffer, imgW, imgH, normBox) {
 }
 
 /**
- * Convert RGB uint8 buffer (imgW x imgH x 3) into YuNet's padded-to-32 BGR CHW
- * Float32Array (values 0..255).
+ * Convert an RGB uint8 sub-region (ox, oy, tw, th) of an image (fullW x fullH x 3)
+ * into YuNet's BGR CHW Float32Array (values 0..255), zero-padded on the right/bottom
+ * to (targetPadW, targetPadH) when the model has fixed input dimensions (e.g. 640x640)
+ * or to the next multiple of 32 when dynamic.
  */
-function rgbToYuNetBgrTensor(rgbBuffer, imgW, imgH) {
-  const padW = Math.ceil(imgW / 32) * 32;
-  const padH = Math.ceil(imgH / 32) * 32;
+function rgbRegionToYuNetBgrTensor(
+  rgbBuffer,
+  fullW,
+  ox,
+  oy,
+  tw,
+  th,
+  targetPadW = null,
+  targetPadH = null
+) {
+  const padW = targetPadW ? Math.max(targetPadW, tw) : Math.ceil(tw / 32) * 32;
+  const padH = targetPadH ? Math.max(targetPadH, th) : Math.ceil(th / 32) * 32;
   const plane = padW * padH;
   const data = new Float32Array(3 * plane);
 
-  for (let y = 0; y < imgH; y++) {
-    const srcRow = y * imgW * 3;
+  for (let y = 0; y < th; y++) {
+    const srcRow = ((oy + y) * fullW + ox) * 3;
     const dstRow = y * padW;
-    for (let x = 0; x < imgW; x++) {
+    for (let x = 0; x < tw; x++) {
       const s = srcRow + x * 3;
       const d = dstRow + x;
       // BGR channel order required by YuNet
@@ -378,6 +389,74 @@ function rgbToYuNetBgrTensor(rgbBuffer, imgW, imgH) {
     }
   }
   return { data, padW, padH };
+}
+
+/**
+ * Convert RGB uint8 buffer (imgW x imgH x 3) into YuNet's BGR CHW Float32Array.
+ */
+function rgbToYuNetBgrTensor(
+  rgbBuffer,
+  imgW,
+  imgH,
+  targetPadW = null,
+  targetPadH = null
+) {
+  return rgbRegionToYuNetBgrTensor(
+    rgbBuffer,
+    imgW,
+    0,
+    0,
+    imgW,
+    imgH,
+    targetPadW,
+    targetPadH
+  );
+}
+
+/**
+ * Inspect an ONNX Runtime session's first input metadata to determine whether
+ * the model expects fixed spatial dimensions (e.g. OpenCV Zoo YuNet [1,3,640,640])
+ * or dynamic [1,3,H,W]. Defaults to fixed 640x640 when metadata is unavailable.
+ */
+function resolveYuNetInputDims(
+  session,
+  fallbackW = YUNET_MAX_SIDE,
+  fallbackH = YUNET_MAX_SIDE
+) {
+  try {
+    const inputName =
+      session && Array.isArray(session.inputNames) ? session.inputNames[0] : null;
+    const metaContainer = session && session.inputMetadata;
+    let meta = null;
+    if (Array.isArray(metaContainer)) {
+      meta =
+        metaContainer.find((m) => m && (!inputName || m.name === inputName)) ||
+        metaContainer[0] ||
+        null;
+    } else if (metaContainer && typeof metaContainer === 'object') {
+      meta = (inputName && metaContainer[inputName]) || Object.values(metaContainer)[0] || null;
+    }
+    const shape = meta && (meta.shape || meta.dimensions);
+    if (Array.isArray(shape) && shape.length >= 4) {
+      const h = shape[2];
+      const w = shape[3];
+      if (
+        typeof h === 'number' &&
+        Number.isFinite(h) &&
+        h > 0 &&
+        typeof w === 'number' &&
+        Number.isFinite(w) &&
+        w > 0
+      ) {
+        return { fixed: true, width: Math.round(w), height: Math.round(h) };
+      }
+      // Explicitly symbolic/dynamic dimensions (e.g. 'height', -1)
+      return { fixed: false, width: null, height: null };
+    }
+  } catch {
+    // Fall back to OpenCV Zoo YuNet default fixed dimensions below
+  }
+  return { fixed: true, width: fallbackW, height: fallbackH };
 }
 
 function isAlpineLinux() {
@@ -423,6 +502,7 @@ if (require.main === module) {
   let ort = null;
   let sharp = null;
   let yunetSession = null;
+  let yunetInputDims = { fixed: true, width: YUNET_MAX_SIDE, height: YUNET_MAX_SIDE };
   let sfaceSession = null;
 
   async function initRuntime(msg) {
@@ -455,6 +535,11 @@ if (require.main === module) {
     };
 
     yunetSession = await ort.InferenceSession.create(msg.yunetPath, sessionOpts);
+    yunetInputDims = resolveYuNetInputDims(
+      yunetSession,
+      YUNET_MAX_SIDE,
+      YUNET_MAX_SIDE
+    );
     sfaceSession = await ort.InferenceSession.create(msg.sfacePath, sessionOpts);
   }
 
@@ -464,7 +549,10 @@ if (require.main === module) {
       320,
       1600
     );
-    const { data, info } = await sharp(imagePath)
+    const { data, info } = await sharp(imagePath, {
+      failOn: 'none',
+      limitInputPixels: false,
+    })
       .rotate()
       .resize({
         width: targetSide,
@@ -476,6 +564,10 @@ if (require.main === module) {
       .toColorspace('srgb')
       .raw()
       .toBuffer({ resolveWithObject: true });
+
+    if (!info || !info.width || !info.height) {
+      throw new Error(`Decoded empty image for ${path.basename(imagePath)}`);
+    }
 
     return {
       rgb: data,
@@ -493,17 +585,96 @@ if (require.main === module) {
     return l2Normalize(vec);
   }
 
+  async function runYuNetOnRegion(rgb, fullW, ox, oy, tw, th) {
+    const targetPadW = yunetInputDims.fixed ? yunetInputDims.width : null;
+    const targetPadH = yunetInputDims.fixed ? yunetInputDims.height : null;
+    const { data: bgrData, padW, padH } = rgbRegionToYuNetBgrTensor(
+      rgb,
+      fullW,
+      ox,
+      oy,
+      tw,
+      th,
+      targetPadW,
+      targetPadH
+    );
+    const yunetInputName = yunetSession.inputNames[0];
+    const yunetTensor = new ort.Tensor('float32', bgrData, [1, 3, padH, padW]);
+    const yunetOut = await yunetSession.run({ [yunetInputName]: yunetTensor });
+    return decodeYuNetOutputs(yunetOut, padW, padH, tw, th);
+  }
+
+  async function detectFacesWithYuNet(rgb, width, height) {
+    const fixedW = yunetInputDims.fixed ? yunetInputDims.width : null;
+    const fixedH = yunetInputDims.fixed ? yunetInputDims.height : null;
+
+    // Fast path: dynamic model OR image already fits inside fixed model input (e.g. <= 640x640)
+    if (!fixedW || !fixedH || (width <= fixedW && height <= fixedH)) {
+      return runYuNetOnRegion(rgb, width, 0, 0, width, height);
+    }
+
+    // Image is larger than fixed YuNet input (e.g. 1280px manual rescan on a 640x640 model):
+    // 1. Run full-frame pass downscaled to fit fixedW x fixedH (catches large/centered faces)
+    const { data: downRgb, info: downInfo } = await sharp(rgb, {
+      raw: { width, height, channels: 3 },
+    })
+      .resize({
+        width: fixedW,
+        height: fixedH,
+        fit: 'inside',
+        withoutEnlargement: true,
+      })
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
+    const scaleX = width / downInfo.width;
+    const scaleY = height / downInfo.height;
+    const fullDets = await runYuNetOnRegion(
+      downRgb,
+      downInfo.width,
+      0,
+      0,
+      downInfo.width,
+      downInfo.height
+    );
+    const merged = fullDets.map((det) => ({
+      ...det,
+      landmarks: det.landmarks.map(([lx, ly]) => [lx * scaleX, ly * scaleY]),
+    }));
+
+    // 2. Run overlapping tiles at full decoded resolution if meaningfully larger than fixed dims
+    if (width > fixedW + 64 || height > fixedH + 64) {
+      const xs = width > fixedW ? [0, width - fixedW] : [0];
+      const ys = height > fixedH ? [0, height - fixedH] : [0];
+      for (const oy of ys) {
+        const th = Math.min(fixedH, height - oy);
+        for (const ox of xs) {
+          const tw = Math.min(fixedW, width - ox);
+          const tileDets = await runYuNetOnRegion(rgb, width, ox, oy, tw, th);
+          for (const det of tileDets) {
+            merged.push({
+              x: (ox + det.x * tw) / width,
+              y: (oy + det.y * th) / height,
+              w: (det.w * tw) / width,
+              h: (det.h * th) / height,
+              score: det.score,
+              landmarks: det.landmarks.map(([lx, ly]) => [ox + lx, oy + ly]),
+            });
+          }
+        }
+      }
+    }
+
+    if (merged.length <= 1) return merged;
+    return nmsDetections(merged, YUNET_NMS_THRESHOLD);
+  }
+
   async function handleAnalyse(msg) {
     const { rgb, width, height } = await decodeImageRgb(
       msg.imagePath,
       msg.maxSide
     );
-    const { data: bgrData, padW, padH } = rgbToYuNetBgrTensor(rgb, width, height);
-    const yunetInputName = yunetSession.inputNames[0];
-    const yunetTensor = new ort.Tensor('float32', bgrData, [1, 3, padH, padW]);
-    const yunetOut = await yunetSession.run({ [yunetInputName]: yunetTensor });
-
-    const detections = decodeYuNetOutputs(yunetOut, padW, padH, width, height);
+    const detections = await detectFacesWithYuNet(rgb, width, height);
     const faces = [];
 
     for (const det of detections) {
@@ -605,5 +776,7 @@ module.exports = {
   warpFaceToSFaceTensor,
   cropBoxToSFaceTensor,
   rgbToYuNetBgrTensor,
+  rgbRegionToYuNetBgrTensor,
+  resolveYuNetInputDims,
   isAlpineLinux,
 };

@@ -5,6 +5,8 @@ const fs = require('fs/promises');
 const path = require('path');
 const { SidecarNamingMode, XmpConflictStrategy } = require('../config');
 const {
+  XMP_NS_URIS,
+  collectPrefixesForUri,
   dedupeFaceRegions,
   dedupeHierarchicalAndFlat,
   extractEmbeddedXmpAndOrientationFromFile,
@@ -399,6 +401,76 @@ function resolveSidecarFaceOrientation(sidecar, imageOrientation, displayDims) {
   return 1;
 }
 
+function decodeSidecarBuffer(buf) {
+  if (!buf || buf.length === 0) return '';
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.subarray(2).toString('utf16le');
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const swapped = Buffer.allocUnsafe(buf.length - 2);
+    for (let i = 2; i + 1 < buf.length; i += 2) {
+      swapped[i - 2] = buf[i + 1];
+      swapped[i - 1] = buf[i];
+    }
+    return swapped.toString('utf16le');
+  }
+  if (
+    buf.length >= 3 &&
+    buf[0] === 0xef &&
+    buf[1] === 0xbb &&
+    buf[2] === 0xbf
+  ) {
+    return buf.subarray(3).toString('utf8');
+  }
+  // Heuristic for BOM-less UTF-16LE sidecars
+  if (buf.length >= 8 && buf[0] === 0x3c && buf[1] === 0x00) {
+    return buf.toString('utf16le');
+  }
+  return buf.toString('utf8');
+}
+
+async function readSidecarFileSafe(filePath) {
+  try {
+    const buf = await fs.readFile(filePath);
+    return decodeSidecarBuffer(buf);
+  } catch {
+    return null;
+  }
+}
+
+async function findCaseInsensitiveSidecar(targetImagePath, config) {
+  try {
+    const parsed = path.parse(targetImagePath);
+    const entries = await fs.readdir(parsed.dir);
+    const appendLower = `${parsed.base}.xmp`.toLowerCase();
+    const replaceLower = `${parsed.name}.xmp`.toLowerCase();
+    const preferredOrder =
+      config.sidecarNaming === SidecarNamingMode.ReplaceExtension
+        ? [replaceLower, appendLower]
+        : [appendLower, replaceLower];
+    const byLower = new Map();
+    for (const entry of entries) {
+      const lower = entry.toLowerCase();
+      if (lower === appendLower || lower === replaceLower) {
+        if (!byLower.has(lower)) byLower.set(lower, entry);
+      }
+    }
+    for (const target of preferredOrder) {
+      const match = byLower.get(target);
+      if (match) {
+        const fullPath = path.join(parsed.dir, match);
+        const content = await readSidecarFileSafe(fullPath);
+        if (content !== null) {
+          return { path: fullPath, content };
+        }
+      }
+    }
+  } catch {
+    // Directory unreadable or missing
+  }
+  return null;
+}
+
 async function readPhotoXmp(
   imageFolder,
   relativeMediaPath,
@@ -424,21 +496,21 @@ async function readPhotoXmp(
   const altSidecarPath = resolveSidecarPath(targetImagePath, altMode);
   const delim = '|';
 
-  const candidateSidecars = [
-    preferredSidecarPath,
-    altSidecarPath,
-    preferredSidecarPath.replace(/\.xmp$/, '.XMP'),
-    altSidecarPath.replace(/\.xmp$/, '.XMP'),
-  ];
+  const candidateSidecars = Array.from(
+    new Set([
+      preferredSidecarPath,
+      altSidecarPath,
+      preferredSidecarPath.replace(/\.xmp$/i, '.XMP'),
+      altSidecarPath.replace(/\.xmp$/i, '.XMP'),
+    ])
+  );
 
   const embedCacheKey = `${location.readImagePath}|${location.readStat.size}|${location.readStat.mtimeMs}`;
   const cachedEmbedded = getCachedEmbeddedXmp(embedCacheKey);
 
   const [sidecarResults, embeddedMeta] = await Promise.all([
     Promise.all(
-      candidateSidecars.map((candidate) =>
-        fs.readFile(candidate, 'utf8').catch(() => null)
-      )
+      candidateSidecars.map((candidate) => readSidecarFileSafe(candidate))
     ),
     cachedEmbedded !== undefined
       ? Promise.resolve(cachedEmbedded)
@@ -466,6 +538,16 @@ async function readPhotoXmp(
       sidecarRaw = sidecarResults[i];
       effectiveSidecarPath = candidateSidecars[i];
       break;
+    }
+  }
+
+  // Fallback for case-sensitive Linux filesystems when an older sidecar has
+  // different extension casing (e.g. IMG_1234.jpg.xmp for IMG_1234.JPG)
+  if (sidecarRaw === null) {
+    const ciFound = await findCaseInsensitiveSidecar(targetImagePath, config);
+    if (ciFound) {
+      sidecarRaw = ciFound.content;
+      effectiveSidecarPath = ciFound.path;
     }
   }
 
@@ -656,35 +738,240 @@ ${supItems}
   return blocks;
 }
 
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function ensureNamespace(openTag, prefix, uri) {
-  if (new RegExp(`xmlns:${prefix}\\s*=`, 'i').test(openTag)) return openTag;
+  const escaped = escapeRegExp(prefix);
+  if (new RegExp(`(?:^|\\s)xmlns:${escaped}\\s*=`, 'i').test(openTag)) {
+    return openTag;
+  }
   return openTag.replace(/>$/, () => `\n      xmlns:${prefix}="${uri}">`);
 }
 
 function upsertAttr(openTag, attr, value) {
-  const escapedAttr = attr.replace(':', '\\:');
-  const re = new RegExp(`${escapedAttr}="[^"]*"`, 'i');
+  const escapedAttr = escapeRegExp(attr);
+  const re = new RegExp(
+    `(^|\\s)${escapedAttr}\\s*=\\s*(?:"[^"]*"|'[^']*')`,
+    'i'
+  );
   const next = `${attr}="${escapeXml(value)}"`;
-  if (re.test(openTag)) return openTag.replace(re, () => next);
+  if (re.test(openTag)) return openTag.replace(re, (_, ws) => `${ws}${next}`);
   return openTag.replace(/>$/, () => `\n      ${next}>`);
 }
 
 function removeAttr(openTag, attr) {
-  const escapedAttr = attr.replace(':', '\\:');
-  return openTag.replace(new RegExp(`\\s*${escapedAttr}="[^"]*"`, 'gi'), '');
+  const escapedAttr = escapeRegExp(attr);
+  return openTag.replace(
+    new RegExp(`\\s+${escapedAttr}\\s*=\\s*(?:"[^"]*"|'[^']*')`, 'gi'),
+    ''
+  );
 }
 
+/**
+ * Finds the end index (inclusive of `>`) of an XML tag starting at `startIdx`,
+ * safely skipping quoted attribute values (both `"..."` and `'...'`) that may
+ * contain `>` or `/` characters.
+ */
+function findTagClose(xml, startIdx) {
+  let quote = null;
+  for (let i = startIdx + 1; i < xml.length; i++) {
+    const ch = xml[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '>') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Depth-aware, quote-aware XML scanner that locates all top-level
+ * `<rdf:Description>` elements (never truncating on nested `<rdf:Description>`
+ * structs inside `<mwg-rs:Regions>`, `<xmpMM:History>`, `<MP:RegionInfo>`, etc.).
+ */
+function findTopLevelRdfDescriptions(xml) {
+  const rdfPrefixes = collectPrefixesForUri(xml, NS.rdf, ['rdf']);
+  const targetNames = new Set(
+    rdfPrefixes.map((p) => `${p}:description`.toLowerCase())
+  );
+  targetNames.add('description');
+
+  const results = [];
+  let depth = 0;
+  let current = null;
+  let i = 0;
+
+  while (i < xml.length) {
+    const lt = xml.indexOf('<', i);
+    if (lt === -1) break;
+
+    if (xml.startsWith('<!--', lt)) {
+      const end = xml.indexOf('-->', lt + 4);
+      i = end === -1 ? xml.length : end + 3;
+      continue;
+    }
+    if (xml.startsWith('<![CDATA[', lt)) {
+      const end = xml.indexOf(']]>', lt + 9);
+      i = end === -1 ? xml.length : end + 3;
+      continue;
+    }
+    if (xml.startsWith('<?', lt)) {
+      const end = xml.indexOf('?>', lt + 2);
+      i = end === -1 ? xml.length : end + 2;
+      continue;
+    }
+    if (xml.startsWith('<!', lt)) {
+      const end = findTagClose(xml, lt);
+      i = end === -1 ? xml.length : end + 1;
+      continue;
+    }
+
+    const gt = findTagClose(xml, lt);
+    if (gt === -1) break;
+
+    const rawTag = xml.slice(lt, gt + 1);
+    const isClose = rawTag.startsWith('</');
+    const nameMatch = rawTag.match(/^<\/?\s*([a-zA-Z_][\w:.-]*)/);
+    if (nameMatch && targetNames.has(nameMatch[1].toLowerCase())) {
+      const isSelfClosing = !isClose && /\/\s*>$/.test(rawTag);
+      if (isSelfClosing) {
+        if (depth === 0) {
+          results.push({
+            start: lt,
+            end: gt + 1,
+            openTagRaw: rawTag.replace(/\/\s*>$/, ''),
+            innerBody: '',
+            closeTag: `</${nameMatch[1]}>`,
+            selfClosing: true,
+          });
+        }
+      } else if (!isClose) {
+        if (depth === 0) {
+          current = {
+            start: lt,
+            openEnd: gt + 1,
+            openTagRaw: rawTag.slice(0, -1),
+            tagName: nameMatch[1],
+          };
+        }
+        depth += 1;
+      } else if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && current) {
+          results.push({
+            start: current.start,
+            end: gt + 1,
+            openTagRaw: current.openTagRaw,
+            innerBody: xml.slice(current.openEnd, lt),
+            closeTag: rawTag,
+            selfClosing: false,
+          });
+          current = null;
+        }
+      }
+    }
+
+    i = gt + 1;
+  }
+
+  return results;
+}
+
+/**
+ * Depth-aware, quote-aware element stripper for XML bodies. Removes all
+ * occurrences of the specified element names (self-closing or paired),
+ * including any nested elements inside them.
+ */
 function stripElements(body, elementNames) {
-  let out = body;
-  for (const el of elementNames) {
-    const escaped = el.replace(':', '\\:');
-    out = out.replace(
-      new RegExp(
-        `\\s*<${escaped}(?:\\s[^>]*)?(?:\\/>|>[\\s\\S]*?<\\/${escaped}>)`,
-        'gi'
-      ),
-      ''
-    );
+  if (!body || !Array.isArray(elementNames) || elementNames.length === 0) {
+    return body;
+  }
+  const targetNames = new Set(elementNames.map((n) => String(n).toLowerCase()));
+  let out = '';
+  let cursor = 0;
+  let i = 0;
+  let skipDepth = 0;
+  let skipTagName = null;
+
+  while (i < body.length) {
+    const lt = body.indexOf('<', i);
+    if (lt === -1) break;
+
+    if (body.startsWith('<!--', lt)) {
+      const end = body.indexOf('-->', lt + 4);
+      i = end === -1 ? body.length : end + 3;
+      continue;
+    }
+    if (body.startsWith('<![CDATA[', lt)) {
+      const end = body.indexOf(']]>', lt + 9);
+      i = end === -1 ? body.length : end + 3;
+      continue;
+    }
+    if (body.startsWith('<?', lt)) {
+      const end = body.indexOf('?>', lt + 2);
+      i = end === -1 ? body.length : end + 2;
+      continue;
+    }
+
+    const gt = findTagClose(body, lt);
+    if (gt === -1) break;
+
+    const rawTag = body.slice(lt, gt + 1);
+    const isClose = rawTag.startsWith('</');
+    const nameMatch = rawTag.match(/^<\/?\s*([a-zA-Z_][\w:.-]*)/);
+    const tagLower = nameMatch ? nameMatch[1].toLowerCase() : '';
+
+    if (skipDepth === 0) {
+      if (tagLower && targetNames.has(tagLower) && !isClose) {
+        // Trim preceding indentation on the same line for clean XML output
+        let cutStart = lt;
+        while (
+          cutStart > cursor &&
+          (body[cutStart - 1] === ' ' || body[cutStart - 1] === '\t')
+        ) {
+          cutStart -= 1;
+        }
+        if (cutStart > cursor && body[cutStart - 1] === '\n') {
+          cutStart -= 1;
+          if (cutStart > cursor && body[cutStart - 1] === '\r') {
+            cutStart -= 1;
+          }
+        }
+        out += body.slice(cursor, cutStart);
+
+        const isSelfClosing = /\/\s*>$/.test(rawTag);
+        if (isSelfClosing) {
+          cursor = gt + 1;
+        } else {
+          skipDepth = 1;
+          skipTagName = tagLower;
+        }
+      }
+    } else if (tagLower === skipTagName) {
+      const isSelfClosing = !isClose && /\/\s*>$/.test(rawTag);
+      if (!isSelfClosing) {
+        if (isClose) {
+          skipDepth -= 1;
+          if (skipDepth === 0) {
+            skipTagName = null;
+            cursor = gt + 1;
+          }
+        } else {
+          skipDepth += 1;
+        }
+      }
+    }
+
+    i = gt + 1;
+  }
+
+  if (skipDepth === 0) {
+    out += body.slice(cursor);
   }
   return out;
 }
@@ -777,113 +1064,192 @@ function patchExistingSidecarXml(
   faceBlock,
   updateFaces
 ) {
-  const descRegex =
-    /(<rdf:Description\b[^>]*?)(?:\/>|>([\s\S]*?)<\/rdf:Description>)/i;
-  const match = existingXml.match(descRegex);
-  if (!match) return null;
+  const descriptions = findTopLevelRdfDescriptions(existingXml);
+  if (descriptions.length === 0) return null;
 
-  const replaceElements = [
-    'dc:subject',
-    'lr:hierarchicalSubject',
-    'digiKam:TagsList',
-    'MicrosoftPhoto:LastKeywordXMP',
-    'MicrosoftPhoto:LastKeywordIPTC',
-    'pg2:SuppressedEmbeddedTags',
-  ];
-  const ratingElements = ['xmp:Rating', 'MicrosoftPhoto:Rating'];
-  const faceElements = ['mwg-rs:Regions'];
+  // Dynamically discover all namespace prefixes used in older sidecars so
+  // legacy schemas (digiKam, ACDSee, MediaPro, xap:Rating, MP:RegionInfo, etc.)
+  // are cleanly replaced instead of resurrecting stale tags/ratings/faces.
+  const dcPrefixes = collectPrefixesForUri(existingXml, XMP_NS_URIS.dc, ['dc']);
+  const lrPrefixes = collectPrefixesForUri(existingXml, XMP_NS_URIS.lr, ['lr']);
+  const dkPrefixes = collectPrefixesForUri(existingXml, XMP_NS_URIS.digiKam, [
+    'digiKam',
+    'digikam',
+  ]);
+  const msPrefixes = collectPrefixesForUri(
+    existingXml,
+    XMP_NS_URIS.MicrosoftPhoto,
+    ['MicrosoftPhoto']
+  );
+  const mpCatPrefixes = collectPrefixesForUri(
+    existingXml,
+    XMP_NS_URIS.mediapro,
+    ['mediapro']
+  );
+  const emPrefixes = collectPrefixesForUri(
+    existingXml,
+    XMP_NS_URIS.expressionmedia,
+    ['expressionmedia']
+  );
+  const acdseePrefixes = collectPrefixesForUri(
+    existingXml,
+    XMP_NS_URIS.acdsee,
+    ['acdsee']
+  );
+  const pg2Prefixes = collectPrefixesForUri(existingXml, XMP_NS_URIS.pg2, [
+    'pg2',
+  ]);
+  const xmpPrefixes = collectPrefixesForUri(existingXml, XMP_NS_URIS.xmp, [
+    'xmp',
+    'xap',
+  ]);
+  const mwgPrefixes = collectPrefixesForUri(existingXml, XMP_NS_URIS.mwgRs, [
+    'mwg-rs',
+  ]);
+  const msPhoto12Prefixes = collectPrefixesForUri(existingXml, XMP_NS_URIS.mp, [
+    'MP',
+  ]);
 
-  let openTag = match[1].endsWith('>') ? match[1] : `${match[1]}>`;
-  let innerBody = match[2] || '';
+  const replaceElements = Array.from(
+    new Set([
+      ...dcPrefixes.map((p) => `${p}:subject`),
+      ...lrPrefixes.map((p) => `${p}:hierarchicalSubject`),
+      ...dkPrefixes.map((p) => `${p}:TagsList`),
+      ...msPrefixes.map((p) => `${p}:LastKeywordXMP`),
+      ...msPrefixes.map((p) => `${p}:LastKeywordIPTC`),
+      ...mpCatPrefixes.map((p) => `${p}:CatalogSets`),
+      ...emPrefixes.map((p) => `${p}:CatalogSets`),
+      ...acdseePrefixes.map((p) => `${p}:categories`),
+      ...pg2Prefixes.map((p) => `${p}:SuppressedEmbeddedTags`),
+    ])
+  );
+  const replaceKeywordAttrs = Array.from(
+    new Set([
+      ...acdseePrefixes.map((p) => `${p}:categories`),
+      ...pg2Prefixes.map((p) => `${p}:AuthoritativeKeywords`),
+    ])
+  );
+  const ratingElements = Array.from(
+    new Set([
+      ...xmpPrefixes.map((p) => `${p}:Rating`),
+      ...msPrefixes.map((p) => `${p}:Rating`),
+    ])
+  );
+  const legacyXmpRatingAttrs = xmpPrefixes
+    .filter((p) => p.toLowerCase() !== 'xmp')
+    .map((p) => `${p}:Rating`);
+  const legacyMsRatingAttrs = msPrefixes
+    .filter((p) => p.toLowerCase() !== 'microsoftphoto')
+    .map((p) => `${p}:Rating`);
+  const faceElements = Array.from(
+    new Set([
+      ...mwgPrefixes.map((p) => `${p}:Regions`),
+      ...msPhoto12Prefixes.map((p) => `${p}:RegionInfo`),
+    ])
+  );
 
-  openTag = ensureNamespace(openTag, 'dc', NS.dc);
-  openTag = ensureNamespace(openTag, 'xmp', NS.xmp);
-  openTag = ensureNamespace(openTag, 'lr', NS.lr);
-  openTag = ensureNamespace(openTag, 'digiKam', NS.digiKam);
-  openTag = ensureNamespace(openTag, 'MicrosoftPhoto', NS.MicrosoftPhoto);
+  // Patch primary top-level <rdf:Description> and clean replaced metadata from
+  // any secondary top-level <rdf:Description> blocks.
+  let out = '';
+  let lastIdx = 0;
 
-  if (updateFaces && faceBlock) {
-    openTag = ensureNamespace(openTag, 'mwg-rs', NS.mwgRs);
-    openTag = ensureNamespace(openTag, 'stArea', NS.stArea);
-    openTag = ensureNamespace(openTag, 'stDim', NS.stDim);
-  }
+  descriptions.forEach((desc, idx) => {
+    out += existingXml.slice(lastIdx, desc.start);
+    lastIdx = desc.end;
 
-  if (hasSuppressed) {
-    openTag = ensureNamespace(openTag, 'pg2', NS.pg2);
-    openTag = upsertAttr(openTag, 'pg2:AuthoritativeKeywords', 'true');
-  } else {
-    openTag = removeAttr(openTag, 'pg2:AuthoritativeKeywords');
-  }
+    if (idx === 0) {
+      let openTag = `${desc.openTagRaw}>`;
+      let innerBody = desc.innerBody || '';
 
-  if (rating !== undefined) {
-    const normRating = normalizeStarRating(rating) ?? 0;
-    innerBody = stripElements(innerBody, ratingElements);
+      openTag = ensureNamespace(openTag, 'dc', NS.dc);
+      openTag = ensureNamespace(openTag, 'xmp', NS.xmp);
+      openTag = ensureNamespace(openTag, 'lr', NS.lr);
+      openTag = ensureNamespace(openTag, 'digiKam', NS.digiKam);
+      openTag = ensureNamespace(openTag, 'MicrosoftPhoto', NS.MicrosoftPhoto);
 
-    if (normRating > 0) {
-      openTag = upsertAttr(openTag, 'xmp:Rating', String(normRating));
-      if (writeMicrosoftPhoto) {
-        openTag = upsertAttr(
-          openTag,
-          'MicrosoftPhoto:Rating',
-          String(starsToMicrosoftRating(normRating))
-        );
+      if (updateFaces && faceBlock) {
+        openTag = ensureNamespace(openTag, 'mwg-rs', NS.mwgRs);
+        openTag = ensureNamespace(openTag, 'stArea', NS.stArea);
+        openTag = ensureNamespace(openTag, 'stDim', NS.stDim);
       }
-    } else if (embeddedRating && embeddedRating > 0) {
-      openTag = upsertAttr(openTag, 'xmp:Rating', '0');
-      if (writeMicrosoftPhoto) {
-        openTag = upsertAttr(openTag, 'MicrosoftPhoto:Rating', '0');
+
+      for (const kwAttr of replaceKeywordAttrs) {
+        openTag = removeAttr(openTag, kwAttr);
       }
+      if (hasSuppressed) {
+        openTag = ensureNamespace(openTag, 'pg2', NS.pg2);
+        openTag = upsertAttr(openTag, 'pg2:AuthoritativeKeywords', 'true');
+      }
+
+      if (rating !== undefined) {
+        const normRating = normalizeStarRating(rating) ?? 0;
+        innerBody = stripElements(innerBody, ratingElements);
+        for (const attr of [...legacyXmpRatingAttrs, ...legacyMsRatingAttrs]) {
+          openTag = removeAttr(openTag, attr);
+        }
+
+        if (normRating > 0) {
+          openTag = upsertAttr(openTag, 'xmp:Rating', String(normRating));
+          if (writeMicrosoftPhoto) {
+            openTag = upsertAttr(
+              openTag,
+              'MicrosoftPhoto:Rating',
+              String(starsToMicrosoftRating(normRating))
+            );
+          }
+        } else if (embeddedRating && embeddedRating > 0) {
+          openTag = upsertAttr(openTag, 'xmp:Rating', '0');
+          if (writeMicrosoftPhoto) {
+            openTag = upsertAttr(openTag, 'MicrosoftPhoto:Rating', '0');
+          }
+        } else {
+          openTag = removeAttr(openTag, 'xmp:Rating');
+          openTag = removeAttr(openTag, 'MicrosoftPhoto:Rating');
+        }
+      }
+
+      openTag = upsertAttr(openTag, 'xmp:MetadataDate', nowIso);
+      innerBody = stripElements(innerBody, replaceElements);
+      if (updateFaces) {
+        innerBody = stripElements(innerBody, faceElements);
+      }
+
+      const blocksToInsert = [...keywordBlocks];
+      if (updateFaces && faceBlock) {
+        blocksToInsert.push(faceBlock);
+      }
+
+      const trimmed = innerBody.trimEnd();
+      const nextInner = `${trimmed ? `${trimmed}\n` : '\n'}${blocksToInsert.join('\n')}\n    `;
+      out += `${openTag}${nextInner}${desc.closeTag}`;
     } else {
-      openTag = removeAttr(openTag, 'xmp:Rating');
-      openTag = removeAttr(openTag, 'MicrosoftPhoto:Rating');
-    }
-  }
-
-  openTag = upsertAttr(openTag, 'xmp:MetadataDate', nowIso);
-  innerBody = stripElements(innerBody, replaceElements);
-  if (updateFaces) {
-    innerBody = stripElements(innerBody, faceElements);
-  }
-
-  const blocksToInsert = [...keywordBlocks];
-  if (updateFaces && faceBlock) {
-    blocksToInsert.push(faceBlock);
-  }
-
-  const trimmed = innerBody.trimEnd();
-  const nextInner = `${trimmed ? `${trimmed}\n` : '\n'}${blocksToInsert.join('\n')}\n    `;
-
-  // Also clean replaced keyword/rating/face elements from any secondary <rdf:Description> blocks
-  const matchIdx = match.index;
-  const matchEnd = matchIdx + match[0].length;
-  const before = existingXml.slice(0, matchIdx);
-  let after = existingXml.slice(matchEnd);
-  if (/<rdf:Description\b/i.test(after)) {
-    after = after.replace(
-      /(<rdf:Description\b[^>]*?)(?:\/>|>([\s\S]*?)<\/rdf:Description>)/gi,
-      (full, secOpen, secBody) => {
-        let cleanedOpen = removeAttr(secOpen, 'pg2:AuthoritativeKeywords');
-        if (rating !== undefined) {
-          cleanedOpen = removeAttr(cleanedOpen, 'xmp:Rating');
-          cleanedOpen = removeAttr(cleanedOpen, 'MicrosoftPhoto:Rating');
+      let cleanedOpen = desc.openTagRaw;
+      for (const kwAttr of replaceKeywordAttrs) {
+        cleanedOpen = removeAttr(cleanedOpen, kwAttr);
+      }
+      if (rating !== undefined) {
+        for (const rAttr of ratingElements) {
+          cleanedOpen = removeAttr(cleanedOpen, rAttr);
         }
-        if (secBody === undefined) {
-          return `${cleanedOpen}/>`;
-        }
-        let cleanedBody = stripElements(secBody, replaceElements);
+      }
+      if (desc.selfClosing) {
+        out += `${cleanedOpen}/>`;
+      } else {
+        let cleanedBody = stripElements(desc.innerBody || '', replaceElements);
         if (rating !== undefined) {
           cleanedBody = stripElements(cleanedBody, ratingElements);
         }
         if (updateFaces) {
           cleanedBody = stripElements(cleanedBody, faceElements);
         }
-        return `${cleanedOpen}>${cleanedBody}</rdf:Description>`;
+        out += `${cleanedOpen}>${cleanedBody}${desc.closeTag}`;
       }
-    );
-  }
+    }
+  });
 
-  let patched = `${before}${openTag}${nextInner}</rdf:Description>${after}`;
+  out += existingXml.slice(lastIdx);
 
+  let patched = out;
   if (!patched.includes('<?xpacket')) {
     const clean = patched.replace(/^<\?xml[^>]*\?>\s*/i, '');
     patched = `<?xpacket begin="\uFEFF" id="W5M0MpCehiHzreSzNTczkc9d"?>\n${clean.trim()}\n<?xpacket end="w"?>\n`;
@@ -1117,6 +1483,11 @@ async function writeSidecarNasSafe(targetSidecarPath, xml) {
     `.${targetBase}.pg2tmp.${process.pid}.${Date.now()}`
   );
 
+  // Capture parent directory timestamps before creating/renaming the temp file
+  // so PiGallery2's reloadContent can serve straight from SQLite instead of
+  // re-scanning the entire folder from disk/NAS because the folder mtime changed.
+  const prevDirStat = await fs.stat(targetDir).catch(() => null);
+
   let tempCreated = false;
   try {
     await fs.writeFile(tempPath, xml, 'utf8');
@@ -1131,9 +1502,14 @@ async function writeSidecarNasSafe(targetSidecarPath, xml) {
         code === 'EPERM' ||
         code === 'EACCES' ||
         code === 'EEXIST' ||
-        code === 'EBUSY'
+        code === 'EBUSY' ||
+        code === 'EXDEV' ||
+        code === 'ENOTSUP' ||
+        code === 'EINVAL'
       ) {
         await new Promise((r) => setTimeout(r, 80));
+        // Older sidecars copied from Windows/NAS may carry a read-only mode bit (0444)
+        await fs.chmod(targetSidecarPath, 0o664).catch(() => undefined);
         try {
           await fs.rename(tempPath, targetSidecarPath);
           tempCreated = false;
@@ -1150,6 +1526,11 @@ async function writeSidecarNasSafe(targetSidecarPath, xml) {
   } finally {
     if (tempCreated) {
       await fs.unlink(tempPath).catch(() => undefined);
+    }
+    if (prevDirStat) {
+      await fs
+        .utimes(targetDir, prevDirStat.atime, prevDirStat.mtime)
+        .catch(() => undefined);
     }
   }
 }
