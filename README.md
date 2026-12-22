@@ -6,7 +6,7 @@ A PiGallery2 v4.0 extension for editing photo tags, star ratings, and MWG-RS fac
 
 1. Extract the ZIP file (`PiGallery2XMPEditor.zip` from the repository root) into your PiGallery2 `config/extensions/` folder (this creates `extensions/PiGallery2XMPEditor/`).
 2. In PiGallery2, go to **Settings → Extensions**, click **↻**, and enable it.
-3. For Docker/NAS, ensure that `/app/data/images` is writable (`:rw`) (recreate the container after making changes to volumes), or set `sourceWriteRootOverride`.
+3. For Docker/NAS, ensure that `/app/data/images` is writable (`:rw`) (recreate the container after making changes to volumes).
 
 ## Optional Local Face Recognition (Raspberry Pi 4+)
 

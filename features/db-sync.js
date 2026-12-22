@@ -230,7 +230,7 @@ async function collectFolderTagsForSession(extension, session, media) {
     if (!extension.gallery || typeof extension.gallery.getDirectory !== 'function') {
       return [];
     }
-    const delim = extension.config.getConfig().hierarchyDelimiter || '|';
+    const delim = '|';
     const dirPath = getRelativeDirectoryPath(media);
     const dir = await extension.gallery.getDirectory(session, dirPath);
     if (!dir || !Array.isArray(dir.media)) return [];
@@ -311,7 +311,7 @@ function scheduleBackgroundTaxonomyPages({
  * finishes remaining pages gently in background slices.
  */
 async function collectGalleryTaxonomyForSession(extension, session) {
-  const delim = extension.config.getConfig().hierarchyDelimiter || '|';
+  const delim = '|';
   const cacheKey = getSessionCacheKey(session, delim);
   const now = Date.now();
 
@@ -398,7 +398,7 @@ async function collectGalleryTaxonomyForSession(extension, session) {
 }
 
 function isTaxonomyCacheComplete(extension, session) {
-  const delim = extension.config.getConfig().hierarchyDelimiter || '|';
+  const delim = '|';
   const cacheKey = getSessionCacheKey(session, delim);
   const cached = taxonomyCache.get(cacheKey);
   return Boolean(cached && cached.complete);

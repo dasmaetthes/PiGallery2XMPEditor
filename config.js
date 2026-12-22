@@ -55,12 +55,7 @@ class XmpSidecarConfig {
   constructor() {
     this.sidecarNaming = SidecarNamingMode.Append;
     this.conflictStrategy = XmpConflictStrategy.MergePreserveEmbedded;
-    this.hierarchyDelimiter = '|';
-    this.writeDigiKamTagsList = true;
-    this.writeMicrosoftPhotoKeywords = true;
     this.immediateDbSync = true;
-    this.followSymlinks = true;
-    this.sourceWriteRootOverride = '';
     this.alwaysShowOverlayButton = true;
     this.minEditRole = MinEditRole.Admin;
     this.enableFaceRecognition = false;
@@ -105,42 +100,6 @@ decorateProp(
 
 decorateProp(
   XmpSidecarConfig.prototype,
-  'hierarchyDelimiter',
-  {
-    type: 'string',
-    tags: { name: 'Hierarchy delimiter' },
-    description:
-      'Hierarchy delimiter used in lr:hierarchicalSubject (default: "|").',
-  },
-  String
-);
-
-decorateProp(
-  XmpSidecarConfig.prototype,
-  'writeDigiKamTagsList',
-  {
-    type: 'boolean',
-    tags: { name: 'Write digiKam:TagsList' },
-    description:
-      'Also write digiKam:TagsList (rdf:Seq with "/" delimiter) for digiKam/Exiv2 compatibility.',
-  },
-  Boolean
-);
-
-decorateProp(
-  XmpSidecarConfig.prototype,
-  'writeMicrosoftPhotoKeywords',
-  {
-    type: 'boolean',
-    tags: { name: 'Write MicrosoftPhoto keywords & rating' },
-    description:
-      'Also write MicrosoftPhoto:LastKeywordXMP and MicrosoftPhoto:Rating for Windows/digiKam/ExifTool compatibility.',
-  },
-  Boolean
-);
-
-decorateProp(
-  XmpSidecarConfig.prototype,
   'immediateDbSync',
   {
     type: 'boolean',
@@ -153,40 +112,12 @@ decorateProp(
 
 decorateProp(
   XmpSidecarConfig.prototype,
-  'followSymlinks',
-  {
-    type: 'boolean',
-    tags: { name: 'Follow symlinks' },
-    description:
-      'Resolve symlinks in the image directory (fs.realpath) so sidecars are always written next to the real file on NAS/host mounts.',
-  },
-  Boolean
-);
-
-decorateProp(
-  XmpSidecarConfig.prototype,
-  'sourceWriteRootOverride',
-  {
-    type: 'string',
-    tags: {
-      name: 'Writable mount override path',
-      uiOptional: true,
-      hint: '/app/data/images-rw',
-    },
-    description:
-      'Optional Docker override when /app/data/images stays read-only (:ro): path to a second :rw mount of the exact same NAS/source folder (e.g. "/app/data/images-rw"). Leave empty to write directly into /app/data/images.',
-  },
-  String
-);
-
-decorateProp(
-  XmpSidecarConfig.prototype,
   'alwaysShowOverlayButton',
   {
     type: 'boolean',
     tags: { name: 'Always show tile edit button' },
     description:
-      'Show the official PiGallery2 overlay tag button permanently on media tiles (true) or only on hover (false).',
+      'Show the official PiGallery2 overlay tag button permanently on media tiles (true) or only on hover (false). Reload the extension (↻) or restart PiGallery2 after changing this setting.',
   },
   Boolean
 );

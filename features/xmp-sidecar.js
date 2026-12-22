@@ -158,49 +158,40 @@ async function inspectMountForPath(targetPath) {
 }
 
 /**
- * Checks on startup whether the target image mount (extension.paths.ImageFolder or
- * sourceWriteRootOverride) is writable inside Docker/NAS environments.
+ * Checks on startup whether the target image mount (extension.paths.ImageFolder)
+ * is writable inside Docker/NAS environments.
  */
 async function diagnoseImageMount(extension) {
-  const cfg = extension.config.getConfig();
   const imageRoot = path.resolve(extension.paths.ImageFolder);
-  const writeRoot =
-    cfg.sourceWriteRootOverride && cfg.sourceWriteRootOverride.trim()
-      ? path.resolve(cfg.sourceWriteRootOverride.trim())
-      : imageRoot;
 
   try {
-    const realWriteRoot = await fs.realpath(writeRoot);
+    const realWriteRoot = await fs.realpath(imageRoot);
     await fs.access(realWriteRoot, fsConstants.W_OK);
     extension.Logger.info(
-      `XMP sidecar target mount ready (writable): ${realWriteRoot}${
-        writeRoot !== imageRoot ? ` (override for ${imageRoot})` : ''
-      }`
+      `XMP sidecar target mount ready (writable): ${realWriteRoot}`
     );
   } catch (err) {
     const code = err && err.code;
-    const mount = await inspectMountForPath(writeRoot);
+    const mount = await inspectMountForPath(imageRoot);
     const mountHint = mount
       ? ` [mount="${mount.mountPoint}", fs="${mount.fsType}", vfs=${
           mount.vfsReadOnly ? 'ro' : 'rw'
         }, host/super=${mount.superReadOnly ? 'ro' : 'rw'}]`
       : '';
     extension.Logger.warn(
-      `WARNING: Sidecar target root "${writeRoot}" is not writable (${code || 'unknown'})${mountHint}. ` +
-        `For Docker + NAS setups, mount /app/data/images as :rw (and recreate the container) or configure sourceWriteRootOverride.`
+      `WARNING: Sidecar target root "${imageRoot}" is not writable (${code || 'unknown'})${mountHint}. ` +
+        `For Docker + NAS setups, mount /app/data/images as :rw (and recreate the container).`
     );
   }
 }
 
 /**
  * Resolves the exact filesystem path of the original photo inside ImageFolder,
- * optionally following symlinks to NAS mounts and supporting sourceWriteRootOverride
- * with fs.stat size verification.
+ * always following symlinks to NAS/host mounts.
  */
 async function resolveOriginalMediaLocation(
   imageFolder,
-  relativeMediaPath,
-  config
+  relativeMediaPath
 ) {
   const cleanRel = normalizeRelativeMediaPath(relativeMediaPath);
   if (!cleanRel) {
@@ -245,82 +236,19 @@ async function resolveOriginalMediaLocation(
   }
 
   let resolvedReadPath = logicalReadPath;
-  if (config.followSymlinks) {
-    if (isReadSymlink) {
-      resolvedReadPath = await fs
-        .realpath(logicalReadPath)
-        .catch(() => logicalReadPath);
-    } else {
-      const realDir = await getCachedDirRealpath(path.dirname(logicalReadPath));
-      resolvedReadPath = path.join(realDir, path.basename(logicalReadPath));
-    }
-  }
-
-  const overrideRoot =
-    config.sourceWriteRootOverride && config.sourceWriteRootOverride.trim();
-  if (!overrideRoot) {
-    return {
-      relativePath: cleanRel,
-      readImagePath: resolvedReadPath,
-      writeImagePath: resolvedReadPath,
-      readStat,
-    };
-  }
-
-  const absOverrideRoot = path.resolve(overrideRoot);
-  const logicalWritePath = path.resolve(absOverrideRoot, cleanRel);
-  if (
-    logicalWritePath !== absOverrideRoot &&
-    !logicalWritePath.startsWith(absOverrideRoot + path.sep)
-  ) {
-    throw createExtensionError(
-      400,
-      `Invalid path outside sourceWriteRootOverride: ${relativeMediaPath}`
-    );
-  }
-
-  let writeStat;
-  let isWriteSymlink = false;
-  try {
-    const lstat = await fs.lstat(logicalWritePath);
-    if (lstat.isSymbolicLink()) {
-      isWriteSymlink = true;
-      writeStat = await fs.stat(logicalWritePath);
-    } else {
-      writeStat = lstat;
-    }
-  } catch {
-    throw createExtensionError(
-      400,
-      `sourceWriteRootOverride error: original photo "${cleanRel}" not found at "${logicalWritePath}". Check Docker volume mapping.`
-    );
-  }
-
-  if (!writeStat.isFile() || writeStat.size !== readStat.size) {
-    throw createExtensionError(
-      400,
-      `sourceWriteRootOverride mismatch at "${logicalWritePath}" (size ${writeStat.size} vs. ${readStat.size}).`
-    );
-  }
-
-  let resolvedWritePath = logicalWritePath;
-  if (config.followSymlinks) {
-    if (isWriteSymlink) {
-      resolvedWritePath = await fs
-        .realpath(logicalWritePath)
-        .catch(() => logicalWritePath);
-    } else {
-      const realDir = await getCachedDirRealpath(
-        path.dirname(logicalWritePath)
-      );
-      resolvedWritePath = path.join(realDir, path.basename(logicalWritePath));
-    }
+  if (isReadSymlink) {
+    resolvedReadPath = await fs
+      .realpath(logicalReadPath)
+      .catch(() => logicalReadPath);
+  } else {
+    const realDir = await getCachedDirRealpath(path.dirname(logicalReadPath));
+    resolvedReadPath = path.join(realDir, path.basename(logicalReadPath));
   }
 
   return {
     relativePath: cleanRel,
     readImagePath: resolvedReadPath,
-    writeImagePath: resolvedWritePath,
+    writeImagePath: resolvedReadPath,
     readStat,
   };
 }
@@ -494,7 +422,7 @@ async function readPhotoXmp(
       ? SidecarNamingMode.ReplaceExtension
       : SidecarNamingMode.Append;
   const altSidecarPath = resolveSidecarPath(targetImagePath, altMode);
-  const delim = config.hierarchyDelimiter || '|';
+  const delim = '|';
 
   const candidateSidecars = [
     preferredSidecarPath,
@@ -656,8 +584,8 @@ function computeSuppressedEmbeddedTags(embeddedTags, desiredTags, delim) {
     .sort((a, b) => a.localeCompare(b));
 }
 
-function buildKeywordBlocks(normalizedTags, suppressedEmbeddedTags, config) {
-  const delim = config.hierarchyDelimiter || '|';
+function buildKeywordBlocks(normalizedTags, suppressedEmbeddedTags) {
+  const delim = '|';
   const flatKeywords = Array.from(
     new Set(normalizedTags.map((t) => getTagLeaf(t, delim)))
   ).sort((a, b) => a.localeCompare(b));
@@ -688,9 +616,7 @@ ${items}
 ${lrItems}
         </rdf:Bag>
       </lr:hierarchicalSubject>`);
-  }
 
-  if (config.writeDigiKamTagsList && normalizedTags.length > 0) {
     const dkItems = normalizedTags
       .map(
         (t) =>
@@ -702,9 +628,7 @@ ${lrItems}
 ${dkItems}
         </rdf:Seq>
       </digiKam:TagsList>`);
-  }
 
-  if (config.writeMicrosoftPhotoKeywords && normalizedTags.length > 0) {
     const msItems = normalizedTags
       .map(
         (t) =>
@@ -977,7 +901,7 @@ function buildXmpSidecarXml(
   faceRegions = undefined,
   imageDimensions = null
 ) {
-  const delim = config.hierarchyDelimiter || '|';
+  const delim = '|';
   const normalized = Array.from(
     new Set(tags.map((t) => normalizeHierarchicalTag(t, delim)).filter(Boolean))
   ).sort((a, b) => a.localeCompare(b));
@@ -988,11 +912,7 @@ function buildXmpSidecarXml(
     delim
   );
 
-  const keywordBlocks = buildKeywordBlocks(
-    normalized,
-    suppressedEmbeddedTags,
-    config
-  );
+  const keywordBlocks = buildKeywordBlocks(normalized, suppressedEmbeddedTags);
   const nowIso = new Date().toISOString();
 
   const updateFaces = faceRegions !== undefined;
@@ -1058,7 +978,7 @@ function buildXmpSidecarXml(
       suppressedEmbeddedTags.length > 0,
       rating,
       current.embeddedRating,
-      config.writeMicrosoftPhotoKeywords,
+      true,
       faceBlock,
       updateFaces
     );
@@ -1113,11 +1033,9 @@ function buildXmpSidecarXml(
     (finalRating > 0 || (finalRating === 0 && (current.embeddedRating || 0) > 0))
   ) {
     extraAttrs.push(`      xmp:Rating="${finalRating}"`);
-    if (config.writeMicrosoftPhotoKeywords) {
-      extraAttrs.push(
-        `      MicrosoftPhoto:Rating="${starsToMicrosoftRating(finalRating)}"`
-      );
-    }
+    extraAttrs.push(
+      `      MicrosoftPhoto:Rating="${starsToMicrosoftRating(finalRating)}"`
+    );
   }
   if (base.label) {
     extraAttrs.push(`      xmp:Label="${escapeXml(base.label)}"`);
@@ -1165,12 +1083,12 @@ async function mapFilesystemWriteError(err, targetDir, targetPath) {
       }
       return createExtensionError(
         403,
-        `Read-only filesystem (EROFS) for "${targetDir}" [mount="${mount.mountPoint}", fs=${mount.fsType}, options=${mount.mountOptions}]. Recreate the container with :rw on this mount or configure sourceWriteRootOverride.`
+        `Read-only filesystem (EROFS) for "${targetDir}" [mount="${mount.mountPoint}", fs=${mount.fsType}, options=${mount.mountOptions}]. Recreate the container with :rw on this mount.`
       );
     }
     return createExtensionError(
       403,
-      `Read-only filesystem (EROFS) for "${targetDir}". Mount /app/data/images as :rw (and recreate the container) or configure sourceWriteRootOverride.`
+      `Read-only filesystem (EROFS) for "${targetDir}". Mount /app/data/images as :rw (and recreate the container).`
     );
   }
   if (code === 'EACCES' || code === 'EPERM') {
@@ -1268,7 +1186,7 @@ async function writePhotoSidecarXmp(
   );
   await writeSidecarNasSafe(current.sidecarPath, xml);
 
-  const delim = config.hierarchyDelimiter || '|';
+  const delim = '|';
   const nextSidecar = parseXmpXml(xml, delim);
   const reconciled = reconcileTags({
     embeddedTags: current.embeddedTags,

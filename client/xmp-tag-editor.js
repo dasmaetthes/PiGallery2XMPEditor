@@ -302,15 +302,15 @@ const STYLES = `
 .layout {
   display: flex;
   flex-direction: column;
-  gap: 0.85rem;
+  gap: 1rem;
 }
 
-@container (min-width: 420px) {
+@container (min-width: 520px) {
   .layout {
     display: grid;
-    grid-template-columns: minmax(170px, 43%) 1fr;
+    grid-template-columns: minmax(240px, 46%) 1fr;
     align-items: start;
-    gap: 0.85rem;
+    gap: 1.25rem;
   }
 }
 
@@ -352,7 +352,7 @@ const STYLES = `
 .photo-frame img {
   display: block;
   max-width: 100%;
-  max-height: 270px;
+  max-height: 320px;
   width: auto;
   height: auto;
   object-fit: contain;
@@ -362,7 +362,7 @@ const STYLES = `
 
 @container (min-width: 640px) {
   .photo-frame img {
-    max-height: 44vh;
+    max-height: 54vh;
   }
 }
 
@@ -635,14 +635,14 @@ const STYLES = `
 .edit-pane {
   display: flex;
   flex-direction: column;
-  gap: 0.9rem;
+  gap: 1.1rem;
   min-width: 0;
 }
 
 .section {
   display: flex;
   flex-direction: column;
-  gap: 0.4rem;
+  gap: 0.5rem;
 }
 
 .section-head {
@@ -873,9 +873,9 @@ const STYLES = `
 .footer {
   display: flex;
   justify-content: flex-end;
-  padding-top: 0.75rem;
+  padding-top: 0.9rem;
   border-top: 1px solid var(--pg-separator);
-  margin-top: 0.25rem;
+  margin-top: 0.5rem;
 }
 
 .btn-primary {
@@ -1015,6 +1015,8 @@ export default class PiGallery2XMPEditorElement {
     faceNameQuery = '';
     faceHighlightIdx = -1;
     userEditedFaces = false;
+    sizedModalDialog = null;
+    prevModalStyles = null;
     normalizeTagList(list) {
         const seen = new Set();
         const out = [];
@@ -1270,6 +1272,19 @@ export default class PiGallery2XMPEditorElement {
         this.destroyed = true;
         this.themeObserver?.disconnect();
         this.themeObserver = null;
+        if (this.sizedModalDialog && this.prevModalStyles) {
+            const d = this.sizedModalDialog;
+            if (this.prevModalStyles.bsWidth) {
+                d.style.setProperty('--bs-modal-width', this.prevModalStyles.bsWidth);
+            }
+            else {
+                d.style.removeProperty('--bs-modal-width');
+            }
+            d.style.maxWidth = this.prevModalStyles.maxWidth;
+            d.style.width = this.prevModalStyles.width;
+        }
+        this.sizedModalDialog = null;
+        this.prevModalStyles = null;
     }
     q(selector) {
         return this.ui.root.querySelector(selector);
@@ -1282,9 +1297,21 @@ export default class PiGallery2XMPEditorElement {
     }
     syncModalTitle() {
         const titleText = this.tr('editor.modalTitle');
+        const hostEl = this.ui?.root?.host || this.ui?.root;
+        const modalDialog = hostEl?.closest?.('.modal-dialog');
+        if (modalDialog && modalDialog !== this.sizedModalDialog) {
+            this.prevModalStyles = {
+                maxWidth: modalDialog.style.maxWidth,
+                width: modalDialog.style.width,
+                bsWidth: modalDialog.style.getPropertyValue('--bs-modal-width'),
+            };
+            this.sizedModalDialog = modalDialog;
+            modalDialog.style.setProperty('--bs-modal-width', 'min(94vw, 960px)');
+            modalDialog.style.maxWidth = 'min(94vw, 960px)';
+            modalDialog.style.width = 'min(94vw, 960px)';
+        }
         if (!titleText)
             return;
-        const hostEl = this.ui?.root?.host || this.ui?.root;
         const modalContent = hostEl?.closest?.('.modal-content');
         const titleEl = modalContent?.querySelector?.('#action-modal-title') ||
             document.getElementById('action-modal-title');

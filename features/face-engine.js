@@ -83,9 +83,6 @@ class FaceRecognitionEngine {
       faceThreads: clampThreads(extCfg.faceThreads),
       sidecarNaming: extCfg.sidecarNaming || 'append',
       conflictStrategy: extCfg.conflictStrategy || 'merge_preserve_embedded',
-      hierarchyDelimiter: extCfg.hierarchyDelimiter || '|',
-      followSymlinks: extCfg.followSymlinks !== false,
-      sourceWriteRootOverride: extCfg.sourceWriteRootOverride || '',
     };
   }
 

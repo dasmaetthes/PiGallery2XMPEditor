@@ -414,8 +414,7 @@ async function collectGalleryTaxonomy(extension, session, query = {}) {
     return a[0].localeCompare(b[0]);
   });
 
-  const cfg = extension.config.getConfig();
-  const delim = cfg.hierarchyDelimiter || '|';
+  const delim = '|';
 
   const lastFive = [...recentTagsHistory];
   for (const [tag] of sorted) {
@@ -480,7 +479,7 @@ async function persistMetadataAndSyncDb({
   }
 
   const config = extension.config.getConfig();
-  const delim = config.hierarchyDelimiter || '|';
+  const delim = '|';
   const mediaPath = getRelativeMediaPath(media);
   const normalizedRating = normalizeStarRating(rating);
 
@@ -578,7 +577,7 @@ const registerTagActions = (extension, options = {}) => {
         canEdit: userRole >= currentMinRole,
         minEditRole: currentMinRole,
         userRole,
-        delimiter: config.hierarchyDelimiter || '|',
+        delimiter: '|',
         supportsTags: true,
         supportsRating: true,
         supportsBatch: true,
@@ -616,7 +615,7 @@ const registerTagActions = (extension, options = {}) => {
         );
       }
       const config = cfg();
-      const delim = config.hierarchyDelimiter || '|';
+      const delim = '|';
       const mediaPath = getRelativeMediaPath(media);
 
       const [resolved, folderTags] = await Promise.all([
@@ -722,7 +721,7 @@ const registerTagActions = (extension, options = {}) => {
         );
       }
       const config = cfg();
-      const delim = config.hierarchyDelimiter || '|';
+      const delim = '|';
       const mediaPath = getRelativeMediaPath(media);
       const resolved = await readPhotoXmp(
         extension.paths.ImageFolder,
@@ -781,7 +780,7 @@ const registerTagActions = (extension, options = {}) => {
         );
       }
       const config = cfg();
-      const delim = config.hierarchyDelimiter || '|';
+      const delim = '|';
       const mediaPath = getRelativeMediaPath(media);
       const resolved = await readPhotoXmp(
         extension.paths.ImageFolder,
@@ -1143,7 +1142,7 @@ const registerTagActions = (extension, options = {}) => {
 
       const repository = extension.gallery.getMediaRepository(session);
       const config = cfg();
-      const delim = config.hierarchyDelimiter || '|';
+      const delim = '|';
 
       let confirmedCount = 0;
       let dismissedCount = 0;
@@ -1278,15 +1277,20 @@ const registerTagActions = (extension, options = {}) => {
     { minRole }
   );
 
+  const mediaTilePlacement = {};
+  Object.defineProperty(mediaTilePlacement, 'show', {
+    enumerable: true,
+    configurable: true,
+    get: () => (cfg().alwaysShowOverlayButton ? 'always' : 'hover'),
+  });
+
   extension.ui.addAction({
     id: 'PiGallery2XMPEditor',
     label: 'Edit metadata',
     svgIcon: TAG_ICON_SVG,
     target: 'media',
     placements: {
-      mediaTile: {
-        show: cfg().alwaysShowOverlayButton ? 'always' : 'hover',
-      },
+      mediaTile: mediaTilePlacement,
       lightbox: {},
     },
     when: {
