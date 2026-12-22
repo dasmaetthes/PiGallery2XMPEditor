@@ -1,6 +1,6 @@
 {
-  "name": "PiGallery2 XMP Sidecar Tags (v4.0 Extension)",
-  "description": "PiGallery2 v4.0 Extension für XMP-Sidecar-Metadaten, Tag-Pills direkt am Bild, aufklappbaren hierarchischen Tag-Baum, Top-5-Tags und Autocomplete.",
+  "name": "PiGallery2XMPEditor",
+  "description": "PiGallery2 v4.0 extension for editing hierarchical XMP sidecar tags, star ratings, and MWG-RS face regions with optional local ONNX face recognition and an Android-compatible REST API.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

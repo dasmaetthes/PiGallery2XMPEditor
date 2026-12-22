@@ -2,7 +2,10 @@
 
 const path = require('path');
 const { readPhotoXmp } = require('./xmp-sidecar');
-const { clearTaxonomyCache } = require('./db-sync');
+const {
+  clearTaxonomyCache,
+  normalizedFacesToPiGalleryFaces,
+} = require('./db-sync');
 
 const registerMetadataHook = (extension) => {
   extension.events.gallery.MetadataLoader.loadPhotoMetadata.after(
@@ -41,6 +44,16 @@ const registerMetadataHook = (extension) => {
           resolved.activeRating > 0
         ) {
           output.rating = resolved.activeRating;
+        }
+        if (resolved.sidecar.hasFaceRegionSection) {
+          const dims =
+            output.size && output.size.width > 0 && output.size.height > 0
+              ? { w: output.size.width, h: output.size.height }
+              : resolved.appliedToDimensions;
+          output.faces = normalizedFacesToPiGalleryFaces(
+            resolved.activeFaceRegions,
+            dims
+          );
         }
       } catch (err) {
         extension.Logger.warn(

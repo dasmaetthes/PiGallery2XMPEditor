@@ -13,6 +13,11 @@ const XMP_NS_URIS = {
   expressionmedia: 'http://ns.microsoft.com/expressionmedia/1.0/',
   acdsee: 'http://ns.acdsee.com/iptc/1.0/',
   xmp: 'http://ns.adobe.com/xap/1.0/',
+  mwgRs: 'http://www.metadataworkinggroup.com/schemas/regions/',
+  stArea: 'http://ns.adobe.com/xmp/sType/Area#',
+  stDim: 'http://ns.adobe.com/xap/1.0/sType/Dimensions#',
+  mp: 'http://ns.microsoft.com/photo/1.2/',
+  mpReg: 'http://ns.microsoft.com/photo/1.2/t/Region#',
   pg2: 'https://pigallery2.org/ns/xmp-sidecar/1.0/',
 };
 
@@ -449,11 +454,112 @@ async function extractJpegXmpPackets(handle, fileSize, headBuf) {
   return packets;
 }
 
+function readUInt16(buf, offset, littleEndian) {
+  return littleEndian ? buf.readUInt16LE(offset) : buf.readUInt16BE(offset);
+}
+
+function readUInt32(buf, offset, littleEndian) {
+  return littleEndian ? buf.readUInt32LE(offset) : buf.readUInt32BE(offset);
+}
+
+function extractTiffOrientationFromBuffer(tiffBuf) {
+  if (!tiffBuf || tiffBuf.length < 8) return 1;
+  const b0 = tiffBuf[0];
+  const b1 = tiffBuf[1];
+  let littleEndian;
+  if (b0 === 0x49 && b1 === 0x49) littleEndian = true;
+  else if (b0 === 0x4d && b1 === 0x4d) littleEndian = false;
+  else return 1;
+
+  if (readUInt16(tiffBuf, 2, littleEndian) !== 0x002a) return 1;
+  const ifd0Offset = readUInt32(tiffBuf, 4, littleEndian);
+  if (ifd0Offset < 8 || ifd0Offset + 2 > tiffBuf.length) return 1;
+
+  const entryCount = readUInt16(tiffBuf, ifd0Offset, littleEndian);
+  for (let i = 0; i < entryCount; i++) {
+    const entryOffset = ifd0Offset + 2 + i * 12;
+    if (entryOffset + 12 > tiffBuf.length) break;
+    const tag = readUInt16(tiffBuf, entryOffset, littleEndian);
+    if (tag === 0x0112) {
+      const val = readUInt16(tiffBuf, entryOffset + 8, littleEndian);
+      return val >= 1 && val <= 8 ? val : 1;
+    }
+  }
+  return 1;
+}
+
+const JPEG_EXIF_HEADER = Buffer.from('Exif\0\0', 'ascii');
+
+function extractExifOrientationFromBuffer(headBuf) {
+  if (!headBuf || headBuf.length < 12) return 1;
+
+  // Raw TIFF file (II* or MM*)
+  if (
+    (headBuf[0] === 0x49 && headBuf[1] === 0x49) ||
+    (headBuf[0] === 0x4d && headBuf[1] === 0x4d)
+  ) {
+    return extractTiffOrientationFromBuffer(headBuf);
+  }
+
+  // JPEG APP1 Exif segment inside headBuf
+  if (headBuf[0] === 0xff && headBuf[1] === 0xd8) {
+    let pos = 2;
+    while (pos + 4 <= headBuf.length) {
+      if (headBuf[pos] !== 0xff) break;
+      while (pos + 1 < headBuf.length && headBuf[pos + 1] === 0xff) {
+        pos += 1;
+      }
+      if (pos + 2 > headBuf.length) break;
+      const marker = headBuf[pos + 1];
+      pos += 2;
+      if (marker === 0xda || marker === 0xd9) break;
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (pos + 2 > headBuf.length) break;
+      const segLen = headBuf.readUInt16BE(pos);
+      if (segLen < 2 || pos + segLen > headBuf.length) break;
+      const payloadStart = pos + 2;
+      const payloadEnd = pos + segLen;
+      if (
+        marker === 0xe1 &&
+        payloadEnd - payloadStart >= 14 &&
+        headBuf
+          .subarray(payloadStart, payloadStart + JPEG_EXIF_HEADER.length)
+          .equals(JPEG_EXIF_HEADER)
+      ) {
+        const ori = extractTiffOrientationFromBuffer(
+          headBuf.subarray(payloadStart + JPEG_EXIF_HEADER.length, payloadEnd)
+        );
+        if (ori !== 1) return ori;
+      }
+      pos += segLen;
+    }
+    return 1;
+  }
+
+  // Fallback for RIFF/WEBP or PNG eXIf chunk embedded in headBuf
+  const exifIdx = headBuf.indexOf(JPEG_EXIF_HEADER);
+  if (exifIdx !== -1 && exifIdx + 14 <= headBuf.length) {
+    const ori = extractTiffOrientationFromBuffer(
+      headBuf.subarray(exifIdx + JPEG_EXIF_HEADER.length)
+    );
+    if (ori !== 1) return ori;
+  }
+  const pngExifIdx = headBuf.indexOf(Buffer.from('eXIf', 'ascii'));
+  if (pngExifIdx !== -1 && pngExifIdx + 12 <= headBuf.length) {
+    const ori = extractTiffOrientationFromBuffer(
+      headBuf.subarray(pngExifIdx + 4)
+    );
+    if (ori !== 1) return ori;
+  }
+
+  return 1;
+}
+
 /**
- * Extracts all embedded <x:xmpmeta>...</x:xmpmeta> packets from the original
- * image file (JPEG, TIFF, PNG, RAW, HEIC, WEBP) with minimal NAS I/O.
+ * Extracts all embedded <x:xmpmeta>...</x:xmpmeta> packets AND the EXIF IFD0
+ * Orientation (1..8) from the original image file in a single head read.
  */
-async function extractEmbeddedXmpFromFile(
+async function extractEmbeddedXmpAndOrientationFromFile(
   filePath,
   maxHeadBytes = FAST_HEAD_BYTES,
   maxTailBytes = FALLBACK_TAIL_BYTES
@@ -461,14 +567,18 @@ async function extractEmbeddedXmpFromFile(
   const handle = await fs.open(filePath, 'r');
   try {
     const stat = await handle.stat();
-    if (stat.size < 20) return null;
+    if (stat.size < 12) return { rawXml: null, orientation: 1 };
 
     const headSize = Math.min(stat.size, maxHeadBytes);
     const headBuf = Buffer.alloc(headSize);
     const headRead = await readExact(handle, headBuf, headSize, 0);
-    if (headRead < 20) return null;
+    if (headRead < 12) return { rawXml: null, orientation: 1 };
     const headSlice =
       headRead === headSize ? headBuf : headBuf.subarray(0, headRead);
+
+    const orientation = extractExifOrientationFromBuffer(headSlice);
+
+    if (headRead < 20) return { rawXml: null, orientation };
 
     // Fast path for JPEG: walk APP1 markers in memory and NEVER fall back to
     // reading megabytes of compressed image scan data when no XMP exists.
@@ -478,13 +588,21 @@ async function extractEmbeddedXmpFromFile(
         stat.size,
         headSlice
       );
-      if (jpegPackets.length === 0) return null;
-      return Array.from(new Set(jpegPackets)).join('\n');
+      return {
+        rawXml:
+          jpegPackets.length > 0
+            ? Array.from(new Set(jpegPackets)).join('\n')
+            : null,
+        orientation,
+      };
     }
 
     const foundPackets = extractPacketsFromBuffer(headSlice);
     if (foundPackets.length > 0) {
-      return Array.from(new Set(foundPackets)).join('\n');
+      return {
+        rawXml: Array.from(new Set(foundPackets)).join('\n'),
+        orientation,
+      };
     }
 
     // Non-JPEG fallback (e.g. HEIC/PNG/TIFF/WEBP with trailing XMP box)
@@ -502,17 +620,33 @@ async function extractEmbeddedXmpFromFile(
           tailRead === tailSize ? tailBuf : tailBuf.subarray(0, tailRead)
         );
         if (tailPackets.length > 0) {
-          return Array.from(new Set(tailPackets)).join('\n');
+          return {
+            rawXml: Array.from(new Set(tailPackets)).join('\n'),
+            orientation,
+          };
         }
       }
     }
 
-    return null;
+    return { rawXml: null, orientation };
   } catch {
-    return null;
+    return { rawXml: null, orientation: 1 };
   } finally {
     await handle.close();
   }
+}
+
+async function extractEmbeddedXmpFromFile(
+  filePath,
+  maxHeadBytes = FAST_HEAD_BYTES,
+  maxTailBytes = FALLBACK_TAIL_BYTES
+) {
+  const { rawXml } = await extractEmbeddedXmpAndOrientationFromFile(
+    filePath,
+    maxHeadBytes,
+    maxTailBytes
+  );
+  return rawXml;
 }
 
 function dedupeHierarchicalAndFlat(
@@ -543,6 +677,326 @@ function dedupeHierarchicalAndFlat(
   return Array.from(mergedSet);
 }
 
+function clamp01(n) {
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(1, n));
+}
+
+function normalizeFaceRegion(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const name = String(raw.name || '')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim();
+  const x = Number(raw.x);
+  const y = Number(raw.y);
+  const w = Number(raw.w);
+  const h = Number(raw.h);
+  if (
+    !name ||
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(w) ||
+    !Number.isFinite(h) ||
+    w <= 0.002 ||
+    h <= 0.002
+  ) {
+    return null;
+  }
+  const cw = clamp01(w);
+  const ch = clamp01(h);
+  const cx = clamp01(x);
+  const cy = clamp01(y);
+  return {
+    name,
+    x: Number(cx.toFixed(6)),
+    y: Number(cy.toFixed(6)),
+    w: Number(cw.toFixed(6)),
+    h: Number(ch.toFixed(6)),
+  };
+}
+
+function faceBoxIoU(a, b) {
+  const ax1 = a.x - a.w / 2;
+  const ay1 = a.y - a.h / 2;
+  const ax2 = a.x + a.w / 2;
+  const ay2 = a.y + a.h / 2;
+  const bx1 = b.x - b.w / 2;
+  const by1 = b.y - b.h / 2;
+  const bx2 = b.x + b.w / 2;
+  const by2 = b.y + b.h / 2;
+
+  const ix = Math.max(0, Math.min(ax2, bx2) - Math.max(ax1, bx1));
+  const iy = Math.max(0, Math.min(ay2, by2) - Math.max(ay1, by1));
+  const inter = ix * iy;
+  if (inter <= 0) return 0;
+  const union = a.w * a.h + b.w * b.h - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+function boxCenterContained(inner, outer) {
+  return (
+    inner.x >= outer.x - outer.w / 2 &&
+    inner.x <= outer.x + outer.w / 2 &&
+    inner.y >= outer.y - outer.h / 2 &&
+    inner.y <= outer.y + outer.h / 2
+  );
+}
+
+/**
+ * Transform normalized center-based MWG-RS coords from raw sensor orientation
+ * to EXIF auto-rotated display orientation (matches PiGallery2 MetadataLoader.mapFaces).
+ */
+function orientFaceRegionToDisplay(region, orientation = 1) {
+  const ori = Number(orientation) || 1;
+  if (ori <= 1 || ori > 8) return region;
+  let { x, y, w, h } = region;
+  if (ori > 4) {
+    [x, y] = [y, x];
+    [w, h] = [h, w];
+  }
+  if (ori === 2 || ori === 6) {
+    x = 1 - x;
+  } else if (ori === 3 || ori === 7) {
+    x = 1 - x;
+    y = 1 - y;
+  } else if (ori === 4 || ori === 8) {
+    y = 1 - y;
+  }
+  return {
+    ...region,
+    x: Number(clamp01(x).toFixed(6)),
+    y: Number(clamp01(y).toFixed(6)),
+    w: Number(clamp01(w).toFixed(6)),
+    h: Number(clamp01(h).toFixed(6)),
+  };
+}
+
+/**
+ * Inverse transform of orientFaceRegionToDisplay: converts EXIF-oriented display
+ * coords back to raw sensor orientation when updating an XMP file with tiff:Orientation > 1.
+ */
+function orientFaceRegionFromDisplayToRaw(region, orientation = 1) {
+  const ori = Number(orientation) || 1;
+  if (ori <= 1 || ori > 8) return region;
+  let { x, y, w, h } = region;
+  if (ori === 2 || ori === 6) {
+    x = 1 - x;
+  } else if (ori === 3 || ori === 7) {
+    x = 1 - x;
+    y = 1 - y;
+  } else if (ori === 4 || ori === 8) {
+    y = 1 - y;
+  }
+  if (ori > 4) {
+    [x, y] = [y, x];
+    [w, h] = [h, w];
+  }
+  return {
+    ...region,
+    x: Number(clamp01(x).toFixed(6)),
+    y: Number(clamp01(y).toFixed(6)),
+    w: Number(clamp01(w).toFixed(6)),
+    h: Number(clamp01(h).toFixed(6)),
+  };
+}
+
+function dedupeFaceRegions(regions) {
+  const out = [];
+  for (const raw of Array.isArray(regions) ? regions : []) {
+    const norm = normalizeFaceRegion(raw);
+    if (!norm) continue;
+    const duplicate = out.some((existing) => {
+      if (existing.name.toLowerCase() !== norm.name.toLowerCase()) return false;
+      if (faceBoxIoU(existing, norm) >= 0.3) return true;
+      return boxCenterContained(norm, existing) || boxCenterContained(existing, norm);
+    });
+    if (!duplicate) out.push(norm);
+  }
+  return out;
+}
+
+function extractTagAttrOrChild(block, prefixes, localName) {
+  for (const p of prefixes) {
+    const val = extractField(block, `${p}:${localName}`);
+    if (val !== undefined) return val;
+  }
+  return undefined;
+}
+
+function extractRdfLiBlocks(xml) {
+  const blocks = [];
+  const tokenRe = /<(\/)?(?:[a-z0-9_-]+:)?li\b([^>]*)>/gi;
+  let depth = 0;
+  let startIdx = -1;
+  let m;
+  while ((m = tokenRe.exec(xml)) !== null) {
+    const isClose = Boolean(m[1]);
+    const attrs = m[2] || '';
+    const isSelfClosing = !isClose && /\/\s*$/.test(attrs);
+    if (isSelfClosing) {
+      if (depth === 0) blocks.push(m[0]);
+      continue;
+    }
+    if (!isClose) {
+      if (depth === 0) startIdx = m.index;
+      depth += 1;
+    } else if (depth > 0) {
+      depth -= 1;
+      if (depth === 0 && startIdx !== -1) {
+        blocks.push(xml.slice(startIdx, m.index + m[0].length));
+        startIdx = -1;
+      }
+    }
+  }
+  return blocks;
+}
+
+function extractMwgFaceRegions(xml) {
+  const mwgPrefixes = collectPrefixesForUri(xml, XMP_NS_URIS.mwgRs, [
+    'mwg-rs',
+  ]);
+  const areaPrefixes = collectPrefixesForUri(xml, XMP_NS_URIS.stArea, [
+    'stArea',
+  ]);
+  const dimPrefixes = collectPrefixesForUri(xml, XMP_NS_URIS.stDim, ['stDim']);
+
+  const regionBlocks = [];
+  for (const prefix of mwgPrefixes) {
+    const escaped = escapeRegExp(`${prefix}:Regions`);
+    const re = new RegExp(
+      `<${escaped}(?:\\s[^>]*)?(?<!\\/)>([\\s\\S]*?)<\\/${escaped}>`,
+      'gi'
+    );
+    let m;
+    while ((m = re.exec(xml)) !== null) {
+      regionBlocks.push(m[1]);
+    }
+  }
+
+  let appliedToDimensions = null;
+  const faceRegions = [];
+  const nonFaceRegionItems = [];
+
+  for (const regBlock of regionBlocks) {
+    const dimW = Number(extractTagAttrOrChild(regBlock, dimPrefixes, 'w'));
+    const dimH = Number(extractTagAttrOrChild(regBlock, dimPrefixes, 'h'));
+    const dimUnit =
+      extractTagAttrOrChild(regBlock, dimPrefixes, 'unit') || 'pixel';
+    if (Number.isFinite(dimW) && dimW > 0 && Number.isFinite(dimH) && dimH > 0) {
+      appliedToDimensions = { w: dimW, h: dimH, unit: dimUnit };
+    }
+
+    let listBody = regBlock;
+    for (const prefix of mwgPrefixes) {
+      const escaped = escapeRegExp(`${prefix}:RegionList`);
+      const lm = regBlock.match(
+        new RegExp(
+          `<${escaped}(?:\\s[^>]*)?(?<!\\/)>([\\s\\S]*?)<\\/${escaped}>`,
+          'i'
+        )
+      );
+      if (lm) {
+        listBody = lm[1];
+        break;
+      }
+    }
+
+    const liItems = extractRdfLiBlocks(listBody);
+    for (const li of liItems) {
+      const type = (
+        extractTagAttrOrChild(li, mwgPrefixes, 'Type') || ''
+      ).trim();
+      const name = extractTagAttrOrChild(li, mwgPrefixes, 'Name');
+      const isFace = !type || type.toLowerCase() === 'face';
+
+      if (!isFace) {
+        nonFaceRegionItems.push(li);
+        continue;
+      }
+
+      const rawX = Number(extractTagAttrOrChild(li, areaPrefixes, 'x'));
+      const rawY = Number(extractTagAttrOrChild(li, areaPrefixes, 'y'));
+      const rawW = Number(extractTagAttrOrChild(li, areaPrefixes, 'w'));
+      const rawH = Number(extractTagAttrOrChild(li, areaPrefixes, 'h'));
+      const areaUnit = (
+        extractTagAttrOrChild(li, areaPrefixes, 'unit') || 'normalized'
+      ).toLowerCase();
+
+      if (
+        name &&
+        Number.isFinite(rawX) &&
+        Number.isFinite(rawY) &&
+        Number.isFinite(rawW) &&
+        Number.isFinite(rawH)
+      ) {
+        let x = rawX;
+        let y = rawY;
+        let w = rawW;
+        let h = rawH;
+        if (
+          areaUnit === 'pixel' &&
+          appliedToDimensions &&
+          appliedToDimensions.w > 0 &&
+          appliedToDimensions.h > 0
+        ) {
+          x /= appliedToDimensions.w;
+          y /= appliedToDimensions.h;
+          w /= appliedToDimensions.w;
+          h /= appliedToDimensions.h;
+        }
+        const norm = normalizeFaceRegion({ name, x, y, w, h });
+        if (norm) faceRegions.push(norm);
+      }
+    }
+  }
+
+  // Fallback read of Microsoft MPReg regions when no MWG-RS face regions exist
+  if (faceRegions.length === 0) {
+    const mpRegPrefixes = collectPrefixesForUri(xml, XMP_NS_URIS.mpReg, [
+      'MPReg',
+    ]);
+    const mpPrefixes = collectPrefixesForUri(xml, XMP_NS_URIS.mp, ['MP']);
+    for (const mpPrefix of mpPrefixes) {
+      const escaped = escapeRegExp(`${mpPrefix}:RegionInfo`);
+      const m = xml.match(
+        new RegExp(
+          `<${escaped}(?:\\s[^>]*)?(?<!\\/)>([\\s\\S]*?)<\\/${escaped}>`,
+          'i'
+        )
+      );
+      if (!m) continue;
+      for (const li of extractRdfLiBlocks(m[1])) {
+        const name = extractTagAttrOrChild(
+          li,
+          mpRegPrefixes,
+          'PersonDisplayName'
+        );
+        const rectStr = extractTagAttrOrChild(li, mpRegPrefixes, 'Rectangle');
+        if (!name || !rectStr) continue;
+        const nums = rectStr.split(',').map((s) => Number(s.trim()));
+        if (nums.length === 4 && nums.every(Number.isFinite)) {
+          const [left, top, w, h] = nums;
+          const norm = normalizeFaceRegion({
+            name,
+            x: left + w / 2,
+            y: top + h / 2,
+            w,
+            h,
+          });
+          if (norm) faceRegions.push(norm);
+        }
+      }
+    }
+  }
+
+  return {
+    faceRegions: dedupeFaceRegions(faceRegions),
+    nonFaceRegionItems,
+    appliedToDimensions,
+    hasFaceRegionSection: regionBlocks.length > 0,
+  };
+}
+
 function parseXmpXml(xml, delimiter = DEFAULT_DELIM) {
   if (!xml || !xml.trim()) {
     return {
@@ -552,6 +1006,11 @@ function parseXmpXml(xml, delimiter = DEFAULT_DELIM) {
       hasKeywordSection: false,
       suppressedEmbeddedTags: [],
       authoritativeKeywords: false,
+      faceRegions: [],
+      nonFaceRegionItems: [],
+      appliedToDimensions: null,
+      hasFaceRegionSection: false,
+      tiffOrientation: undefined,
       rawXml: null,
     };
   }
@@ -675,6 +1134,11 @@ function parseXmpXml(xml, delimiter = DEFAULT_DELIM) {
     }
   }
 
+  const facesParsed = extractMwgFaceRegions(xml);
+  const rawOri = Number(extractField(xml, 'tiff:Orientation'));
+  const tiffOrientation =
+    Number.isInteger(rawOri) && rawOri >= 1 && rawOri <= 8 ? rawOri : undefined;
+
   return {
     flatTags,
     hierarchicalTags,
@@ -683,6 +1147,11 @@ function parseXmpXml(xml, delimiter = DEFAULT_DELIM) {
     suppressedEmbeddedTags,
     authoritativeKeywords,
     rating,
+    faceRegions: facesParsed.faceRegions,
+    nonFaceRegionItems: facesParsed.nonFaceRegionItems,
+    appliedToDimensions: facesParsed.appliedToDimensions,
+    hasFaceRegionSection: facesParsed.hasFaceRegionSection,
+    tiffOrientation,
     label: extractField(xml, 'xmp:Label'),
     title: extractField(xml, 'dc:title'),
     description: extractField(xml, 'dc:description'),
@@ -698,7 +1167,14 @@ module.exports = {
   microsoftRatingToStars,
   normalizeHierarchicalTag,
   getTagLeaf,
+  normalizeFaceRegion,
+  faceBoxIoU,
+  dedupeFaceRegions,
+  orientFaceRegionToDisplay,
+  orientFaceRegionFromDisplayToRaw,
+  extractExifOrientationFromBuffer,
   extractEmbeddedXmpFromFile,
+  extractEmbeddedXmpAndOrientationFromFile,
   dedupeHierarchicalAndFlat,
   parseXmpXml,
 };

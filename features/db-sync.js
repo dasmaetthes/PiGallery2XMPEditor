@@ -1,7 +1,9 @@
 'use strict';
 
 const {
+  dedupeFaceRegions,
   dedupeHierarchicalAndFlat,
+  normalizeFaceRegion,
   normalizeHierarchicalTag,
   normalizeStarRating,
 } = require('./xmp-parser');
@@ -86,9 +88,88 @@ function extractMediaRating(media) {
   return normalizeStarRating(media && media.metadata && media.metadata.rating);
 }
 
+function getMediaDimensions(media) {
+  const size = media && media.metadata && media.metadata.size;
+  if (
+    size &&
+    Number.isFinite(size.width) &&
+    size.width > 0 &&
+    Number.isFinite(size.height) &&
+    size.height > 0
+  ) {
+    return { w: size.width, h: size.height, unit: 'pixel' };
+  }
+  return null;
+}
+
 /**
- * Syncs updated keywords and star rating immediately to the PiGallery2 DB via the
- * official projection-checked IExtensionMediaRepository.save() API, which also
+ * Converts PiGallery2 DB pixel-based FaceRegions to normalized center-based MWG-RS boxes.
+ */
+function extractMediaFaceRegions(media) {
+  const faces = media && media.metadata && media.metadata.faces;
+  const dims = getMediaDimensions(media);
+  if (!Array.isArray(faces) || !dims) return [];
+  const out = [];
+  for (const f of faces) {
+    if (!f || !f.name || !f.box) continue;
+    const { left, top, width, height } = f.box;
+    if (
+      !Number.isFinite(left) ||
+      !Number.isFinite(top) ||
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      width <= 0 ||
+      height <= 0
+    ) {
+      continue;
+    }
+    const norm = normalizeFaceRegion({
+      name: f.name,
+      x: (left + width / 2) / dims.w,
+      y: (top + height / 2) / dims.h,
+      w: width / dims.w,
+      h: height / dims.h,
+    });
+    if (norm) out.push(norm);
+  }
+  return dedupeFaceRegions(out);
+}
+
+/**
+ * Converts normalized center-based MWG-RS boxes to PiGallery2 pixel-based FaceRegions.
+ */
+function normalizedFacesToPiGalleryFaces(faceRegions, dims) {
+  if (!Array.isArray(faceRegions)) return [];
+  if (!dims || !dims.w || !dims.h) {
+    return dedupeFaceRegions(faceRegions).map((f) => ({ name: f.name }));
+  }
+  return dedupeFaceRegions(faceRegions).map((f) => {
+    const left = Math.max(
+      0,
+      Math.min(dims.w - 1, Math.round((f.x - f.w / 2) * dims.w))
+    );
+    const top = Math.max(
+      0,
+      Math.min(dims.h - 1, Math.round((f.y - f.h / 2) * dims.h))
+    );
+    const width = Math.max(
+      1,
+      Math.min(dims.w - left, Math.round(f.w * dims.w))
+    );
+    const height = Math.max(
+      1,
+      Math.min(dims.h - top, Math.round(f.h * dims.h))
+    );
+    return {
+      name: f.name,
+      box: { left, top, width, height },
+    };
+  });
+}
+
+/**
+ * Syncs updated keywords, star rating, and face regions immediately to the PiGallery2 DB via
+ * the official projection-checked IExtensionMediaRepository.save() API, which also
  * automatically invalidates the affected directory cache.
  */
 async function syncMediaMetadataToDb(
@@ -96,7 +177,8 @@ async function syncMediaMetadataToDb(
   repository,
   media,
   keywords,
-  rating
+  rating,
+  faceRegions = undefined
 ) {
   const cleanKeywords = Array.from(
     new Set(
@@ -115,12 +197,17 @@ async function syncMediaMetadataToDb(
     media.metadata.rating = normalizeStarRating(rating) ?? 0;
   }
 
+  if (faceRegions !== undefined) {
+    const dims = getMediaDimensions(media);
+    media.metadata.faces = normalizedFacesToPiGalleryFaces(faceRegions, dims);
+  }
+
   await repository.save(media);
 
   extension.Logger.info(
     `Synced PiGallery2 DB for "${media.name}": ${cleanKeywords.length} keywords${
       rating !== undefined ? `, rating: ${rating}★` : ''
-    }`
+    }${faceRegions !== undefined ? `, faces: ${faceRegions.length}` : ''}`
   );
 }
 
@@ -320,6 +407,9 @@ function isTaxonomyCacheComplete(extension, session) {
 module.exports = {
   extractMediaKeywords,
   extractMediaRating,
+  getMediaDimensions,
+  extractMediaFaceRegions,
+  normalizedFacesToPiGalleryFaces,
   syncMediaMetadataToDb,
   collectFolderTagsForSession,
   collectGalleryTaxonomyForSession,

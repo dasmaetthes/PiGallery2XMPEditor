@@ -1,0 +1,1526 @@
+/**
+ * PiGallery2XMPEditor Extension Page (face-review-page)
+ *
+ * Implements PiGallery2 v4.0 UIPageElement for reviewing and confirming newly
+ * detected faces grouped by known person (e.g. "Michael · 5 neue Fotos") plus
+ * clustered & individual unknown faces.
+ *
+ * - Native PiGallery2 Bootstrap 5.3.8 light & dark theme tokens (live MutationObserver)
+ * - German (when locale starts with "de") and English
+ * - Zero server image-cropping CPU overhead (CSS face-crop viewport + full-photo toggle)
+ * - Confirm-first: only writes standard MWG-RS XMP sidecars & syncs DB on explicit action
+ * - Strictly DOM/textContent rendering (zero innerHTML with user data)
+ */
+const I18N = {
+    de: {
+        title: 'Gesichter prüfen',
+        subtitle: (matched, unknown) => {
+            const parts = [];
+            if (matched > 0)
+                parts.push(`${matched} bekannte ${matched === 1 ? 'Vorschlag' : 'Vorschläge'}`);
+            if (unknown > 0)
+                parts.push(`${unknown} ${unknown === 1 ? 'unbekanntes Gesicht' : 'unbekannte Gesichter'}`);
+            return parts.length > 0 ? parts.join(' · ') : 'Alles geprüft';
+        },
+        openPersonsBtn: 'Zu Personen',
+        refreshBtn: 'Aktualisieren',
+        loading: 'Lade offene Gesichter…',
+        disabledTitle: 'Gesichtserkennung ist deaktiviert',
+        disabledHint: 'Aktiviere „Enable face recognition“ unter Einstellungen → Erweiterungen → PiGallery2XMPEditor und starte dann den Job „Scan and Learn Faces“.',
+        emptyTitle: 'Keine offenen Gesichter zur Bestätigung',
+        emptyHint: 'Alle erkannten Gesichter wurden geprüft. Starte den Job „Scan and Learn Faces“ unter Einstellungen → Jobs, um neue Fotos zu scannen.',
+        sectionKnown: (n) => `Bekannte Personen mit neuen Fotos (${n})`,
+        sectionUnknown: (n) => `Neue unbekannte Gesichter (${n})`,
+        waitingPhotos: (n) => `${n} neue${n === 1 ? 's Foto wartet' : ' Fotos warten'} auf Bestätigung`,
+        confirmedTotal: (n) => `${n} bereits bestätigt`,
+        clusterTitle: (idx) => `Unbekannte Person #${idx}`,
+        clusterCount: (n) => `${n} ähnliche Fotos`,
+        singlesTitle: 'Einzelne unbekannte Gesichter',
+        singlesCount: (n) => `${n} ${n === 1 ? 'Gesicht' : 'Gesichter'} ohne Zuordnung`,
+        backBtn: '← Übersicht',
+        confirmAllPerson: (n, name) => `Alle ${n} als „${name}“ bestätigen`,
+        confirmOne: '✓ Bestätigen',
+        otherPerson: 'Andere Person',
+        dismissOne: 'Verwerfen',
+        assignBtn: 'Zuweisen',
+        personPlaceholder: 'Person eingeben oder auswählen…',
+        createNewPerson: (name) => `+ Neue Person: „${name}“`,
+        clusterAssignBtn: (n) => `Ausgewählte (${n}) zuweisen & bestätigen`,
+        clusterDismissAll: 'Alle verwerfen',
+        showFullPhoto: 'Ganzes Foto',
+        showFaceCrop: 'Gesicht',
+        toastConfirmed: (n, name) => n === 1
+            ? `1 Gesicht als „${name}“ gespeichert`
+            : `${n} Gesichter als „${name}“ gespeichert`,
+        toastDismissed: (n) => n === 1 ? '1 Vorschlag verworfen' : `${n} Vorschläge verworfen`,
+        toastError: 'Aktion fehlgeschlagen',
+        selectFaceAria: 'Für Sammelaktion auswählen',
+    },
+    en: {
+        title: 'Face Review',
+        subtitle: (matched, unknown) => {
+            const parts = [];
+            if (matched > 0)
+                parts.push(`${matched} known ${matched === 1 ? 'suggestion' : 'suggestions'}`);
+            if (unknown > 0)
+                parts.push(`${unknown} unknown ${unknown === 1 ? 'face' : 'faces'}`);
+            return parts.length > 0 ? parts.join(' · ') : 'All caught up';
+        },
+        openPersonsBtn: 'Open Faces',
+        refreshBtn: 'Refresh',
+        loading: 'Loading pending faces…',
+        disabledTitle: 'Face recognition is disabled',
+        disabledHint: 'Turn on "Enable face recognition" under Settings → Extensions → PiGallery2XMPEditor, save settings, and run the "Scan and Learn Faces" job.',
+        emptyTitle: 'No faces waiting for confirmation',
+        emptyHint: 'All detected faces have been reviewed. Run the "Scan and Learn Faces" job under Settings → Jobs to scan new photos.',
+        sectionKnown: (n) => `Known people waiting for confirmation (${n})`,
+        sectionUnknown: (n) => `New unknown faces (${n})`,
+        waitingPhotos: (n) => `${n} new ${n === 1 ? 'photo waiting' : 'photos waiting'}`,
+        confirmedTotal: (n) => `${n} confirmed`,
+        clusterTitle: (idx) => `Unknown person #${idx}`,
+        clusterCount: (n) => `${n} similar photos`,
+        singlesTitle: 'Individual unknown faces',
+        singlesCount: (n) => `${n} unassigned ${n === 1 ? 'face' : 'faces'}`,
+        backBtn: '← Overview',
+        confirmAllPerson: (n, name) => `Confirm all ${n} as "${name}"`,
+        confirmOne: '✓ Confirm',
+        otherPerson: 'Other person',
+        dismissOne: 'Dismiss',
+        assignBtn: 'Assign',
+        personPlaceholder: 'Type or pick a person…',
+        createNewPerson: (name) => `+ New person: "${name}"`,
+        clusterAssignBtn: (n) => `Assign & confirm selected (${n})`,
+        clusterDismissAll: 'Dismiss all',
+        showFullPhoto: 'Full photo',
+        showFaceCrop: 'Face crop',
+        toastConfirmed: (n, name) => n === 1
+            ? `Saved 1 face as "${name}"`
+            : `Saved ${n} faces as "${name}"`,
+        toastDismissed: (n) => n === 1 ? 'Dismissed 1 suggestion' : `Dismissed ${n} suggestions`,
+        toastError: 'Action failed',
+        selectFaceAria: 'Select for batch action',
+    },
+};
+
+function resolveLang(ctxLocale) {
+    const raw = (ctxLocale ||
+        document.documentElement.lang ||
+        navigator.language ||
+        'en').toLowerCase();
+    return raw.startsWith('de') ? 'de' : 'en';
+}
+
+function detectThemeMode() {
+    const attr = document.documentElement.getAttribute('data-bs-theme');
+    return attr === 'dark' ? 'dark' : 'light';
+}
+
+function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className)
+        node.className = className;
+    if (text !== undefined)
+        node.textContent = text;
+    return node;
+}
+
+function clamp(v, min, max) {
+    return v < min ? min : v > max ? max : v;
+}
+
+function fileNameOf(relPath) {
+    const parts = String(relPath || '').split('/');
+    return parts[parts.length - 1] || relPath;
+}
+
+function folderOf(relPath) {
+    const parts = String(relPath || '').split('/');
+    if (parts.length <= 1)
+        return '';
+    return parts.slice(0, -1).join('/');
+}
+
+/**
+ * Position an <img> inside a square/rectangular crop viewport so the normalized
+ * center face box (x, y, w, h) fills ~62% of the viewport cleanly with zero
+ * blank edges and zero server-side cropping CPU cost.
+ */
+function applyFaceCropLayout(img, viewport, box) {
+    const natW = img.naturalWidth;
+    const natH = img.naturalHeight;
+    const viewW = viewport.clientWidth || 160;
+    const viewH = viewport.clientHeight || 160;
+    if (!natW || !natH || !viewW || !viewH)
+        return;
+
+    const facePxW = Math.max(4, (box.w || 0.2) * natW);
+    const facePxH = Math.max(4, (box.h || 0.2) * natH);
+    const desiredScale = Math.min(
+        (viewW * 0.62) / facePxW,
+        (viewH * 0.62) / facePxH
+    );
+    const coverScale = Math.max(viewW / natW, viewH / natH);
+    const scale = Math.max(coverScale, Math.min(desiredScale, coverScale * 8));
+
+    const drawW = natW * scale;
+    const drawH = natH * scale;
+    const cx = clamp(box.x ?? 0.5, 0, 1) * drawW;
+    const cy = clamp(box.y ?? 0.5, 0, 1) * drawH;
+
+    const left = clamp(viewW / 2 - cx, viewW - drawW, 0);
+    const top = clamp(viewH / 2 - cy, viewH - drawH, 0);
+
+    img.style.width = `${drawW}px`;
+    img.style.height = `${drawH}px`;
+    img.style.left = `${left}px`;
+    img.style.top = `${top}px`;
+    img.classList.add('ready');
+}
+
+const STYLES = `
+:host {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  font-family: var(--bs-body-font-family, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif);
+  font-size: var(--bs-body-font-size, 0.9rem);
+  line-height: var(--bs-body-line-height, 1.45);
+  color: var(--bs-body-color, #212529);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.review-page {
+  --pg-bg: var(--bs-body-bg, #ffffff);
+  --pg-surface: var(--bs-tertiary-bg, #f8f9fa);
+  --pg-surface-2: var(--bs-secondary-bg, #e9ecef);
+  --pg-photo-bg: var(--item-background, #e4e4e7);
+  --pg-fg: var(--bs-body-color, #212529);
+  --pg-fg-emphasis: var(--bs-emphasis-color, #000000);
+  --pg-muted: var(--bs-secondary-color, rgba(33, 37, 41, 0.72));
+  --pg-border: var(--bs-border-color, #d4d4d8);
+  --pg-primary: var(--bs-primary, #0d6efd);
+  --pg-primary-hover: #0b5ed7;
+  --pg-pill-bg: var(--bs-primary-bg-subtle, #cfe2ff);
+  --pg-pill-border: var(--bs-primary-border-subtle, #9ec5fe);
+  --pg-pill-fg: var(--bs-primary-text-emphasis, #052c65);
+  --pg-warn-bg: var(--bs-warning-bg-subtle, #fff3cd);
+  --pg-warn-border: var(--bs-warning-border-subtle, #ffe69c);
+  --pg-warn-fg: var(--bs-warning-text-emphasis, #664d03);
+  --pg-star: var(--bs-warning, #ffc107);
+  --pg-danger: var(--bs-danger, #dc3545);
+  --pg-success: var(--bs-success, #198754);
+  --pg-radius: var(--bs-border-radius, 0.375rem);
+  --pg-item-radius: var(--item-radius, 0.5rem);
+  --pg-row-hover: rgba(var(--bs-emphasis-color-rgb, 0, 0, 0), 0.05);
+  --pg-ease: var(--transition-easing, cubic-bezier(0.2, 0.8, 0.2, 1));
+
+  max-width: 1320px;
+  margin: 0 auto;
+  padding: 1.25rem 1rem 3rem;
+  color: var(--pg-fg);
+}
+
+.review-page[data-bs-theme="dark"] {
+  --pg-bg: var(--bs-body-bg, #18181b);
+  --pg-surface: var(--bs-tertiary-bg, #1f1f23);
+  --pg-surface-2: var(--bs-secondary-bg, #27272a);
+  --pg-photo-bg: var(--item-background, #2a2a2e);
+  --pg-fg: var(--bs-body-color, #dee2e6);
+  --pg-fg-emphasis: var(--bs-emphasis-color, #ffffff);
+  --pg-muted: var(--bs-secondary-color, rgba(222, 226, 230, 0.72));
+  --pg-border: var(--bs-border-color, #495057);
+  --pg-pill-bg: var(--bs-primary-bg-subtle, #031633);
+  --pg-pill-border: var(--bs-primary-border-subtle, #084298);
+  --pg-pill-fg: var(--bs-primary-text-emphasis, #6ea8fe);
+  --pg-warn-bg: var(--bs-warning-bg-subtle, #332701);
+  --pg-warn-border: var(--bs-warning-border-subtle, #997404);
+  --pg-warn-fg: var(--bs-warning-text-emphasis, #ffda6a);
+  --pg-row-hover: rgba(var(--bs-emphasis-color-rgb, 255, 255, 255), 0.06);
+}
+
+.header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 1.25rem;
+  padding-bottom: 0.85rem;
+  border-bottom: 1px solid var(--pg-border);
+}
+
+.header-left {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.header h1 {
+  margin: 0;
+  font-size: 1.35rem;
+  font-weight: 600;
+  color: var(--pg-fg-emphasis);
+}
+
+.subtitle {
+  font-size: 0.85rem;
+  color: var(--pg-muted);
+}
+
+.header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  border-radius: var(--pg-radius);
+  padding: 0.42rem 0.85rem;
+  font-family: inherit;
+  font-size: 0.85rem;
+  font-weight: 500;
+  cursor: pointer;
+  border: 1px solid var(--pg-border);
+  background: var(--pg-surface);
+  color: var(--pg-fg);
+  transition: background-color 0.15s var(--pg-ease), border-color 0.15s var(--pg-ease), opacity 0.15s var(--pg-ease);
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--pg-surface-2);
+  color: var(--pg-fg-emphasis);
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.btn-primary {
+  background: var(--pg-primary);
+  border-color: var(--pg-primary);
+  color: #ffffff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--pg-primary-hover);
+  border-color: var(--pg-primary-hover);
+  color: #ffffff;
+}
+
+.btn-success {
+  background: var(--pg-success);
+  border-color: var(--pg-success);
+  color: #ffffff;
+}
+
+.btn-success:hover:not(:disabled) {
+  filter: brightness(0.92);
+  color: #ffffff;
+}
+
+.btn-danger-outline {
+  background: transparent;
+  border-color: var(--pg-danger);
+  color: var(--pg-danger);
+}
+
+.btn-danger-outline:hover:not(:disabled) {
+  background: rgba(220, 53, 69, 0.12);
+  color: var(--pg-danger);
+}
+
+.btn-sm {
+  padding: 0.28rem 0.6rem;
+  font-size: 0.8rem;
+}
+
+.section {
+  margin-bottom: 1.75rem;
+}
+
+.section-title {
+  margin: 0 0 0.85rem;
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--pg-fg-emphasis);
+}
+
+.alert-banner {
+  padding: 0.75rem 1rem;
+  border-radius: var(--pg-radius);
+  border: 1px solid var(--pg-warn-border);
+  background: var(--pg-warn-bg);
+  color: var(--pg-warn-fg);
+  margin-bottom: 1rem;
+  font-size: 0.85rem;
+}
+
+.empty-state {
+  text-align: center;
+  padding: 3rem 1.25rem;
+  border: 1px solid var(--pg-border);
+  border-radius: var(--pg-item-radius);
+  background: var(--pg-surface);
+}
+
+.empty-state h2 {
+  margin: 0 0 0.45rem;
+  font-size: 1.1rem;
+  color: var(--pg-fg-emphasis);
+}
+
+.empty-state p {
+  margin: 0;
+  color: var(--pg-muted);
+  max-width: 520px;
+  margin-inline: auto;
+}
+
+/* Overview person cards (native Persons-style grid) */
+.people-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 0.9rem;
+}
+
+.person-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 0.65rem;
+  padding: 1rem 0.85rem;
+  background: var(--pg-surface);
+  border: 1px solid var(--pg-border);
+  border-radius: var(--pg-item-radius);
+  cursor: pointer;
+  color: inherit;
+  font-family: inherit;
+  transition: transform 0.14s var(--pg-ease), border-color 0.14s var(--pg-ease), box-shadow 0.14s var(--pg-ease);
+}
+
+.person-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--pg-primary);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.1);
+}
+
+.avatar-viewport {
+  position: relative;
+  width: 108px;
+  height: 108px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: var(--pg-photo-bg);
+  border: 2px solid var(--pg-border);
+  flex-shrink: 0;
+}
+
+.avatar-viewport img,
+.crop-viewport img {
+  position: absolute;
+  display: block;
+  max-width: none;
+  max-height: none;
+  opacity: 0;
+  transition: opacity 0.16s var(--pg-ease);
+  pointer-events: none;
+}
+
+.avatar-viewport img.ready,
+.crop-viewport img.ready {
+  opacity: 1;
+}
+
+.collage-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 52px);
+  grid-template-rows: repeat(2, 52px);
+  gap: 4px;
+  width: 108px;
+  height: 108px;
+  flex-shrink: 0;
+}
+
+.collage-cell {
+  position: relative;
+  width: 52px;
+  height: 52px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--pg-photo-bg);
+  border: 1px solid var(--pg-border);
+}
+
+.collage-cell img {
+  position: absolute;
+  display: block;
+  max-width: none;
+  max-height: none;
+  opacity: 0;
+  transition: opacity 0.16s var(--pg-ease);
+}
+
+.collage-cell img.ready {
+  opacity: 1;
+}
+
+.person-name {
+  font-size: 0.98rem;
+  font-weight: 600;
+  color: var(--pg-fg-emphasis);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.waiting-badge {
+  display: inline-block;
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  background: var(--pg-warn-bg);
+  border: 1px solid var(--pg-warn-border);
+  color: var(--pg-warn-fg);
+}
+
+.person-meta {
+  font-size: 0.75rem;
+  color: var(--pg-muted);
+}
+
+/* Detail / Confirmation view */
+.detail-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.8rem 1rem;
+  margin-bottom: 1rem;
+  background: var(--pg-surface);
+  border: 1px solid var(--pg-border);
+  border-radius: var(--pg-item-radius);
+}
+
+.detail-bar-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.detail-title {
+  margin: 0;
+  font-size: 1.1rem;
+  font-weight: 600;
+  color: var(--pg-fg-emphasis);
+}
+
+.cluster-assign-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0.5rem;
+  padding: 0.85rem 1rem;
+  margin-bottom: 1rem;
+  background: var(--pg-surface);
+  border: 1px solid var(--pg-border);
+  border-radius: var(--pg-item-radius);
+}
+
+.autocomplete-wrap {
+  position: relative;
+  flex: 1 1 220px;
+  min-width: 180px;
+}
+
+.form-control {
+  display: block;
+  width: 100%;
+  background: var(--pg-bg);
+  border: 1px solid var(--pg-border);
+  color: var(--pg-fg);
+  border-radius: var(--pg-radius);
+  padding: 0.4rem 0.65rem;
+  font-family: inherit;
+  font-size: 0.85rem;
+}
+
+.form-control:focus {
+  outline: none;
+  border-color: var(--pg-primary);
+  box-shadow: 0 0 0 0.2rem rgba(13, 110, 253, 0.22);
+}
+
+.suggestions-list {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 20;
+  border: 1px solid var(--pg-border);
+  border-radius: var(--pg-radius);
+  background: var(--pg-bg);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  overflow: hidden;
+}
+
+.suggestion-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--pg-border);
+  color: var(--pg-fg);
+  padding: 0.45rem 0.7rem;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 0.82rem;
+}
+
+.suggestion-item:last-child {
+  border-bottom: none;
+}
+
+.suggestion-item:hover {
+  background: var(--pg-row-hover);
+}
+
+.suggestion-create {
+  color: var(--pg-pill-fg);
+  font-weight: 600;
+}
+
+.review-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 0.9rem;
+}
+
+.face-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--pg-surface);
+  border: 1px solid var(--pg-border);
+  border-radius: var(--pg-item-radius);
+  overflow: visible;
+}
+
+.face-card-media {
+  position: relative;
+  height: 210px;
+  background: var(--pg-photo-bg);
+  border-radius: var(--pg-item-radius) var(--pg-item-radius) 0 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.crop-viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.full-photo-frame {
+  position: relative;
+  display: inline-flex;
+  max-width: 100%;
+  max-height: 100%;
+  line-height: 0;
+}
+
+.full-photo-frame img {
+  display: block;
+  max-width: 100%;
+  max-height: 210px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+.full-photo-box {
+  position: absolute;
+  border: 2px dashed var(--pg-star);
+  border-radius: 3px;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+}
+
+.card-badge-top-left {
+  position: absolute;
+  top: 0.45rem;
+  left: 0.45rem;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.select-check {
+  width: 1.1rem;
+  height: 1.1rem;
+  cursor: pointer;
+  accent-color: var(--pg-primary);
+}
+
+.conf-pill {
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: rgba(24, 24, 27, 0.78);
+  color: #ffffff;
+}
+
+.view-toggle-btn {
+  position: absolute;
+  top: 0.45rem;
+  right: 0.45rem;
+  z-index: 3;
+  padding: 0.16rem 0.45rem;
+  border-radius: var(--pg-radius);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: rgba(24, 24, 27, 0.75);
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+.view-toggle-btn:hover {
+  background: rgba(24, 24, 27, 0.92);
+}
+
+.face-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.65rem 0.75rem 0.75rem;
+}
+
+.photo-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.photo-filename {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--pg-fg-emphasis);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.photo-folder {
+  font-size: 0.74rem;
+  color: var(--pg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.card-actions .btn {
+  flex: 1 1 auto;
+}
+
+.inline-assign {
+  display: flex;
+  gap: 0.35rem;
+  align-items: flex-start;
+}
+`;
+
+const TEMPLATE = `
+<div class="review-page" id="review-root">
+  <div class="header">
+    <div class="header-left">
+      <h1 id="page-title"></h1>
+      <div class="subtitle" id="page-subtitle"></div>
+    </div>
+    <div class="header-actions">
+      <button type="button" class="btn" id="open-persons-btn"></button>
+      <button type="button" class="btn" id="refresh-btn"></button>
+    </div>
+  </div>
+  <div id="problem-banner" class="alert-banner" hidden></div>
+  <div id="content"></div>
+</div>
+`;
+
+export default class FaceReviewPage {
+    tag = 'pg2-xmp-face-review-page';
+    template = TEMPLATE;
+    styles = STYLES;
+    ctx;
+    env;
+    lang = 'en';
+    themeObserver = null;
+    destroyed = false;
+    loading = true;
+    busy = false;
+    data = null;
+    // View state: { mode: 'overview' } | { mode: 'person', name: string } | { mode: 'cluster', clusterId: string } | { mode: 'singles' }
+    view = { mode: 'overview' };
+    selectedIds = new Set();
+    fullPhotoIds = new Set();
+    reassignOpenIds = new Set();
+
+    onInit(context, env) {
+        this.ctx = context;
+        this.env = env;
+        this.destroyed = false;
+        this.lang = resolveLang(context.locale);
+        this.syncTheme();
+        this.themeObserver = new MutationObserver(() => this.syncTheme());
+        this.themeObserver.observe(document.documentElement, {
+            attributes: true,
+            attributeFilter: ['data-bs-theme'],
+        });
+
+        const t = I18N[this.lang];
+        this.q('#page-title').textContent = t.title;
+        this.q('#open-persons-btn').textContent = t.openPersonsBtn;
+        this.q('#refresh-btn').textContent = t.refreshBtn;
+
+        this.q('#open-persons-btn').addEventListener('click', () => {
+            void this.ctx.navigate('/faces');
+        });
+        this.q('#refresh-btn').addEventListener('click', () => {
+            void this.loadReviewData();
+        });
+
+        void this.loadReviewData();
+    }
+
+    onChange(pageData) {
+        const params = pageData?.params;
+        if (!params)
+            return;
+        const person = params.get('person');
+        const cluster = params.get('cluster');
+        const mode = params.get('mode');
+        if (person) {
+            this.view = { mode: 'person', name: person };
+        }
+        else if (cluster) {
+            this.view = { mode: 'cluster', clusterId: cluster };
+        }
+        else if (mode === 'singles') {
+            this.view = { mode: 'singles' };
+        }
+        else {
+            this.view = { mode: 'overview' };
+        }
+        this.render();
+    }
+
+    onDestroy() {
+        this.destroyed = true;
+        this.themeObserver?.disconnect();
+        this.themeObserver = null;
+    }
+
+    q(selector) {
+        return this.env.root.querySelector(selector);
+    }
+
+    syncTheme() {
+        const root = this.env?.root?.querySelector('#review-root');
+        if (root) {
+            root.setAttribute('data-bs-theme', detectThemeMode());
+        }
+    }
+
+    async loadReviewData() {
+        this.loading = true;
+        this.render();
+        try {
+            const res = await this.ctx.api.getJson('/xmp/faces-review');
+            if (this.destroyed)
+                return;
+            this.data = res;
+            // If current person/cluster is now empty, return cleanly to overview
+            if (this.view.mode === 'person') {
+                const exists = (res.people || []).some((p) => p.name.toLowerCase() === this.view.name.toLowerCase());
+                if (!exists)
+                    this.view = { mode: 'overview' };
+            }
+            else if (this.view.mode === 'cluster') {
+                const cluster = (res.unknownClusters || []).find((c) => c.clusterId === this.view.clusterId);
+                if (!cluster) {
+                    this.view = { mode: 'overview' };
+                }
+                else {
+                    this.selectedIds = new Set(cluster.items.map((i) => i.id));
+                }
+            }
+            else if (this.view.mode === 'singles') {
+                if (!res.unknownSingles || res.unknownSingles.length === 0) {
+                    this.view = { mode: 'overview' };
+                }
+            }
+        }
+        catch (err) {
+            if (!this.destroyed) {
+                this.ctx.toast.error(err?.message || I18N[this.lang].toastError);
+            }
+        }
+        finally {
+            if (!this.destroyed) {
+                this.loading = false;
+                this.render();
+            }
+        }
+    }
+
+    async submitDecisions(decisions, toastName = null) {
+        if (this.busy || !Array.isArray(decisions) || decisions.length === 0)
+            return;
+        const t = I18N[this.lang];
+        this.busy = true;
+        this.render();
+        try {
+            const res = await this.ctx.api.postJson('/xmp/faces-review/decide', {
+                decisions,
+            });
+            if (this.destroyed)
+                return;
+            if (res.confirmed > 0 && toastName) {
+                this.ctx.toast.success(t.toastConfirmed(res.confirmed, toastName));
+            }
+            else if (res.dismissed > 0) {
+                this.ctx.toast.info(t.toastDismissed(res.dismissed));
+            }
+            // Reload so newly confirmed prototypes immediately improve remaining suggestions!
+            this.busy = false;
+            await this.loadReviewData();
+        }
+        catch (err) {
+            if (!this.destroyed) {
+                this.busy = false;
+                this.ctx.toast.error(err?.message || t.toastError);
+                this.render();
+            }
+        }
+    }
+
+    buildFaceCropElement(item, className) {
+        const viewport = el('div', className);
+        const img = document.createElement('img');
+        img.alt = fileNameOf(item.relativePath);
+        img.loading = 'lazy';
+        img.decoding = 'async';
+        img.addEventListener('load', () => {
+            applyFaceCropLayout(img, viewport, item);
+        });
+        img.src = this.ctx.api.mediaUrl('/xmp/preview', item.relativePath);
+        viewport.appendChild(img);
+        return viewport;
+    }
+
+    buildPersonAutocomplete(initialValue, onSubmit) {
+        const t = I18N[this.lang];
+        const wrap = el('div', 'autocomplete-wrap');
+        const input = el('input', 'form-control');
+        input.type = 'text';
+        input.autocomplete = 'off';
+        input.placeholder = t.personPlaceholder;
+        input.value = initialValue || '';
+
+        const listEl = el('div', 'suggestions-list');
+        listEl.hidden = true;
+
+        const renderList = () => {
+            const q = input.value.trim().toLowerCase();
+            const pool = this.data?.knownPeople || [];
+            const matches = q
+                ? [
+                    ...pool.filter((p) => p.name.toLowerCase().startsWith(q)),
+                    ...pool.filter((p) => !p.name.toLowerCase().startsWith(q) &&
+                        p.name.toLowerCase().includes(q)),
+                ].slice(0, 6)
+                : pool.slice(0, 6);
+
+            listEl.replaceChildren();
+            if (!q && matches.length === 0) {
+                listEl.hidden = true;
+                return;
+            }
+            listEl.hidden = false;
+            for (const p of matches) {
+                const btn = el('button', 'suggestion-item', p.name);
+                btn.type = 'button';
+                btn.addEventListener('mousedown', (e) => {
+                    e.preventDefault();
+                    input.value = p.name;
+                    listEl.hidden = true;
+                    onSubmit(p.name);
+                });
+                listEl.appendChild(btn);
+            }
+            const trimmed = input.value.trim();
+            const exact = trimmed &&
+                matches.some((p) => p.name.toLowerCase() === trimmed.toLowerCase());
+            if (trimmed && !exact) {
+                const createBtn = el('button', 'suggestion-item suggestion-create', t.createNewPerson(trimmed));
+                createBtn.type = 'button';
+                createBtn.addEventListener('mousedown', (e) => {
+                    e.preventDefault();
+                    listEl.hidden = true;
+                    onSubmit(trimmed);
+                });
+                listEl.appendChild(createBtn);
+            }
+        };
+
+        input.addEventListener('focus', renderList);
+        input.addEventListener('input', renderList);
+        input.addEventListener('blur', () => {
+            setTimeout(() => {
+                listEl.hidden = true;
+            }, 120);
+        });
+        input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                const val = input.value.trim();
+                if (val) {
+                    listEl.hidden = true;
+                    onSubmit(val);
+                }
+            }
+            else if (e.key === 'Escape') {
+                listEl.hidden = true;
+            }
+        });
+
+        wrap.appendChild(input);
+        wrap.appendChild(listEl);
+        return { wrap, input };
+    }
+
+    render() {
+        const t = I18N[this.lang];
+        const subtitle = this.q('#page-subtitle');
+        const problemBanner = this.q('#problem-banner');
+        const content = this.q('#content');
+        this.q('#refresh-btn').disabled = this.loading || this.busy;
+        content.replaceChildren();
+
+        if (this.loading && !this.data) {
+            subtitle.textContent = t.loading;
+            problemBanner.hidden = true;
+            content.appendChild(el('div', 'empty-state', t.loading));
+            return;
+        }
+
+        const data = this.data;
+        if (!data || !data.enabled) {
+            subtitle.textContent = t.disabledTitle;
+            problemBanner.hidden = true;
+            const box = el('div', 'empty-state');
+            box.appendChild(el('h2', undefined, t.disabledTitle));
+            box.appendChild(el('p', undefined, t.disabledHint));
+            content.appendChild(box);
+            return;
+        }
+
+        subtitle.textContent = t.subtitle(data.totalMatchedPending || 0, data.totalUnknownPending || 0);
+        if (data.problem) {
+            problemBanner.hidden = false;
+            problemBanner.textContent = data.problem;
+        }
+        else {
+            problemBanner.hidden = true;
+        }
+
+        if ((data.totalPending || 0) === 0) {
+            const box = el('div', 'empty-state');
+            box.appendChild(el('h2', undefined, t.emptyTitle));
+            box.appendChild(el('p', undefined, t.emptyHint));
+            content.appendChild(box);
+            return;
+        }
+
+        if (this.view.mode === 'person') {
+            this.renderPersonDetail(content, this.view.name);
+        }
+        else if (this.view.mode === 'cluster') {
+            this.renderClusterDetail(content, this.view.clusterId);
+        }
+        else if (this.view.mode === 'singles') {
+            this.renderSinglesDetail(content);
+        }
+        else {
+            this.renderOverview(content);
+        }
+    }
+
+    renderOverview(container) {
+        const t = I18N[this.lang];
+        const people = this.data.people || [];
+        const clusters = this.data.unknownClusters || [];
+        const singles = this.data.unknownSingles || [];
+
+        if (people.length > 0) {
+            const sec = el('section', 'section');
+            sec.appendChild(el('h2', 'section-title', t.sectionKnown(people.length)));
+            const grid = el('div', 'people-grid');
+            for (const p of people) {
+                const card = el('button', 'person-card');
+                card.type = 'button';
+                const sample = p.items[0];
+                if (sample) {
+                    card.appendChild(this.buildFaceCropElement(sample, 'avatar-viewport'));
+                }
+                card.appendChild(el('div', 'person-name', p.name));
+                card.appendChild(el('span', 'waiting-badge', t.waitingPhotos(p.photoCount || p.pendingCount)));
+                if (p.confirmedCount > 0) {
+                    card.appendChild(el('div', 'person-meta', t.confirmedTotal(p.confirmedCount)));
+                }
+                card.addEventListener('click', () => {
+                    this.view = { mode: 'person', name: p.name };
+                    this.reassignOpenIds.clear();
+                    this.render();
+                });
+                grid.appendChild(card);
+            }
+            sec.appendChild(grid);
+            container.appendChild(sec);
+        }
+
+        const totalUnknown = this.data.totalUnknownPending || 0;
+        if (totalUnknown > 0) {
+            const sec = el('section', 'section');
+            sec.appendChild(el('h2', 'section-title', t.sectionUnknown(totalUnknown)));
+            const grid = el('div', 'people-grid');
+
+            clusters.forEach((cluster, idx) => {
+                const card = el('button', 'person-card');
+                card.type = 'button';
+                const collage = el('div', 'collage-grid');
+                for (const sample of cluster.items.slice(0, 4)) {
+                    collage.appendChild(this.buildFaceCropElement(sample, 'collage-cell'));
+                }
+                card.appendChild(collage);
+                card.appendChild(el('div', 'person-name', t.clusterTitle(idx + 1)));
+                card.appendChild(el('span', 'waiting-badge', t.clusterCount(cluster.count)));
+                card.addEventListener('click', () => {
+                    this.view = { mode: 'cluster', clusterId: cluster.clusterId };
+                    this.selectedIds = new Set(cluster.items.map((i) => i.id));
+                    this.render();
+                });
+                grid.appendChild(card);
+            });
+
+            if (singles.length > 0) {
+                const card = el('button', 'person-card');
+                card.type = 'button';
+                const collage = el('div', 'collage-grid');
+                for (const sample of singles.slice(0, 4)) {
+                    collage.appendChild(this.buildFaceCropElement(sample, 'collage-cell'));
+                }
+                card.appendChild(collage);
+                card.appendChild(el('div', 'person-name', t.singlesTitle));
+                card.appendChild(el('span', 'waiting-badge', t.singlesCount(singles.length)));
+                card.addEventListener('click', () => {
+                    this.view = { mode: 'singles' };
+                    this.render();
+                });
+                grid.appendChild(card);
+            }
+
+            sec.appendChild(grid);
+            container.appendChild(sec);
+        }
+    }
+
+    renderReviewCard(item, options) {
+        const t = I18N[this.lang];
+        const card = el('div', 'face-card');
+        const mediaWrap = el('div', 'face-card-media');
+        const showFull = this.fullPhotoIds.has(item.id);
+
+        if (showFull) {
+            const frame = el('div', 'full-photo-frame');
+            const img = document.createElement('img');
+            img.alt = fileNameOf(item.relativePath);
+            img.loading = 'lazy';
+            img.src = this.ctx.api.mediaUrl('/xmp/preview', item.relativePath);
+            const box = el('div', 'full-photo-box');
+            box.style.left = `${clamp(item.x - item.w / 2, 0, 1) * 100}%`;
+            box.style.top = `${clamp(item.y - item.h / 2, 0, 1) * 100}%`;
+            box.style.width = `${clamp(item.w, 0, 1) * 100}%`;
+            box.style.height = `${clamp(item.h, 0, 1) * 100}%`;
+            frame.appendChild(img);
+            frame.appendChild(box);
+            mediaWrap.appendChild(frame);
+        }
+        else {
+            mediaWrap.appendChild(this.buildFaceCropElement(item, 'crop-viewport'));
+        }
+
+        const topLeft = el('div', 'card-badge-top-left');
+        if (options.selectable) {
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.className = 'select-check';
+            cb.checked = this.selectedIds.has(item.id);
+            cb.setAttribute('aria-label', t.selectFaceAria);
+            cb.addEventListener('change', () => {
+                if (cb.checked)
+                    this.selectedIds.add(item.id);
+                else
+                    this.selectedIds.delete(item.id);
+                if (options.onSelectionChange)
+                    options.onSelectionChange();
+            });
+            topLeft.appendChild(cb);
+        }
+        if (options.showConfidence && item.confidence > 0) {
+            topLeft.appendChild(el('span', 'conf-pill', `${Math.round(item.confidence * 100)}%`));
+        }
+        if (topLeft.childElementCount > 0) {
+            mediaWrap.appendChild(topLeft);
+        }
+
+        const toggleBtn = el('button', 'view-toggle-btn', showFull ? t.showFaceCrop : t.showFullPhoto);
+        toggleBtn.type = 'button';
+        toggleBtn.addEventListener('click', () => {
+            if (this.fullPhotoIds.has(item.id))
+                this.fullPhotoIds.delete(item.id);
+            else
+                this.fullPhotoIds.add(item.id);
+            this.render();
+        });
+        mediaWrap.appendChild(toggleBtn);
+        card.appendChild(mediaWrap);
+
+        const body = el('div', 'face-card-body');
+        const meta = el('div', 'photo-meta');
+        const fname = el('div', 'photo-filename', fileNameOf(item.relativePath));
+        fname.title = item.relativePath;
+        meta.appendChild(fname);
+        const folder = folderOf(item.relativePath);
+        if (folder) {
+            meta.appendChild(el('div', 'photo-folder', folder));
+        }
+        body.appendChild(meta);
+
+        if (options.suggestedName) {
+            const actions = el('div', 'card-actions');
+            const confirmBtn = el('button', 'btn btn-success btn-sm', t.confirmOne);
+            confirmBtn.type = 'button';
+            confirmBtn.disabled = this.busy;
+            confirmBtn.addEventListener('click', () => {
+                void this.submitDecisions([
+                    {
+                        id: item.id,
+                        relativePath: item.relativePath,
+                        action: 'confirm',
+                        name: options.suggestedName,
+                    },
+                ], options.suggestedName);
+            });
+
+            const otherBtn = el('button', 'btn btn-sm', t.otherPerson);
+            otherBtn.type = 'button';
+            otherBtn.disabled = this.busy;
+            otherBtn.addEventListener('click', () => {
+                if (this.reassignOpenIds.has(item.id))
+                    this.reassignOpenIds.delete(item.id);
+                else
+                    this.reassignOpenIds.add(item.id);
+                this.render();
+            });
+
+            const dismissBtn = el('button', 'btn btn-danger-outline btn-sm', t.dismissOne);
+            dismissBtn.type = 'button';
+            dismissBtn.disabled = this.busy;
+            dismissBtn.addEventListener('click', () => {
+                void this.submitDecisions([
+                    {
+                        id: item.id,
+                        relativePath: item.relativePath,
+                        action: 'dismiss',
+                    },
+                ]);
+            });
+
+            actions.appendChild(confirmBtn);
+            actions.appendChild(otherBtn);
+            actions.appendChild(dismissBtn);
+            body.appendChild(actions);
+
+            if (this.reassignOpenIds.has(item.id)) {
+                const row = el('div', 'inline-assign');
+                const { wrap, input } = this.buildPersonAutocomplete('', (picked) => {
+                    void this.submitDecisions([
+                        {
+                            id: item.id,
+                            relativePath: item.relativePath,
+                            action: 'confirm',
+                            name: picked,
+                        },
+                    ], picked);
+                });
+                const goBtn = el('button', 'btn btn-primary btn-sm', t.assignBtn);
+                goBtn.type = 'button';
+                goBtn.disabled = this.busy;
+                goBtn.addEventListener('click', () => {
+                    const val = input.value.trim();
+                    if (val) {
+                        void this.submitDecisions([
+                            {
+                                id: item.id,
+                                relativePath: item.relativePath,
+                                action: 'confirm',
+                                name: val,
+                            },
+                        ], val);
+                    }
+                });
+                row.appendChild(wrap);
+                row.appendChild(goBtn);
+                body.appendChild(row);
+            }
+        }
+        else {
+            // Unknown face: direct person assignment + dismiss
+            const row = el('div', 'inline-assign');
+            const { wrap, input } = this.buildPersonAutocomplete('', (picked) => {
+                void this.submitDecisions([
+                    {
+                        id: item.id,
+                        relativePath: item.relativePath,
+                        action: 'confirm',
+                        name: picked,
+                    },
+                ], picked);
+            });
+            const goBtn = el('button', 'btn btn-primary btn-sm', t.assignBtn);
+            goBtn.type = 'button';
+            goBtn.disabled = this.busy;
+            goBtn.addEventListener('click', () => {
+                const val = input.value.trim();
+                if (val) {
+                    void this.submitDecisions([
+                        {
+                            id: item.id,
+                            relativePath: item.relativePath,
+                            action: 'confirm',
+                            name: val,
+                        },
+                    ], val);
+                }
+            });
+            row.appendChild(wrap);
+            row.appendChild(goBtn);
+            body.appendChild(row);
+
+            const dismissBtn = el('button', 'btn btn-danger-outline btn-sm', t.dismissOne);
+            dismissBtn.type = 'button';
+            dismissBtn.disabled = this.busy;
+            dismissBtn.addEventListener('click', () => {
+                void this.submitDecisions([
+                    {
+                        id: item.id,
+                        relativePath: item.relativePath,
+                        action: 'dismiss',
+                    },
+                ]);
+            });
+            body.appendChild(dismissBtn);
+        }
+
+        card.appendChild(body);
+        return card;
+    }
+
+    renderPersonDetail(container, personName) {
+        const t = I18N[this.lang];
+        const group = (this.data.people || []).find((p) => p.name.toLowerCase() === personName.toLowerCase());
+        if (!group) {
+            this.view = { mode: 'overview' };
+            this.renderOverview(container);
+            return;
+        }
+
+        const bar = el('div', 'detail-bar');
+        const left = el('div', 'detail-bar-left');
+        const backBtn = el('button', 'btn btn-sm', t.backBtn);
+        backBtn.type = 'button';
+        backBtn.addEventListener('click', () => {
+            this.view = { mode: 'overview' };
+            this.render();
+        });
+        left.appendChild(backBtn);
+        left.appendChild(el('h2', 'detail-title', `${group.name} · ${t.waitingPhotos(group.photoCount || group.pendingCount)}`));
+        bar.appendChild(left);
+
+        const confirmAllBtn = el('button', 'btn btn-primary', t.confirmAllPerson(group.items.length, group.name));
+        confirmAllBtn.type = 'button';
+        confirmAllBtn.disabled = this.busy;
+        confirmAllBtn.addEventListener('click', () => {
+            const batch = group.items.slice(0, 100).map((item) => ({
+                id: item.id,
+                relativePath: item.relativePath,
+                action: 'confirm',
+                name: group.name,
+            }));
+            void this.submitDecisions(batch, group.name);
+        });
+        bar.appendChild(confirmAllBtn);
+        container.appendChild(bar);
+
+        const grid = el('div', 'review-grid');
+        for (const item of group.items) {
+            grid.appendChild(this.renderReviewCard(item, {
+                suggestedName: group.name,
+                showConfidence: true,
+                selectable: false,
+            }));
+        }
+        container.appendChild(grid);
+    }
+
+    renderClusterDetail(container, clusterId) {
+        const t = I18N[this.lang];
+        const clusters = this.data.unknownClusters || [];
+        const idx = clusters.findIndex((c) => c.clusterId === clusterId);
+        const cluster = clusters[idx];
+        if (!cluster) {
+            this.view = { mode: 'overview' };
+            this.renderOverview(container);
+            return;
+        }
+
+        const bar = el('div', 'detail-bar');
+        const left = el('div', 'detail-bar-left');
+        const backBtn = el('button', 'btn btn-sm', t.backBtn);
+        backBtn.type = 'button';
+        backBtn.addEventListener('click', () => {
+            this.view = { mode: 'overview' };
+            this.render();
+        });
+        left.appendChild(backBtn);
+        left.appendChild(el('h2', 'detail-title', `${t.clusterTitle(idx + 1)} · ${t.clusterCount(cluster.count)}`));
+        bar.appendChild(left);
+
+        const dismissAllBtn = el('button', 'btn btn-danger-outline btn-sm', t.clusterDismissAll);
+        dismissAllBtn.type = 'button';
+        dismissAllBtn.disabled = this.busy;
+        dismissAllBtn.addEventListener('click', () => {
+            const batch = cluster.items.slice(0, 100).map((i) => ({
+                id: i.id,
+                relativePath: i.relativePath,
+                action: 'dismiss',
+            }));
+            void this.submitDecisions(batch);
+        });
+        bar.appendChild(dismissAllBtn);
+        container.appendChild(bar);
+
+        // Batch assign bar for naming the entire cluster in one click
+        const assignBar = el('div', 'cluster-assign-bar');
+        const assignBtn = el('button', 'btn btn-primary', t.clusterAssignBtn(this.selectedIds.size));
+        assignBtn.type = 'button';
+
+        const doAssignSelected = (name) => {
+            const clean = String(name || '').trim();
+            if (!clean)
+                return;
+            const picked = cluster.items.filter((i) => this.selectedIds.has(i.id));
+            if (picked.length === 0)
+                return;
+            const batch = picked.slice(0, 100).map((i) => ({
+                id: i.id,
+                relativePath: i.relativePath,
+                action: 'confirm',
+                name: clean,
+            }));
+            void this.submitDecisions(batch, clean);
+        };
+
+        const { wrap, input } = this.buildPersonAutocomplete('', (picked) => {
+            doAssignSelected(picked);
+        });
+        assignBtn.disabled = this.busy || this.selectedIds.size === 0;
+        assignBtn.addEventListener('click', () => doAssignSelected(input.value));
+
+        assignBar.appendChild(wrap);
+        assignBar.appendChild(assignBtn);
+        container.appendChild(assignBar);
+
+        const grid = el('div', 'review-grid');
+        for (const item of cluster.items) {
+            grid.appendChild(this.renderReviewCard(item, {
+                suggestedName: null,
+                showConfidence: false,
+                selectable: true,
+                onSelectionChange: () => {
+                    assignBtn.textContent = t.clusterAssignBtn(this.selectedIds.size);
+                    assignBtn.disabled = this.busy || this.selectedIds.size === 0;
+                },
+            }));
+        }
+        container.appendChild(grid);
+    }
+
+    renderSinglesDetail(container) {
+        const t = I18N[this.lang];
+        const singles = this.data.unknownSingles || [];
+
+        const bar = el('div', 'detail-bar');
+        const left = el('div', 'detail-bar-left');
+        const backBtn = el('button', 'btn btn-sm', t.backBtn);
+        backBtn.type = 'button';
+        backBtn.addEventListener('click', () => {
+            this.view = { mode: 'overview' };
+            this.render();
+        });
+        left.appendChild(backBtn);
+        left.appendChild(el('h2', 'detail-title', `${t.singlesTitle} (${singles.length})`));
+        bar.appendChild(left);
+        container.appendChild(bar);
+
+        const grid = el('div', 'review-grid');
+        for (const item of singles) {
+            grid.appendChild(this.renderReviewCard(item, {
+                suggestedName: null,
+                showConfidence: false,
+                selectable: false,
+            }));
+        }
+        container.appendChild(grid);
+    }
+}

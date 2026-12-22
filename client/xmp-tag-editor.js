@@ -1,17 +1,19 @@
 /**
- * PiGallery2 v4.0 Custom Action Pop-up Element (xmp-sidecar-tag-editor)
+ * PiGallery2XMPEditor Custom Action Pop-up Element (pg2-xmp-editor)
  *
  * Implements PiGallery2 v4.0 ExtensionElement<UIActionElementEnvironment<TagEditorSubmitData>>:
  * - Styled natively for PiGallery2's default "modern" theme (Bootstrap 5.3.8 light & dark modes)
  *   plus automatic CSS variable inheritance for "classic" and custom user themes
  * - Live data-bs-theme sync via MutationObserver on <html> (works in Firefox, Chrome & Safari)
  * - German (when PiGallery2 locale starts with "de") and default English
- * - Fast pre-cached thumbnail preview, 0-5 star rating, assigned tag pills, keyboard-friendly
- *   autocomplete with module-level taxonomy cache, Last 5, and a single Save button
+ * - Fast pre-cached thumbnail preview, interactive MWG-RS face boxes (confirmed / suggested /
+ *   unknown + drag-to-draw), 0-5 star rating, assigned tag pills, keyboard-friendly autocomplete
+ *   with module-level taxonomy & people caches, Last 5, and a single Save button
  * - Strictly DOM/textContent rendering (no innerHTML with user data)
  */
 const I18N = {
     de: {
+        modalTitle: 'Metadaten bearbeiten',
         ratingLabel: 'Bewertung',
         ratingStars: (n) => `${n} / 5 Sterne`,
         ratingUnrated: 'Keine Bewertung',
@@ -27,8 +29,35 @@ const I18N = {
         save: 'Speichern',
         saving: 'Speichere…',
         savedToast: 'Sidecar & PiGallery2-DB gespeichert',
+        facesSummary: (c, s) => {
+            const parts = [];
+            if (c > 0)
+                parts.push(`${c} ${c === 1 ? 'Gesicht' : 'Gesichter'}`);
+            if (s > 0)
+                parts.push(`${s} ${s === 1 ? 'Vorschlag' : 'Vorschläge'}`);
+            return parts.length > 0 ? parts.join(' · ') : 'Keine Gesichter erkannt';
+        },
+        toggleBoxesShow: 'Rahmen ein',
+        toggleBoxesHide: 'Rahmen aus',
+        addFaceBtn: '+ Gesicht',
+        cancelDrawBtn: 'Zeichnen abbrechen',
+        drawHint: 'Auf dem Foto ein Rechteck um ein Gesicht ziehen…',
+        faceConfirmedBadge: 'Bestätigt',
+        faceSuggestedBadge: (pct) => `Vorschlag · ${pct}%`,
+        faceUnknownBadge: 'Unbekanntes Gesicht',
+        faceNewBadge: 'Neues Gesicht',
+        confirmSuggestionBtn: (name) => `✓ Bestätigen: ${name}`,
+        personPlaceholder: 'Person eingeben oder auswählen…',
+        applyFaceBtn: 'Übernehmen',
+        dismissFaceBtn: 'Verwerfen',
+        removeFaceBtn: 'Entfernen',
+        closeFaceBtn: 'Fertig',
+        faceCreateNew: (name) => `+ Neue Person: „${name}“`,
+        faceWarningPrefix: 'Gesichtserkennung: ',
+        manageFacesBtn: 'Gesichter prüfen',
     },
     en: {
+        modalTitle: 'Edit metadata',
         ratingLabel: 'Rating',
         ratingStars: (n) => `${n} / 5 stars`,
         ratingUnrated: 'Unrated',
@@ -44,12 +73,40 @@ const I18N = {
         save: 'Save',
         saving: 'Saving…',
         savedToast: 'Sidecar & PiGallery2 DB saved',
+        facesSummary: (c, s) => {
+            const parts = [];
+            if (c > 0)
+                parts.push(`${c} ${c === 1 ? 'face' : 'faces'}`);
+            if (s > 0)
+                parts.push(`${s} ${s === 1 ? 'suggestion' : 'suggestions'}`);
+            return parts.length > 0 ? parts.join(' · ') : 'No faces detected';
+        },
+        toggleBoxesShow: 'Show boxes',
+        toggleBoxesHide: 'Hide boxes',
+        addFaceBtn: '+ Add face',
+        cancelDrawBtn: 'Cancel draw',
+        drawHint: 'Drag on the photo to draw a face box…',
+        faceConfirmedBadge: 'Confirmed',
+        faceSuggestedBadge: (pct) => `Suggestion · ${pct}%`,
+        faceUnknownBadge: 'Unknown face',
+        faceNewBadge: 'New face',
+        confirmSuggestionBtn: (name) => `✓ Confirm: ${name}`,
+        personPlaceholder: 'Type or pick a person…',
+        applyFaceBtn: 'Apply',
+        dismissFaceBtn: 'Dismiss',
+        removeFaceBtn: 'Remove',
+        closeFaceBtn: 'Done',
+        faceCreateNew: (name) => `+ New person: "${name}"`,
+        faceWarningPrefix: 'Face recognition: ',
+        manageFacesBtn: 'Face Review',
     },
 };
 const LAST5_STORAGE_KEY = 'pg2_xmp_last5_tags';
 const CLIENT_TAXONOMY_TTL_MS = 15 * 60 * 1000;
 const CLIENT_TAXONOMY_PARTIAL_TTL_MS = 10 * 1000;
+const CLIENT_PEOPLE_TTL_MS = 5 * 60 * 1000;
 const clientTaxonomyCache = new Map();
+const clientPeopleCache = new Map();
 function getUserCacheKey(user) {
     if (!user)
         return 'anon';
@@ -109,6 +166,9 @@ function el(tag, className, text) {
         node.textContent = text;
     return node;
 }
+function clamp01(v) {
+    return v < 0 ? 0 : v > 1 ? 1 : v;
+}
 function getMediaSegments(media) {
     const parts = [];
     if (media?.directory?.path) {
@@ -159,7 +219,6 @@ function findLoadedPreviewSrc(media) {
                 lower.includes(`${targetName}?`));
         if (!exactMatch && !nameMatch)
             continue;
-        // Prefer crisp thumbnails (~320-1080px) already decoded in browser RAM
         const w = candidate.naturalWidth;
         const score = (exactMatch ? 10000 : 0) + Math.min(w, 1200);
         if (score > bestScore) {
@@ -186,6 +245,10 @@ const STYLES = `
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 .xmp-editor {
   --pg-bg: var(--bs-body-bg, #ffffff);
   --pg-surface: var(--bs-tertiary-bg, #f8f9fa);
@@ -203,6 +266,10 @@ const STYLES = `
   --pg-pill-bg: var(--bs-primary-bg-subtle, #cfe2ff);
   --pg-pill-border: var(--bs-primary-border-subtle, #9ec5fe);
   --pg-pill-fg: var(--bs-primary-text-emphasis, #052c65);
+  --pg-warn-bg: var(--bs-warning-bg-subtle, #fff3cd);
+  --pg-warn-border: var(--bs-warning-border-subtle, #ffe69c);
+  --pg-warn-fg: var(--bs-warning-text-emphasis, #664d03);
+  --pg-danger: var(--bs-danger, #dc3545);
   --pg-btn-tertiary-hover-bg: #d3d4d5;
   --pg-btn-tertiary-hover-border: #c6c7c8;
   --pg-row-hover: rgba(var(--bs-emphasis-color-rgb, 0, 0, 0), 0.05);
@@ -232,6 +299,9 @@ const STYLES = `
   --pg-pill-bg: var(--bs-primary-bg-subtle, #031633);
   --pg-pill-border: var(--bs-primary-border-subtle, #084298);
   --pg-pill-fg: var(--bs-primary-text-emphasis, #6ea8fe);
+  --pg-warn-bg: var(--bs-warning-bg-subtle, #332701);
+  --pg-warn-border: var(--bs-warning-border-subtle, #997404);
+  --pg-warn-fg: var(--bs-warning-text-emphasis, #ffda6a);
   --pg-btn-tertiary-hover-bg: #424649;
   --pg-btn-tertiary-hover-border: #373b3e;
   --pg-row-hover: rgba(var(--bs-emphasis-color-rgb, 255, 255, 255), 0.06);
@@ -241,15 +311,15 @@ const STYLES = `
 .layout {
   display: flex;
   flex-direction: column;
-  gap: 1rem;
+  gap: 0.85rem;
 }
 
-@container (min-width: 640px) {
+@container (min-width: 420px) {
   .layout {
     display: grid;
-    grid-template-columns: minmax(220px, 42%) 1fr;
+    grid-template-columns: minmax(170px, 43%) 1fr;
     align-items: start;
-    gap: 1rem;
+    gap: 0.85rem;
   }
 }
 
@@ -263,44 +333,136 @@ const STYLES = `
 }
 
 .photo-stage {
-  background: var(--pg-photo-bg);
+  position: relative;
+  background: transparent;
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: 160px;
-  max-height: 260px;
-  padding: 0.5rem;
+  min-height: 0;
+  padding: 0;
+  user-select: none;
 }
 
-@container (min-width: 640px) {
-  .photo-stage {
-    min-height: 240px;
-    max-height: 52vh;
-  }
+.photo-frame {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  line-height: 0;
 }
 
-.photo-stage img {
+.photo-frame.drawing {
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.photo-frame img {
   display: block;
   max-width: 100%;
-  max-height: 240px;
+  max-height: 270px;
+  width: auto;
+  height: auto;
   object-fit: contain;
-  border-radius: var(--pg-radius-sm);
-  opacity: 0;
-  transition: opacity 0.14s var(--pg-ease);
-}
-
-.photo-stage img.loaded {
-  opacity: 1;
+  border-radius: var(--pg-radius-sm) var(--pg-radius-sm) 0 0;
+  pointer-events: none;
 }
 
 @container (min-width: 640px) {
-  .photo-stage img {
-    max-height: 48vh;
+  .photo-frame img {
+    max-height: 44vh;
   }
+}
+
+.face-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.face-overlay.drawing {
+  pointer-events: auto;
+}
+
+.face-box {
+  position: absolute;
+  pointer-events: auto;
+  background: transparent;
+  border: 2px solid var(--pg-primary);
+  border-radius: 3px;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
+  transition: box-shadow 0.12s var(--pg-ease), background-color 0.12s var(--pg-ease);
+}
+
+.face-box:hover {
+  background: rgba(13, 110, 253, 0.14);
+}
+
+.face-box.suggested {
+  border-style: dashed;
+  border-color: var(--pg-star);
+}
+
+.face-box.suggested:hover {
+  background: rgba(255, 193, 7, 0.18);
+}
+
+.face-box.unknown {
+  border-style: dashed;
+  border-color: #e4e4e7;
+}
+
+.face-box.unknown:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.face-box.selected {
+  box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px var(--pg-primary);
+  z-index: 3;
+}
+
+.face-box-label {
+  position: absolute;
+  left: 50%;
+  top: calc(100% + 2px);
+  transform: translateX(-50%);
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.3;
+  color: #ffffff;
+  background: rgba(13, 110, 253, 0.9);
+  pointer-events: none;
+}
+
+.face-box.suggested .face-box-label {
+  color: #18181b;
+  background: rgba(255, 193, 7, 0.94);
+}
+
+.face-box.unknown .face-box-label {
+  color: #ffffff;
+  background: rgba(24, 24, 27, 0.82);
+}
+
+.face-draw-rect {
+  position: absolute;
+  border: 2px dashed var(--pg-primary);
+  background: rgba(13, 110, 253, 0.18);
+  border-radius: 3px;
+  pointer-events: none;
 }
 
 .photo-caption {
-  padding: 0.45rem 0.75rem;
+  padding: 0.4rem 0.75rem;
   border-top: 1px solid var(--pg-separator);
   font-size: 0.8125rem;
   font-weight: 500;
@@ -308,6 +470,174 @@ const STYLES = `
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.face-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+  padding: 0.4rem 0.65rem;
+  border-top: 1px solid var(--pg-separator);
+  background: var(--pg-bg);
+}
+
+.face-summary {
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--pg-muted);
+}
+
+.face-toolbar-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.btn-sm {
+  font-size: 0.75rem;
+  padding: 0.2rem 0.5rem;
+  line-height: 1.35;
+}
+
+.btn-tertiary.active-mode {
+  background: var(--pg-pill-bg);
+  border-color: var(--pg-pill-border);
+  color: var(--pg-pill-fg);
+  font-weight: 500;
+}
+
+.face-draw-hint {
+  padding: 0.35rem 0.75rem;
+  border-top: 1px solid var(--pg-separator);
+  background: var(--pg-pill-bg);
+  color: var(--pg-pill-fg);
+  font-size: 0.75rem;
+}
+
+.face-warning {
+  padding: 0.4rem 0.75rem;
+  border-top: 1px solid var(--pg-warn-border);
+  background: var(--pg-warn-bg);
+  color: var(--pg-warn-fg);
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+
+.face-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  padding: 0.45rem 0.75rem;
+  border-top: 1px solid var(--pg-separator);
+  background: var(--pg-surface);
+}
+
+.face-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.15rem 0.5rem;
+  font-family: inherit;
+  font-size: 0.75rem;
+  font-weight: 500;
+  border-radius: var(--bs-border-radius-pill, 50rem);
+  cursor: pointer;
+  border: 1px solid var(--pg-pill-border);
+  background: var(--pg-pill-bg);
+  color: var(--pg-pill-fg);
+}
+
+.face-chip.suggested {
+  border-style: dashed;
+  border-color: var(--pg-warn-border);
+  background: var(--pg-warn-bg);
+  color: var(--pg-warn-fg);
+}
+
+.face-chip.unknown {
+  border-style: dashed;
+  border-color: var(--pg-border);
+  background: var(--pg-bg);
+  color: var(--pg-muted);
+}
+
+.face-chip.selected {
+  outline: 2px solid var(--pg-primary);
+  outline-offset: 1px;
+}
+
+.face-editor-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.6rem 0.75rem;
+  border-top: 1px solid var(--pg-separator);
+  background: var(--pg-bg);
+}
+
+.face-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.face-status-badge {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--pg-muted);
+}
+
+.face-quick-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.btn-confirm-quick {
+  background: var(--pg-warn-bg);
+  border: 1px solid var(--pg-warn-border);
+  color: var(--pg-warn-fg);
+  border-radius: var(--pg-radius);
+  padding: 0.25rem 0.55rem;
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-confirm-quick:hover {
+  filter: brightness(0.96);
+}
+
+.face-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+}
+
+.face-editor-actions-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.btn-danger-outline {
+  background: transparent;
+  color: var(--pg-danger);
+  border: 1px solid var(--pg-danger);
+  border-radius: var(--pg-radius);
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.btn-danger-outline:hover {
+  background: rgba(220, 53, 69, 0.1);
 }
 
 .edit-pane {
@@ -393,6 +723,7 @@ const STYLES = `
   background: var(--pg-bg);
   color: var(--pg-fg);
   border-radius: var(--pg-radius);
+  font-family: inherit;
   cursor: pointer;
   transition: background-color 0.15s var(--pg-ease), border-color 0.15s var(--pg-ease);
 }
@@ -583,9 +914,40 @@ const TEMPLATE = `
   <div class="layout">
     <div class="photo-card">
       <div class="photo-stage">
-        <img id="photo-preview" alt="" decoding="async" loading="eager" />
+        <div class="photo-frame" id="photo-frame">
+          <img id="photo-preview" alt="" decoding="async" loading="eager" />
+          <div class="face-overlay" id="face-overlay" hidden></div>
+        </div>
       </div>
       <div class="photo-caption" id="photo-name"></div>
+      <div class="face-toolbar" id="face-toolbar" hidden>
+        <span class="face-summary" id="face-summary"></span>
+        <div class="face-toolbar-actions">
+          <button type="button" class="btn-tertiary btn-sm" id="toggle-faces-btn"></button>
+          <button type="button" class="btn-tertiary btn-sm" id="add-face-btn"></button>
+          <button type="button" class="btn-tertiary btn-sm" id="manage-faces-btn" hidden></button>
+        </div>
+      </div>
+      <div class="face-draw-hint" id="face-draw-hint" hidden></div>
+      <div class="face-warning" id="face-warning" hidden></div>
+      <div class="face-chips" id="face-chips" hidden></div>
+      <div class="face-editor-card" id="face-editor-card" hidden>
+        <div class="face-editor-head">
+          <span class="face-status-badge" id="face-status-badge"></span>
+          <button type="button" class="btn-tertiary btn-sm" id="face-close-btn"></button>
+        </div>
+        <div class="face-quick-confirm" id="face-quick-confirm" hidden></div>
+        <div class="autocomplete-wrap">
+          <input type="text" class="form-control" id="face-name-input" autocomplete="off" />
+          <div class="suggestions" id="face-person-suggestions" hidden></div>
+        </div>
+        <div class="face-editor-actions">
+          <button type="button" class="btn-danger-outline btn-sm" id="face-remove-btn"></button>
+          <div class="face-editor-actions-group">
+            <button type="button" class="btn-primary btn-sm" id="face-apply-btn"></button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div class="edit-pane">
@@ -622,8 +984,8 @@ const TEMPLATE = `
   </div>
 </div>
 `;
-export default class XmpSidecarTagEditor {
-    tag = 'xmp-sidecar-tag-editor';
+export default class PiGallery2XMPEditorElement {
+    tag = 'pg2-xmp-editor';
     template = TEMPLATE;
     styles = STYLES;
     ctx;
@@ -643,6 +1005,22 @@ export default class XmpSidecarTagEditor {
     userEditedTags = false;
     userEditedRating = false;
     saving = false;
+    // Face recognition & MWG-RS face box state
+    faceRecognitionEnabled = false;
+    faceProblem = null;
+    confirmedFaces = [];
+    faceSuggestions = [];
+    dismissedFaceIds = [];
+    knownPeople = [];
+    showFaceBoxes = true;
+    selectedFaceKey = null; // 'c:<idx>' | 's:<id>' | 'draft'
+    draftNewBox = null;
+    drawingMode = false;
+    drawStart = null;
+    drawPreviewEl = null;
+    faceNameQuery = '';
+    faceHighlightIdx = -1;
+    userEditedFaces = false;
     normalizeTagList(list) {
         const seen = new Set();
         const out = [];
@@ -680,12 +1058,35 @@ export default class XmpSidecarTagEditor {
             return cached?.data || { allTags: [], lastFive: [] };
         }
     }
+    async loadPeopleCached(context) {
+        const userKey = getUserCacheKey(context.user);
+        const cached = clientPeopleCache.get(userKey);
+        if (cached && Date.now() - cached.updatedAt < CLIENT_PEOPLE_TTL_MS) {
+            return cached.data;
+        }
+        try {
+            const res = await context.api.getJson('/xmp/people?limit=300');
+            const people = Array.isArray(res?.people) ? res.people : [];
+            clientPeopleCache.set(userKey, { updatedAt: Date.now(), data: people });
+            return people;
+        }
+        catch {
+            return cached?.data || [];
+        }
+    }
     onInit(context, ui) {
         this.ctx = context;
         this.ui = ui;
         this.destroyed = false;
         this.userEditedTags = false;
         this.userEditedRating = false;
+        this.userEditedFaces = false;
+        this.confirmedFaces = [];
+        this.faceSuggestions = [];
+        this.dismissedFaceIds = [];
+        this.selectedFaceKey = null;
+        this.draftNewBox = null;
+        this.drawingMode = false;
         this.media = ui.items[0] ?? null;
         this.lang = resolveLang(context.locale);
         this.syncTheme();
@@ -700,7 +1101,10 @@ export default class XmpSidecarTagEditor {
             const fallbackUrl = context.api.mediaUrl('/xmp/preview', this.media);
             const cachedDomSrc = findLoadedPreviewSrc(this.media);
             let usedFallback = !cachedDomSrc;
-            img.addEventListener('load', () => img.classList.add('loaded'));
+            img.addEventListener('load', () => {
+                img.classList.add('loaded');
+                this.renderFaces();
+            });
             img.addEventListener('error', () => {
                 if (!usedFallback) {
                     usedFallback = true;
@@ -723,7 +1127,6 @@ export default class XmpSidecarTagEditor {
                 this.rating = Math.max(0, Math.min(5, Math.round(this.media.metadata.rating)));
             }
         }
-        // Apply cached client taxonomy immediately so Last 5 & autocomplete work at 0ms
         const cachedTax = clientTaxonomyCache.get(getUserCacheKey(context.user));
         if (cachedTax?.data) {
             this.applyTaxonomy(cachedTax.data);
@@ -731,9 +1134,11 @@ export default class XmpSidecarTagEditor {
         else {
             this.lastFive = this.normalizeTagList(this.lastFive).slice(0, 5);
         }
+        const cachedPeople = clientPeopleCache.get(getUserCacheKey(context.user));
+        if (cachedPeople?.data) {
+            this.knownPeople = cachedPeople.data;
+        }
         this.renderAll();
-        // Hydrate photo sidecar and gallery taxonomy independently in the background
-        // so onInit resolves synchronously (0ms modal open, zero blocking spinner).
         void this.hydratePhoto(context);
         void this.hydrateTaxonomy(context);
     }
@@ -757,11 +1162,34 @@ export default class XmpSidecarTagEditor {
         if (Array.isArray(photoRes.folderTags) && photoRes.folderTags.length > 0) {
             this.mergeKnownTags(photoRes.folderTags);
         }
+        if (photoRes.faces && !this.userEditedFaces) {
+            this.faceRecognitionEnabled = Boolean(photoRes.faces.enabled);
+            this.faceProblem = photoRes.faces.problem || null;
+            this.confirmedFaces = Array.isArray(photoRes.faces.regions)
+                ? photoRes.faces.regions.map((r) => ({ ...r }))
+                : [];
+            this.faceSuggestions = Array.isArray(photoRes.faces.suggestions)
+                ? photoRes.faces.suggestions.map((s) => ({ ...s }))
+                : [];
+            if (this.faceRecognitionEnabled || this.confirmedFaces.length > 0) {
+                void this.hydratePeople(context);
+            }
+        }
         this.renderRating();
         this.renderAssignedPills();
         this.renderLastFive();
+        this.renderFaces();
         if (this.query.trim()) {
             this.renderSuggestions();
+        }
+    }
+    async hydratePeople(context) {
+        const people = await this.loadPeopleCached(context);
+        if (this.destroyed)
+            return;
+        this.knownPeople = people;
+        if (this.selectedFaceKey) {
+            this.renderFacePersonSuggestions();
         }
     }
     async hydrateTaxonomy(context) {
@@ -822,6 +1250,18 @@ export default class XmpSidecarTagEditor {
             editorRoot.setAttribute('data-bs-theme', detectThemeMode());
         }
     }
+    syncModalTitle() {
+        const titleText = I18N[this.lang]?.modalTitle;
+        if (!titleText)
+            return;
+        const hostEl = this.ui?.root?.host || this.ui?.root;
+        const modalContent = hostEl?.closest?.('.modal-content');
+        const titleEl = modalContent?.querySelector?.('#action-modal-title') ||
+            document.getElementById('action-modal-title');
+        if (titleEl && titleEl.textContent !== titleText) {
+            titleEl.textContent = titleText;
+        }
+    }
     bindStaticHandlers() {
         const root = this.q('#editor-root');
         root.addEventListener('keydown', (e) => {
@@ -880,9 +1320,325 @@ export default class XmpSidecarTagEditor {
                 this.addTag(picked);
             }
         });
+        this.q('#toggle-faces-btn').addEventListener('click', () => {
+            this.showFaceBoxes = !this.showFaceBoxes;
+            this.renderFaces();
+        });
+        this.q('#add-face-btn').addEventListener('click', () => {
+            this.drawingMode = !this.drawingMode;
+            if (this.drawingMode) {
+                this.showFaceBoxes = true;
+                this.selectedFaceKey = null;
+                this.draftNewBox = null;
+            }
+            this.renderFaces();
+        });
+        this.q('#manage-faces-btn').addEventListener('click', () => {
+            const sampleUrl = this.ctx?.api?.url?.('/xmp') || '';
+            const m = sampleUrl.match(/\/extension\/([^/]+)\/xmp/);
+            const extId = m && m[1] ? m[1] : 'PiGallery2XMPEditor';
+            void this.ctx?.navigate?.(`/ext/${extId}/face-review`);
+        });
+        this.q('#face-close-btn').addEventListener('click', () => {
+            this.selectedFaceKey = null;
+            this.draftNewBox = null;
+            this.faceNameQuery = '';
+            this.renderFaces();
+        });
+        this.q('#face-apply-btn').addEventListener('click', () => {
+            const val = this.q('#face-name-input').value.trim();
+            if (val) {
+                this.applySelectedFaceName(val);
+            }
+        });
+        this.q('#face-remove-btn').addEventListener('click', () => {
+            this.removeOrDismissSelectedFace();
+        });
+        const faceNameInput = this.q('#face-name-input');
+        faceNameInput.addEventListener('input', () => {
+            this.faceNameQuery = faceNameInput.value;
+            this.faceHighlightIdx = -1;
+            this.renderFacePersonSuggestions();
+        });
+        faceNameInput.addEventListener('keydown', (e) => {
+            const list = this.getPersonMatches();
+            if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                if (list.length > 0) {
+                    this.faceHighlightIdx = (this.faceHighlightIdx + 1) % list.length;
+                    this.renderFacePersonSuggestions();
+                }
+                return;
+            }
+            if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                if (list.length > 0) {
+                    this.faceHighlightIdx =
+                        this.faceHighlightIdx <= 0 ? list.length - 1 : this.faceHighlightIdx - 1;
+                    this.renderFacePersonSuggestions();
+                }
+                return;
+            }
+            if (e.key === 'Escape') {
+                e.stopPropagation();
+                this.selectedFaceKey = null;
+                this.draftNewBox = null;
+                this.renderFaces();
+                return;
+            }
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                const trimmed = faceNameInput.value.trim();
+                const picked = this.faceHighlightIdx >= 0 && list[this.faceHighlightIdx]
+                    ? list[this.faceHighlightIdx].name
+                    : trimmed;
+                if (picked) {
+                    this.applySelectedFaceName(picked);
+                }
+            }
+        });
+        this.bindFaceDrawHandlers();
         this.q('#save-btn').addEventListener('click', () => {
             void this.saveSidecar();
         });
+    }
+    bindFaceDrawHandlers() {
+        const overlay = this.q('#face-overlay');
+        const getRelativePoint = (e) => {
+            const rect = overlay.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0)
+                return null;
+            return {
+                x: clamp01((e.clientX - rect.left) / rect.width),
+                y: clamp01((e.clientY - rect.top) / rect.height),
+            };
+        };
+        overlay.addEventListener('pointerdown', (e) => {
+            if (!this.drawingMode)
+                return;
+            const pt = getRelativePoint(e);
+            if (!pt)
+                return;
+            e.preventDefault();
+            overlay.setPointerCapture?.(e.pointerId);
+            this.drawStart = pt;
+            if (!this.drawPreviewEl) {
+                this.drawPreviewEl = el('div', 'face-draw-rect');
+                overlay.appendChild(this.drawPreviewEl);
+            }
+            this.drawPreviewEl.style.left = `${pt.x * 100}%`;
+            this.drawPreviewEl.style.top = `${pt.y * 100}%`;
+            this.drawPreviewEl.style.width = '0%';
+            this.drawPreviewEl.style.height = '0%';
+        });
+        overlay.addEventListener('pointermove', (e) => {
+            if (!this.drawingMode || !this.drawStart || !this.drawPreviewEl)
+                return;
+            const pt = getRelativePoint(e);
+            if (!pt)
+                return;
+            const left = Math.min(this.drawStart.x, pt.x);
+            const top = Math.min(this.drawStart.y, pt.y);
+            const w = Math.abs(pt.x - this.drawStart.x);
+            const h = Math.abs(pt.y - this.drawStart.y);
+            this.drawPreviewEl.style.left = `${left * 100}%`;
+            this.drawPreviewEl.style.top = `${top * 100}%`;
+            this.drawPreviewEl.style.width = `${w * 100}%`;
+            this.drawPreviewEl.style.height = `${h * 100}%`;
+        });
+        const finishDraw = (e) => {
+            if (!this.drawingMode || !this.drawStart)
+                return;
+            const pt = getRelativePoint(e);
+            const start = this.drawStart;
+            this.drawStart = null;
+            if (this.drawPreviewEl) {
+                this.drawPreviewEl.remove();
+                this.drawPreviewEl = null;
+            }
+            if (!pt)
+                return;
+            const left = Math.min(start.x, pt.x);
+            const top = Math.min(start.y, pt.y);
+            const w = Math.abs(pt.x - start.x);
+            const h = Math.abs(pt.y - start.y);
+            if (w < 0.025 || h < 0.025)
+                return;
+            this.drawingMode = false;
+            this.draftNewBox = {
+                x: Math.round((left + w / 2) * 1e6) / 1e6,
+                y: Math.round((top + h / 2) * 1e6) / 1e6,
+                w: Math.round(w * 1e6) / 1e6,
+                h: Math.round(h * 1e6) / 1e6,
+            };
+            this.selectedFaceKey = 'draft';
+            this.faceNameQuery = '';
+            this.faceHighlightIdx = -1;
+            this.renderFaces();
+            const input = this.q('#face-name-input');
+            input.value = '';
+            input.focus();
+        };
+        overlay.addEventListener('pointerup', finishDraw);
+        overlay.addEventListener('pointercancel', () => {
+            this.drawStart = null;
+            if (this.drawPreviewEl) {
+                this.drawPreviewEl.remove();
+                this.drawPreviewEl = null;
+            }
+        });
+    }
+    selectFace(key) {
+        this.drawingMode = false;
+        if (key !== 'draft') {
+            this.draftNewBox = null;
+        }
+        this.selectedFaceKey = key;
+        this.faceHighlightIdx = -1;
+        const selected = this.getSelectedFaceObject();
+        const initialName = selected?.type === 'confirmed'
+            ? selected.item.name
+            : selected?.type === 'suggestion'
+                ? selected.item.suggestedName || ''
+                : '';
+        this.faceNameQuery = initialName;
+        this.renderFaces();
+        const input = this.q('#face-name-input');
+        if (input && !this.q('#face-editor-card').hidden) {
+            input.value = initialName;
+            input.focus();
+            input.select();
+        }
+    }
+    getSelectedFaceObject() {
+        if (!this.selectedFaceKey)
+            return null;
+        if (this.selectedFaceKey === 'draft' && this.draftNewBox) {
+            return { type: 'draft', item: this.draftNewBox };
+        }
+        if (this.selectedFaceKey.startsWith('c:')) {
+            const idx = Number(this.selectedFaceKey.slice(2));
+            if (Number.isInteger(idx) && this.confirmedFaces[idx]) {
+                return { type: 'confirmed', index: idx, item: this.confirmedFaces[idx] };
+            }
+        }
+        if (this.selectedFaceKey.startsWith('s:')) {
+            const id = this.selectedFaceKey.slice(2);
+            const item = this.faceSuggestions.find((s) => s.id === id);
+            if (item) {
+                return { type: 'suggestion', item };
+            }
+        }
+        return null;
+    }
+    rememberKnownPerson(name) {
+        const clean = String(name || '').trim();
+        if (!clean)
+            return;
+        const lower = clean.toLowerCase();
+        const existing = this.knownPeople.find((p) => p.name.toLowerCase() === lower);
+        if (existing) {
+            existing.count = (existing.count || 0) + 1;
+        }
+        else {
+            this.knownPeople = [{ name: clean, count: 1 }, ...this.knownPeople];
+        }
+        const userKey = getUserCacheKey(this.ctx?.user);
+        clientPeopleCache.set(userKey, {
+            updatedAt: Date.now(),
+            data: this.knownPeople,
+        });
+    }
+    applySelectedFaceName(rawName) {
+        const cleanName = String(rawName || '').trim();
+        if (!cleanName)
+            return;
+        const selected = this.getSelectedFaceObject();
+        if (!selected)
+            return;
+        this.userEditedFaces = true;
+        this.rememberKnownPerson(cleanName);
+        if (selected.type === 'confirmed') {
+            this.confirmedFaces[selected.index] = {
+                ...selected.item,
+                name: cleanName,
+            };
+        }
+        else if (selected.type === 'suggestion') {
+            const s = selected.item;
+            this.faceSuggestions = this.faceSuggestions.filter((x) => x.id !== s.id);
+            this.confirmedFaces = [
+                ...this.confirmedFaces,
+                {
+                    id: s.id,
+                    name: cleanName,
+                    x: s.x,
+                    y: s.y,
+                    w: s.w,
+                    h: s.h,
+                    status: 'confirmed',
+                },
+            ];
+        }
+        else if (selected.type === 'draft') {
+            this.confirmedFaces = [
+                ...this.confirmedFaces,
+                {
+                    name: cleanName,
+                    x: selected.item.x,
+                    y: selected.item.y,
+                    w: selected.item.w,
+                    h: selected.item.h,
+                    status: 'confirmed',
+                },
+            ];
+            this.draftNewBox = null;
+        }
+        this.selectedFaceKey = null;
+        this.faceNameQuery = '';
+        this.renderFaces();
+    }
+    removeOrDismissSelectedFace() {
+        const selected = this.getSelectedFaceObject();
+        if (!selected)
+            return;
+        if (selected.type === 'draft') {
+            this.draftNewBox = null;
+            this.selectedFaceKey = null;
+            this.renderFaces();
+            return;
+        }
+        this.userEditedFaces = true;
+        if (selected.type === 'confirmed') {
+            this.confirmedFaces = this.confirmedFaces.filter((_, i) => i !== selected.index);
+        }
+        else if (selected.type === 'suggestion') {
+            const id = selected.item.id;
+            this.faceSuggestions = this.faceSuggestions.filter((x) => x.id !== id);
+            if (!this.dismissedFaceIds.includes(id)) {
+                this.dismissedFaceIds.push(id);
+            }
+        }
+        this.selectedFaceKey = null;
+        this.faceNameQuery = '';
+        this.renderFaces();
+    }
+    getPersonMatches() {
+        const q = this.faceNameQuery.trim().toLowerCase();
+        const pool = this.knownPeople || [];
+        if (!q) {
+            return pool.slice(0, 6);
+        }
+        const prefix = [];
+        const other = [];
+        for (const p of pool) {
+            const lower = p.name.toLowerCase();
+            if (lower.startsWith(q))
+                prefix.push(p);
+            else if (lower.includes(q))
+                other.push(p);
+        }
+        return [...prefix, ...other].slice(0, 6);
     }
     addTag(rawTag) {
         const tag = normalizeClientTag(rawTag, this.delimiter);
@@ -954,12 +1710,26 @@ export default class XmpSidecarTagEditor {
         this.saving = true;
         this.renderFooter();
         const activeNewlyAdded = this.newlyAdded.filter((tag) => this.hasTag(this.tags, tag));
+        const payload = {
+            tags: this.tags,
+            newlyAdded: activeNewlyAdded,
+            rating: this.rating,
+        };
+        if (this.userEditedFaces) {
+            payload.faces = this.confirmedFaces.map((f) => ({
+                ...(f.id ? { id: f.id } : {}),
+                name: f.name,
+                x: f.x,
+                y: f.y,
+                w: f.w,
+                h: f.h,
+            }));
+            if (this.dismissedFaceIds.length > 0) {
+                payload.dismissFaceIds = this.dismissedFaceIds;
+            }
+        }
         try {
-            await this.ui.submit({
-                tags: this.tags,
-                newlyAdded: activeNewlyAdded,
-                rating: this.rating,
-            });
+            await this.ui.submit(payload);
             const userKey = getUserCacheKey(this.ctx?.user);
             const cached = clientTaxonomyCache.get(userKey);
             if (cached?.data) {
@@ -979,6 +1749,7 @@ export default class XmpSidecarTagEditor {
     }
     renderAll() {
         const t = I18N[this.lang];
+        this.syncModalTitle();
         this.q('#lbl-rating').textContent = t.ratingLabel;
         this.q('#lbl-add-tag').textContent = t.addNewTag;
         this.q('#tag-input').placeholder = t.placeholder;
@@ -987,7 +1758,208 @@ export default class XmpSidecarTagEditor {
         this.renderAssignedPills();
         this.renderSuggestions();
         this.renderLastFive();
+        this.renderFaces();
         this.renderFooter();
+    }
+    renderFaces() {
+        const t = I18N[this.lang];
+        const toolbar = this.q('#face-toolbar');
+        const overlay = this.q('#face-overlay');
+        const frame = this.q('#photo-frame');
+        const drawHint = this.q('#face-draw-hint');
+        const warning = this.q('#face-warning');
+        const chipsEl = this.q('#face-chips');
+        const editorCard = this.q('#face-editor-card');
+        const hasAnyFaceFeature = this.faceRecognitionEnabled ||
+            this.confirmedFaces.length > 0 ||
+            this.faceSuggestions.length > 0 ||
+            Boolean(this.draftNewBox);
+        if (!hasAnyFaceFeature) {
+            toolbar.hidden = true;
+            overlay.hidden = true;
+            drawHint.hidden = true;
+            warning.hidden = true;
+            chipsEl.hidden = true;
+            editorCard.hidden = true;
+            frame.classList.remove('drawing');
+            return;
+        }
+        toolbar.hidden = false;
+        this.q('#face-summary').textContent = t.facesSummary(this.confirmedFaces.length, this.faceSuggestions.length);
+        const toggleBtn = this.q('#toggle-faces-btn');
+        toggleBtn.textContent = this.showFaceBoxes
+            ? t.toggleBoxesHide
+            : t.toggleBoxesShow;
+        toggleBtn.hidden =
+            this.confirmedFaces.length === 0 &&
+                this.faceSuggestions.length === 0 &&
+                !this.draftNewBox;
+        const addBtn = this.q('#add-face-btn');
+        addBtn.textContent = this.drawingMode ? t.cancelDrawBtn : t.addFaceBtn;
+        addBtn.classList.toggle('active-mode', this.drawingMode);
+        const manageBtn = this.q('#manage-faces-btn');
+        manageBtn.textContent = t.manageFacesBtn;
+        manageBtn.hidden = !this.faceRecognitionEnabled || typeof this.ctx?.navigate !== 'function';
+        drawHint.hidden = !this.drawingMode;
+        drawHint.textContent = t.drawHint;
+        if (this.faceProblem) {
+            warning.hidden = false;
+            warning.textContent = `${t.faceWarningPrefix}${this.faceProblem}`;
+        }
+        else {
+            warning.hidden = true;
+        }
+        frame.classList.toggle('drawing', this.drawingMode);
+        overlay.classList.toggle('drawing', this.drawingMode);
+        const showOverlay = this.showFaceBoxes || this.drawingMode;
+        overlay.hidden = !showOverlay;
+        overlay.replaceChildren();
+        if (showOverlay) {
+            const makeBoxEl = (box, cls, labelText, key) => {
+                const btn = el('button', `face-box ${cls}${this.selectedFaceKey === key ? ' selected' : ''}`);
+                btn.type = 'button';
+                btn.style.left = `${clamp01(box.x - box.w / 2) * 100}%`;
+                btn.style.top = `${clamp01(box.y - box.h / 2) * 100}%`;
+                btn.style.width = `${clamp01(box.w) * 100}%`;
+                btn.style.height = `${clamp01(box.h) * 100}%`;
+                btn.setAttribute('aria-label', labelText);
+                const lbl = el('span', 'face-box-label', labelText);
+                btn.appendChild(lbl);
+                btn.addEventListener('click', (e) => {
+                    if (this.drawingMode)
+                        return;
+                    e.stopPropagation();
+                    this.selectFace(key);
+                });
+                return btn;
+            };
+            this.confirmedFaces.forEach((face, idx) => {
+                overlay.appendChild(makeBoxEl(face, 'confirmed', face.name, `c:${idx}`));
+            });
+            for (const s of this.faceSuggestions) {
+                const isSuggested = Boolean(s.suggestedName);
+                const pct = Math.round((s.confidence || 0) * 100);
+                const label = isSuggested ? `${s.suggestedName} · ${pct}%` : '?';
+                overlay.appendChild(makeBoxEl(s, isSuggested ? 'suggested' : 'unknown', label, `s:${s.id}`));
+            }
+            if (this.draftNewBox) {
+                overlay.appendChild(makeBoxEl(this.draftNewBox, 'unknown', '?', 'draft'));
+            }
+        }
+        // Compact face chips list under toolbar (easy selection even with overlapping boxes)
+        const totalItems = this.confirmedFaces.length + this.faceSuggestions.length;
+        chipsEl.replaceChildren();
+        if (totalItems === 0) {
+            chipsEl.hidden = true;
+        }
+        else {
+            chipsEl.hidden = false;
+            this.confirmedFaces.forEach((face, idx) => {
+                const key = `c:${idx}`;
+                const chip = el('button', `face-chip confirmed${this.selectedFaceKey === key ? ' selected' : ''}`, face.name);
+                chip.type = 'button';
+                chip.addEventListener('click', () => this.selectFace(key));
+                chipsEl.appendChild(chip);
+            });
+            for (const s of this.faceSuggestions) {
+                const key = `s:${s.id}`;
+                const isSuggested = Boolean(s.suggestedName);
+                const pct = Math.round((s.confidence || 0) * 100);
+                const label = isSuggested ? `${s.suggestedName} (${pct}%)` : '?';
+                const chip = el('button', `face-chip ${isSuggested ? 'suggested' : 'unknown'}${this.selectedFaceKey === key ? ' selected' : ''}`, label);
+                chip.type = 'button';
+                chip.addEventListener('click', () => this.selectFace(key));
+                chipsEl.appendChild(chip);
+            }
+        }
+        // Active face editor card
+        const selected = this.getSelectedFaceObject();
+        if (!selected) {
+            editorCard.hidden = true;
+            return;
+        }
+        editorCard.hidden = false;
+        const badge = this.q('#face-status-badge');
+        const quickRow = this.q('#face-quick-confirm');
+        const removeBtn = this.q('#face-remove-btn');
+        const applyBtn = this.q('#face-apply-btn');
+        const closeBtn = this.q('#face-close-btn');
+        const nameInput = this.q('#face-name-input');
+        closeBtn.textContent = t.closeFaceBtn;
+        applyBtn.textContent = t.applyFaceBtn;
+        nameInput.placeholder = t.personPlaceholder;
+        quickRow.replaceChildren();
+        quickRow.hidden = true;
+        if (selected.type === 'confirmed') {
+            badge.textContent = t.faceConfirmedBadge;
+            removeBtn.textContent = t.removeFaceBtn;
+        }
+        else if (selected.type === 'draft') {
+            badge.textContent = t.faceNewBadge;
+            removeBtn.textContent = t.dismissFaceBtn;
+        }
+        else {
+            const s = selected.item;
+            const pct = Math.round((s.confidence || 0) * 100);
+            badge.textContent = s.suggestedName
+                ? t.faceSuggestedBadge(pct)
+                : t.faceUnknownBadge;
+            removeBtn.textContent = t.dismissFaceBtn;
+            const quickCandidates = [];
+            if (s.suggestedName) {
+                quickCandidates.push({ name: s.suggestedName, confidence: s.confidence });
+            }
+            if (Array.isArray(s.candidates)) {
+                for (const cand of s.candidates) {
+                    if (!quickCandidates.some((x) => x.name.toLowerCase() === cand.name.toLowerCase())) {
+                        quickCandidates.push(cand);
+                    }
+                }
+            }
+            if (quickCandidates.length > 0) {
+                quickRow.hidden = false;
+                for (const cand of quickCandidates.slice(0, 3)) {
+                    const btnText = cand.name === s.suggestedName
+                        ? t.confirmSuggestionBtn(cand.name)
+                        : `${cand.name} (${Math.round((cand.confidence || 0) * 100)}%)`;
+                    const qBtn = el('button', 'btn-confirm-quick', btnText);
+                    qBtn.type = 'button';
+                    qBtn.addEventListener('click', () => this.applySelectedFaceName(cand.name));
+                    quickRow.appendChild(qBtn);
+                }
+            }
+        }
+        this.renderFacePersonSuggestions();
+    }
+    renderFacePersonSuggestions() {
+        const t = I18N[this.lang];
+        const box = this.q('#face-person-suggestions');
+        const trimmed = this.faceNameQuery.trim();
+        const matches = this.getPersonMatches();
+        if (!trimmed && matches.length === 0) {
+            box.hidden = true;
+            box.replaceChildren();
+            return;
+        }
+        box.hidden = false;
+        box.replaceChildren();
+        matches.forEach((p, idx) => {
+            const cls = idx === this.faceHighlightIdx
+                ? 'suggestion-item highlighted'
+                : 'suggestion-item';
+            const btn = el('button', cls, p.name);
+            btn.type = 'button';
+            btn.addEventListener('click', () => this.applySelectedFaceName(p.name));
+            box.appendChild(btn);
+        });
+        const exact = trimmed &&
+            matches.some((p) => p.name.toLowerCase() === trimmed.toLowerCase());
+        if (trimmed && !exact) {
+            const createBtn = el('button', 'suggestion-item suggestion-create', t.faceCreateNew(trimmed));
+            createBtn.type = 'button';
+            createBtn.addEventListener('click', () => this.applySelectedFaceName(trimmed));
+            box.appendChild(createBtn);
+        }
     }
     renderRating() {
         const t = I18N[this.lang];

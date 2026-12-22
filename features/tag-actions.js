@@ -7,6 +7,8 @@ const {
   writePhotoSidecarXmp,
 } = require('./xmp-sidecar');
 const {
+  dedupeFaceRegions,
+  normalizeFaceRegion,
   normalizeHierarchicalTag,
   normalizeStarRating,
 } = require('./xmp-parser');
@@ -15,6 +17,7 @@ const {
   collectGalleryTaxonomyForSession,
   extractMediaKeywords,
   extractMediaRating,
+  getMediaDimensions,
   isTaxonomyCacheComplete,
   syncMediaMetadataToDb,
   updateTaxonomyCacheOnSave,
@@ -53,6 +56,12 @@ const TAG_ICON_SVG = {
   viewBox: '0 0 24 24',
 };
 
+const FACE_REVIEW_ICON_SVG = {
+  items:
+    '<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4" fill="none" stroke="currentColor" stroke-width="2"/><polyline points="17 11 19 13 23 9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+  viewBox: '0 0 24 24',
+};
+
 let recentTagsHistory = [];
 
 function recordRecentTags(tags, delimiter) {
@@ -86,6 +95,9 @@ const MAX_TAG_LENGTH = 256;
 const MAX_BATCH_ITEMS = 100;
 const MAX_TAXONOMY_QUERY_LEN = 128;
 const MAX_TAXONOMY_LIMIT = 500;
+const MAX_FACES_PER_PHOTO = 100;
+const MAX_PERSON_NAME_LENGTH = 128;
+const MAX_FACE_ID_LENGTH = 64;
 
 function sanitizeTagArray(raw, fieldName) {
   if (!Array.isArray(raw)) {
@@ -130,6 +142,191 @@ function parseOptionalRating(raw, hasKey) {
   return { provided: true, value: normalizeStarRating(num) };
 }
 
+function sanitizeFaceRegions(raw, fieldName = 'faces') {
+  if (!Array.isArray(raw)) {
+    throw createExtensionError(
+      400,
+      `"${fieldName}" must be an array of face regions.`
+    );
+  }
+  if (raw.length > MAX_FACES_PER_PHOTO) {
+    throw createExtensionError(
+      400,
+      `"${fieldName}" exceeds maximum of ${MAX_FACES_PER_PHOTO} face regions.`
+    );
+  }
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw createExtensionError(
+        400,
+        `"${fieldName}" entries must be objects with { name, x, y, w, h }.`
+      );
+    }
+    const rawName =
+      typeof item.name === 'string'
+        ? item.name.replace(/[\u0000-\u001f\u007f]/g, '').trim()
+        : '';
+    if (!rawName) {
+      throw createExtensionError(
+        400,
+        'Each confirmed face region must include a non-empty "name".'
+      );
+    }
+    if (rawName.length > MAX_PERSON_NAME_LENGTH) {
+      throw createExtensionError(
+        400,
+        `Face region name exceeds maximum length of ${MAX_PERSON_NAME_LENGTH} characters.`
+      );
+    }
+    const x = Number(item.x);
+    const y = Number(item.y);
+    const w = Number(item.w);
+    const h = Number(item.h);
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(w) ||
+      !Number.isFinite(h) ||
+      x < 0 ||
+      x > 1 ||
+      y < 0 ||
+      y > 1 ||
+      w < 0.005 ||
+      w > 1 ||
+      h < 0.005 ||
+      h > 1
+    ) {
+      throw createExtensionError(
+        400,
+        'Face region coordinates x, y, w, h must be normalized numbers in [0, 1] (with w, h >= 0.005).'
+      );
+    }
+    const norm = normalizeFaceRegion({
+      name: rawName,
+      x,
+      y,
+      w,
+      h,
+    });
+    if (!norm) {
+      throw createExtensionError(
+        400,
+        'Face region coordinates x, y, w, h must be normalized numbers in [0, 1].'
+      );
+    }
+    const cleanId =
+      typeof item.id === 'string'
+        ? item.id.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, MAX_FACE_ID_LENGTH)
+        : undefined;
+    out.push(cleanId ? { ...norm, id: cleanId } : norm);
+  }
+  return out;
+}
+
+function sanitizeDismissFaceIds(raw) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw createExtensionError(
+      400,
+      '"dismissFaceIds" must be an array of face suggestion IDs.'
+    );
+  }
+  if (raw.length > MAX_FACES_PER_PHOTO) {
+    throw createExtensionError(
+      400,
+      `"dismissFaceIds" exceeds maximum of ${MAX_FACES_PER_PHOTO} IDs.`
+    );
+  }
+  const out = [];
+  for (const id of raw) {
+    if (typeof id !== 'string' && typeof id !== 'number') {
+      throw createExtensionError(400, '"dismissFaceIds" entries must be strings.');
+    }
+    const cleaned = String(id)
+      .replace(/[\u0000-\u001f\u007f]/g, '')
+      .trim();
+    if (!cleaned) continue;
+    if (cleaned.length > MAX_FACE_ID_LENGTH) {
+      throw createExtensionError(400, 'Invalid face suggestion ID.');
+    }
+    out.push(cleaned);
+  }
+  return out;
+}
+
+function sanitizeFaceReviewDecisions(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw createExtensionError(
+      400,
+      '"decisions" must be a non-empty array of face review actions.'
+    );
+  }
+  if (raw.length > MAX_BATCH_ITEMS) {
+    throw createExtensionError(
+      400,
+      `"decisions" exceeds maximum of ${MAX_BATCH_ITEMS} items per request.`
+    );
+  }
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw createExtensionError(
+        400,
+        'Each decision must be an object with { id, relativePath, action }.'
+      );
+    }
+    const action = item.action === 'confirm' || item.action === 'dismiss' ? item.action : null;
+    if (!action) {
+      throw createExtensionError(
+        400,
+        'Decision "action" must be either "confirm" or "dismiss".'
+      );
+    }
+    const id =
+      typeof item.id === 'string'
+        ? item.id.replace(/[\u0000-\u001f\u007f]/g, '').trim()
+        : '';
+    if (!id || id.length > MAX_FACE_ID_LENGTH) {
+      throw createExtensionError(400, 'Each decision requires a valid "id".');
+    }
+    const relPath =
+      typeof item.relativePath === 'string'
+        ? item.relativePath.replace(/\\/g, '/').trim().replace(/^\/+/, '')
+        : '';
+    if (
+      !relPath ||
+      /[\u0000-\u001f\u007f]/.test(relPath) ||
+      relPath.split('/').includes('..')
+    ) {
+      throw createExtensionError(400, 'Invalid "relativePath" in decision.');
+    }
+
+    let name = null;
+    if (action === 'confirm') {
+      name =
+        typeof item.name === 'string'
+          ? item.name.replace(/[\u0000-\u001f\u007f]/g, '').trim()
+          : '';
+      if (!name) {
+        throw createExtensionError(
+          400,
+          'Confirmed face decisions require a non-empty "name".'
+        );
+      }
+      if (name.length > MAX_PERSON_NAME_LENGTH) {
+        throw createExtensionError(
+          400,
+          `Person name exceeds maximum length of ${MAX_PERSON_NAME_LENGTH} characters.`
+        );
+      }
+    }
+
+    out.push({ id, relativePath: relPath, action, name });
+  }
+  return out;
+}
+
 function parseSubmitPayload(raw) {
   const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const hasTags = Object.prototype.hasOwnProperty.call(obj, 'tags') && obj.tags !== undefined;
@@ -138,6 +335,14 @@ function parseSubmitPayload(raw) {
   const hasRemoveTags =
     Object.prototype.hasOwnProperty.call(obj, 'removeTags') && obj.removeTags !== undefined;
   const hasRating = Object.prototype.hasOwnProperty.call(obj, 'rating');
+  const hasFaces =
+    (Object.prototype.hasOwnProperty.call(obj, 'faces') && obj.faces !== undefined) ||
+    (Object.prototype.hasOwnProperty.call(obj, 'regions') && obj.regions !== undefined);
+  const rawFaces =
+    obj.faces !== undefined ? obj.faces : obj.regions;
+  const hasDismissFaceIds =
+    Object.prototype.hasOwnProperty.call(obj, 'dismissFaceIds') &&
+    obj.dismissFaceIds !== undefined;
 
   const tags = hasTags ? sanitizeTagArray(obj.tags, 'tags') : undefined;
   const addTags = hasAddTags ? sanitizeTagArray(obj.addTags, 'addTags') : [];
@@ -150,17 +355,25 @@ function parseSubmitPayload(raw) {
     ? tags
     : addTags;
   const ratingInfo = parseOptionalRating(obj.rating, hasRating);
+  const faces = hasFaces ? sanitizeFaceRegions(rawFaces, 'faces') : undefined;
+  const dismissFaceIds = hasDismissFaceIds
+    ? sanitizeDismissFaceIds(obj.dismissFaceIds)
+    : [];
 
   return {
     hasTags,
     hasAddTags,
     hasRemoveTags,
     hasRating: ratingInfo.provided,
+    hasFaces,
+    hasDismissFaceIds,
     tags,
     addTags,
     removeTags,
     newlyAdded,
     rating: ratingInfo.value,
+    faces,
+    dismissFaceIds,
   };
 }
 
@@ -246,6 +459,7 @@ async function collectGalleryTaxonomy(extension, session, query = {}) {
 
 async function persistMetadataAndSyncDb({
   extension,
+  faceEngine,
   media,
   repository,
   session,
@@ -254,6 +468,8 @@ async function persistMetadataAndSyncDb({
   removeTags = [],
   newlyAdded = [],
   rating,
+  faces = undefined,
+  dismissFaceIds = [],
 }) {
   if (!isPhotoMedia(media)) {
     throw createExtensionError(
@@ -270,6 +486,7 @@ async function persistMetadataAndSyncDb({
   const existingKeywords = extractMediaKeywords(media, delim);
   const existingRating = extractMediaRating(media);
 
+  const dims = getMediaDimensions(media);
   let preloadedCurrent = null;
   let targetTags = tags;
   if (targetTags === undefined) {
@@ -278,7 +495,8 @@ async function persistMetadataAndSyncDb({
       mediaPath,
       config,
       existingKeywords,
-      existingRating
+      existingRating,
+      dims
     );
     targetTags = applyIncrementalTagChanges(
       preloadedCurrent.activeTags,
@@ -289,7 +507,6 @@ async function persistMetadataAndSyncDb({
   }
 
   recordRecentTags(newlyAdded, delim);
-
   const updated = await writePhotoSidecarXmp(
     extension.paths.ImageFolder,
     mediaPath,
@@ -298,7 +515,9 @@ async function persistMetadataAndSyncDb({
     existingKeywords,
     normalizedRating,
     existingRating,
-    preloadedCurrent
+    preloadedCurrent,
+    faces !== undefined ? dedupeFaceRegions(faces) : undefined,
+    dims
   );
 
   let dbSynced = false;
@@ -308,7 +527,8 @@ async function persistMetadataAndSyncDb({
       repository,
       media,
       updated.activeTags,
-      normalizedRating !== undefined ? normalizedRating : updated.activeRating
+      normalizedRating !== undefined ? normalizedRating : updated.activeRating,
+      faces !== undefined ? updated.activeFaceRegions : undefined
     );
     dbSynced = true;
   }
@@ -317,10 +537,23 @@ async function persistMetadataAndSyncDb({
     updateTaxonomyCacheOnSave(session, delim, existingKeywords, updated.activeTags);
   }
 
+  if (
+    faceEngine &&
+    (faces !== undefined || (Array.isArray(dismissFaceIds) && dismissFaceIds.length > 0))
+  ) {
+    faceEngine.onFacesSaved(
+      media,
+      mediaPath,
+      faces !== undefined ? faces : updated.activeFaceRegions,
+      dismissFaceIds
+    );
+  }
+
   return { updated, dbSynced };
 }
 
-const registerTagActions = (extension) => {
+const registerTagActions = (extension, options = {}) => {
+  const faceEngine = options.faceEngine || null;
   const cfg = () => extension.config.getConfig();
   const minRole = Number(cfg().minEditRole) || 4;
 
@@ -334,6 +567,9 @@ const registerTagActions = (extension) => {
       const config = cfg();
       const currentMinRole = Number(config.minEditRole) || 4;
       const userRole = user && typeof user.role === 'number' ? user.role : 0;
+      const faceStatus = faceEngine
+        ? faceEngine.getStatus()
+        : { enabled: false, status: 'disabled', problem: null };
       return {
         name: 'PiGallery2XMPEditor',
         version: EXTENSION_VERSION,
@@ -345,11 +581,19 @@ const registerTagActions = (extension) => {
         supportsTags: true,
         supportsRating: true,
         supportsBatch: true,
+        supportsFaces: true,
+        faceRecognitionEnabled: Boolean(faceStatus.enabled),
+        faceStatus: faceStatus.status,
+        faceProblem: faceStatus.problem || null,
         maxBatchSize: MAX_BATCH_ITEMS,
         endpoints: {
           capabilities: '/xmp/capabilities',
           photo: '/xmp/photo/*mediaPath',
           rating: '/xmp/rating/*mediaPath',
+          faces: '/xmp/faces/*mediaPath',
+          facesReview: '/xmp/faces-review',
+          facesReviewDecide: '/xmp/faces-review/decide',
+          people: '/xmp/people',
           taxonomy: '/xmp/taxonomy',
           batch: '/xmp/batch',
           preview: '/xmp/preview/*mediaPath',
@@ -380,10 +624,21 @@ const registerTagActions = (extension) => {
           mediaPath,
           config,
           extractMediaKeywords(media, delim),
-          extractMediaRating(media)
+          extractMediaRating(media),
+          getMediaDimensions(media)
         ),
         collectFolderTagsForSession(extension, session, media),
       ]);
+
+      const faces = faceEngine
+        ? faceEngine.getPhotoFaces(media, resolved)
+        : {
+            enabled: false,
+            status: 'disabled',
+            problem: null,
+            regions: resolved.activeFaceRegions || [],
+            suggestions: [],
+          };
 
       return {
         delimiter: delim,
@@ -394,6 +649,7 @@ const registerTagActions = (extension) => {
         tags: resolved.activeTags,
         rating: resolved.activeRating ?? 0,
         folderTags,
+        faces,
       };
     }
   );
@@ -423,22 +679,188 @@ const registerTagActions = (extension) => {
       collectGalleryTaxonomy(extension, session, query)
   );
 
+  // Return known people (projection-safe) for face autocomplete in web & Android clients.
+  extension.RESTApi.get.jsonResponse(
+    ['/xmp/people'],
+    minRole,
+    async ({ session, query }) => {
+      const q =
+        query && typeof query.q === 'string'
+          ? query.q.trim().slice(0, MAX_TAXONOMY_QUERY_LEN)
+          : '';
+      const limit =
+        query && query.limit !== undefined ? Number(query.limit) : 100;
+      const people = faceEngine
+        ? await faceEngine.listPeople(session, q, limit)
+        : [];
+      return { people };
+    }
+  );
+
+  // Read confirmed MWG-RS face regions + dynamically matched ONNX face suggestions
+  extension.RESTApi.get.mediaJsonResponse(
+    ['/xmp/faces/*mediaPath'],
+    minRole,
+    false,
+    async ({ media }) => {
+      if (!isPhotoMedia(media)) {
+        throw createExtensionError(
+          400,
+          'Face region editing is supported for photos only.'
+        );
+      }
+      const config = cfg();
+      const delim = config.hierarchyDelimiter || '|';
+      const mediaPath = getRelativeMediaPath(media);
+      const resolved = await readPhotoXmp(
+        extension.paths.ImageFolder,
+        mediaPath,
+        config,
+        extractMediaKeywords(media, delim),
+        extractMediaRating(media),
+        getMediaDimensions(media)
+      );
+      const faces = faceEngine
+        ? faceEngine.getPhotoFaces(media, resolved)
+        : {
+            enabled: false,
+            status: 'disabled',
+            problem: null,
+            regions: resolved.activeFaceRegions || [],
+            suggestions: [],
+          };
+      return {
+        originalPath: mediaPath,
+        ...faces,
+      };
+    }
+  );
+
+  // Save confirmed face regions (standard MWG-RS XMP) and/or dismiss suggestions
+  const handleFacesWrite = async ({ media, repository, session, body }) => {
+    const obj = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+    const hasRegions =
+      (Object.prototype.hasOwnProperty.call(obj, 'regions') && obj.regions !== undefined) ||
+      (Object.prototype.hasOwnProperty.call(obj, 'faces') && obj.faces !== undefined);
+    const hasDismiss =
+      Object.prototype.hasOwnProperty.call(obj, 'dismissFaceIds') &&
+      obj.dismissFaceIds !== undefined;
+
+    if (!hasRegions && !hasDismiss) {
+      throw createExtensionError(
+        400,
+        'Provide "regions" (or "faces") and/or "dismissFaceIds".'
+      );
+    }
+
+    const regions = hasRegions
+      ? sanitizeFaceRegions(obj.regions !== undefined ? obj.regions : obj.faces, 'regions')
+      : undefined;
+    const dismissFaceIds = hasDismiss
+      ? sanitizeDismissFaceIds(obj.dismissFaceIds)
+      : [];
+
+    // Dismiss-only update does not need to touch the photo's XMP sidecar
+    if (regions === undefined) {
+      if (!isPhotoMedia(media)) {
+        throw createExtensionError(
+          400,
+          'Face region editing is supported for photos only.'
+        );
+      }
+      const config = cfg();
+      const delim = config.hierarchyDelimiter || '|';
+      const mediaPath = getRelativeMediaPath(media);
+      const resolved = await readPhotoXmp(
+        extension.paths.ImageFolder,
+        mediaPath,
+        config,
+        extractMediaKeywords(media, delim),
+        extractMediaRating(media),
+        getMediaDimensions(media)
+      );
+      if (faceEngine) {
+        faceEngine.onFacesSaved(
+          media,
+          mediaPath,
+          faceEngine.collectConfirmedRegions(media, resolved),
+          dismissFaceIds
+        );
+      }
+      const nextFaces = faceEngine
+        ? faceEngine.getPhotoFaces(media, resolved)
+        : { enabled: false, status: 'disabled', problem: null, regions: [], suggestions: [] };
+      return {
+        saved: true,
+        dbSynced: false,
+        originalPath: mediaPath,
+        ...nextFaces,
+      };
+    }
+
+    const { updated, dbSynced } = await persistMetadataAndSyncDb({
+      extension,
+      faceEngine,
+      media,
+      repository,
+      session,
+      tags: undefined,
+      rating: undefined,
+      faces: regions,
+      dismissFaceIds,
+    });
+
+    const nextFaces = faceEngine
+      ? faceEngine.getPhotoFaces(media, updated)
+      : {
+          enabled: false,
+          status: 'disabled',
+          problem: null,
+          regions: updated.activeFaceRegions || [],
+          suggestions: [],
+        };
+
+    return {
+      saved: true,
+      dbSynced,
+      originalPath: updated.relativePath,
+      sidecarFile: path.basename(updated.sidecarPath),
+      ...nextFaces,
+    };
+  };
+
+  extension.RESTApi.post.mediaJsonResponse(
+    ['/xmp/faces/*mediaPath'],
+    minRole,
+    false,
+    handleFacesWrite
+  );
+  extension.RESTApi.put.mediaJsonResponse(
+    ['/xmp/faces/*mediaPath'],
+    minRole,
+    false,
+    handleFacesWrite
+  );
+
   const handlePhotoWrite = async ({ media, repository, session, body, query }) => {
     const parsed = parseSubmitPayload(body);
     if (
       !parsed.hasTags &&
       !parsed.hasAddTags &&
       !parsed.hasRemoveTags &&
-      !parsed.hasRating
+      !parsed.hasRating &&
+      !parsed.hasFaces &&
+      !parsed.hasDismissFaceIds
     ) {
       throw createExtensionError(
         400,
-        'Provide at least one of "tags", "addTags", "removeTags", or "rating".'
+        'Provide at least one of "tags", "addTags", "removeTags", "rating", "faces", or "dismissFaceIds".'
       );
     }
 
     const { updated, dbSynced } = await persistMetadataAndSyncDb({
       extension,
+      faceEngine,
       media,
       repository,
       session,
@@ -447,6 +869,8 @@ const registerTagActions = (extension) => {
       removeTags: parsed.removeTags,
       newlyAdded: parsed.newlyAdded,
       rating: parsed.rating,
+      faces: parsed.faces,
+      dismissFaceIds: parsed.dismissFaceIds,
     });
 
     const response = {
@@ -458,6 +882,15 @@ const registerTagActions = (extension) => {
       conflictStatus: updated.conflictStatus,
       tags: updated.activeTags,
       rating: updated.activeRating ?? 0,
+      faces: faceEngine
+        ? faceEngine.getPhotoFaces(media, updated)
+        : {
+            enabled: false,
+            status: 'disabled',
+            problem: null,
+            regions: updated.activeFaceRegions || [],
+            suggestions: [],
+          },
     };
 
     if (query && (query.includeTaxonomy === 'true' || query.includeTaxonomy === '1')) {
@@ -631,6 +1064,203 @@ const registerTagActions = (extension) => {
     }
   );
 
+  // Pending face confirmation overview (grouped by known person + unknown clusters)
+  extension.RESTApi.get.jsonResponse(
+    ['/xmp/faces-review'],
+    minRole,
+    async ({ session, query }) => {
+      if (!faceEngine) {
+        return {
+          enabled: false,
+          status: 'disabled',
+          problem: null,
+          totalPending: 0,
+          totalMatchedPending: 0,
+          totalUnknownPending: 0,
+          people: [],
+          unknownClusters: [],
+          unknownSingles: [],
+          knownPeople: [],
+        };
+      }
+      const person =
+        query && typeof query.person === 'string'
+          ? query.person.trim().slice(0, MAX_PERSON_NAME_LENGTH)
+          : undefined;
+      const limit =
+        query && query.limit !== undefined ? Number(query.limit) : 2000;
+      return faceEngine.getPendingReviewOverview(session, { person, limit });
+    }
+  );
+
+  // Batch confirm or dismiss pending face suggestions.
+  // Writes standard MWG-RS XMP sidecars and syncs DB only for confirmed items.
+  extension.RESTApi.post.jsonResponse(
+    ['/xmp/faces-review/decide'],
+    minRole,
+    async ({ session, body }) => {
+      if (!faceEngine) {
+        throw createExtensionError(400, 'Face recognition engine is unavailable.');
+      }
+      const obj =
+        body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+      const decisions = sanitizeFaceReviewDecisions(obj.decisions);
+
+      // Group decisions by relativePath so each photo's XMP sidecar is updated atomically once
+      const byPath = new Map();
+      for (const d of decisions) {
+        let group = byPath.get(d.relativePath);
+        if (!group) {
+          group = { confirms: [], dismissIds: [] };
+          byPath.set(d.relativePath, group);
+        }
+        if (d.action === 'confirm') {
+          group.confirms.push(d);
+        } else {
+          group.dismissIds.push(d.id);
+        }
+      }
+
+      const uniquePaths = Array.from(byPath.keys());
+      // Projection-checked media lookup ensures users can only confirm/dismiss visible photos
+      const mediaList = await extension.gallery.getMediaList(session, uniquePaths);
+      const mediaByPath = new Map();
+      for (const media of mediaList) {
+        mediaByPath.set(getRelativeMediaPath(media), media);
+      }
+
+      const repository = extension.gallery.getMediaRepository(session);
+      const config = cfg();
+      const delim = config.hierarchyDelimiter || '|';
+
+      let confirmedCount = 0;
+      let dismissedCount = 0;
+      let failedCount = 0;
+      const results = [];
+
+      for (const [relPath, group] of byPath.entries()) {
+        const media = mediaByPath.get(relPath);
+        if (!media || !isPhotoMedia(media)) {
+          failedCount += group.confirms.length + group.dismissIds.length;
+          results.push({
+            relativePath: relPath,
+            ok: false,
+            error: 'Photo not found or not accessible.',
+          });
+          continue;
+        }
+
+        try {
+          const resolved = await readPhotoXmp(
+            extension.paths.ImageFolder,
+            relPath,
+            config,
+            extractMediaKeywords(media, delim),
+            extractMediaRating(media),
+            getMediaDimensions(media)
+          );
+          const existingRegions = faceEngine.collectConfirmedRegions(
+            media,
+            resolved
+          );
+
+          if (group.confirms.length === 0) {
+            // Dismiss-only: mark dismissed in store without touching XMP sidecar
+            faceEngine.onFacesSaved(
+              media,
+              relPath,
+              existingRegions,
+              group.dismissIds
+            );
+            dismissedCount += group.dismissIds.length;
+            results.push({
+              relativePath: relPath,
+              ok: true,
+              confirmed: 0,
+              dismissed: group.dismissIds.length,
+            });
+            continue;
+          }
+
+          const additions = [];
+          for (const c of group.confirms) {
+            const stored = faceEngine.getStoredFaceById(relPath, c.id);
+            if (!stored) {
+              failedCount += 1;
+              continue;
+            }
+            additions.push({
+              id: stored.id,
+              name: c.name,
+              x: stored.x,
+              y: stored.y,
+              w: stored.w,
+              h: stored.h,
+            });
+          }
+
+          if (additions.length === 0) {
+            if (group.dismissIds.length > 0) {
+              faceEngine.onFacesSaved(
+                media,
+                relPath,
+                existingRegions,
+                group.dismissIds
+              );
+              dismissedCount += group.dismissIds.length;
+            }
+            results.push({
+              relativePath: relPath,
+              ok: group.dismissIds.length > 0,
+              confirmed: 0,
+              dismissed: group.dismissIds.length,
+            });
+            continue;
+          }
+
+          const mergedRegions = [...existingRegions, ...additions];
+          await persistMetadataAndSyncDb({
+            extension,
+            faceEngine,
+            media,
+            repository,
+            session,
+            tags: undefined,
+            rating: undefined,
+            faces: mergedRegions,
+            dismissFaceIds: group.dismissIds,
+          });
+
+          confirmedCount += additions.length;
+          dismissedCount += group.dismissIds.length;
+          results.push({
+            relativePath: relPath,
+            ok: true,
+            confirmed: additions.length,
+            dismissed: group.dismissIds.length,
+          });
+        } catch (err) {
+          failedCount += group.confirms.length + group.dismissIds.length;
+          results.push({
+            relativePath: relPath,
+            ok: false,
+            error:
+              err && err.isExtensionError
+                ? err.message
+                : 'Failed to save face confirmation.',
+          });
+        }
+      }
+
+      return {
+        confirmed: confirmedCount,
+        dismissed: dismissedCount,
+        failed: failedCount,
+        results,
+      };
+    }
+  );
+
   const popupEditorElement = extension.ui.addClientElement(
     'client/xmp-tag-editor.js',
     { minRole }
@@ -638,14 +1268,13 @@ const registerTagActions = (extension) => {
 
   extension.ui.addAction({
     id: 'PiGallery2XMPEditor',
-    label: 'Edit tags & rating',
+    label: 'Edit metadata',
     svgIcon: TAG_ICON_SVG,
     target: 'media',
     placements: {
       mediaTile: {
         show: cfg().alwaysShowOverlayButton ? 'always' : 'hover',
       },
-      infoPanel: { after: 'keywords' },
       lightbox: {},
     },
     when: {
@@ -660,20 +1289,47 @@ const registerTagActions = (extension) => {
         const parsed = parseSubmitPayload(data);
         await persistMetadataAndSyncDb({
           extension,
+          faceEngine,
           media,
           repository,
           session,
           tags: parsed.tags ?? [],
           newlyAdded: parsed.newlyAdded,
           rating: parsed.rating,
+          faces: parsed.faces,
+          dismissFaceIds: parsed.dismissFaceIds,
         });
       },
     },
   });
+
+  // Dedicated PiGallery2 navigation page for confirming newly recognized & unknown faces.
+  // Registered unconditionally so it stays discoverable without requiring an extension reload.
+  if (
+    extension.ui &&
+    typeof extension.ui.addPage === 'function'
+  ) {
+    const faceReviewPageElement = extension.ui.addClientElement(
+      'client/face-review-page.js',
+      { minRole }
+    );
+    extension.ui.addPage({
+      id: 'face-review',
+      element: faceReviewPageElement,
+      navLink: {
+        name: { en: 'Face Review', de: 'Gesichter prüfen' },
+        svgIcon: FACE_REVIEW_ICON_SVG,
+      },
+      when: { minRole },
+    });
+  }
 };
 
 module.exports = {
   registerTagActions,
   parseSubmitPayload,
   applyIncrementalTagChanges,
+  sanitizeFaceRegions,
+  sanitizeDismissFaceIds,
+  sanitizeFaceReviewDecisions,
 };

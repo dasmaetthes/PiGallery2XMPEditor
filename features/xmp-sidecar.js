@@ -5,11 +5,15 @@ const fs = require('fs/promises');
 const path = require('path');
 const { SidecarNamingMode, XmpConflictStrategy } = require('../config');
 const {
+  dedupeFaceRegions,
   dedupeHierarchicalAndFlat,
-  extractEmbeddedXmpFromFile,
+  extractEmbeddedXmpAndOrientationFromFile,
   getTagLeaf,
+  normalizeFaceRegion,
   normalizeHierarchicalTag,
   normalizeStarRating,
+  orientFaceRegionFromDisplayToRaw,
+  orientFaceRegionToDisplay,
   parseXmpXml,
   starsToMicrosoftRating,
 } = require('./xmp-parser');
@@ -21,6 +25,9 @@ const NS = {
   lr: 'http://ns.adobe.com/lightroom/1.0/',
   digiKam: 'http://www.digikam.org/ns/1.0/',
   MicrosoftPhoto: 'http://ns.microsoft.com/photo/1.0/',
+  mwgRs: 'http://www.metadataworkinggroup.com/schemas/regions/',
+  stArea: 'http://ns.adobe.com/xmp/sType/Area#',
+  stDim: 'http://ns.adobe.com/xap/1.0/sType/Dimensions#',
   pg2: 'https://pigallery2.org/ns/xmp-sidecar/1.0/',
 };
 
@@ -416,12 +423,61 @@ function reconcileTags({ embeddedTags, sidecar, strategy, delimiter }) {
   };
 }
 
+function hasOppositeAspect(dimA, dimB) {
+  if (
+    !dimA ||
+    !dimB ||
+    !Number.isFinite(dimA.w) ||
+    !Number.isFinite(dimA.h) ||
+    !Number.isFinite(dimB.w) ||
+    !Number.isFinite(dimB.h) ||
+    dimA.w === dimA.h ||
+    dimB.w === dimB.h
+  ) {
+    return false;
+  }
+  return (dimA.w > dimA.h) !== (dimB.w > dimB.h);
+}
+
+function resolveEmbeddedFaceOrientation(embedded, imageOrientation, displayDims) {
+  if (!imageOrientation || imageOrientation <= 1) return 1;
+  if (
+    imageOrientation > 4 &&
+    embedded &&
+    embedded.appliedToDimensions &&
+    displayDims &&
+    displayDims.w !== displayDims.h &&
+    !hasOppositeAspect(embedded.appliedToDimensions, displayDims)
+  ) {
+    // Embedded AppliedToDimensions already matches rotated display aspect
+    return 1;
+  }
+  return imageOrientation;
+}
+
+function resolveSidecarFaceOrientation(sidecar, imageOrientation, displayDims) {
+  if (sidecar && sidecar.tiffOrientation && sidecar.tiffOrientation > 1) {
+    return sidecar.tiffOrientation;
+  }
+  if (
+    imageOrientation > 4 &&
+    sidecar &&
+    sidecar.appliedToDimensions &&
+    displayDims &&
+    hasOppositeAspect(sidecar.appliedToDimensions, displayDims)
+  ) {
+    return imageOrientation;
+  }
+  return 1;
+}
+
 async function readPhotoXmp(
   imageFolder,
   relativeMediaPath,
   config,
   extraEmbeddedKeywords = [],
-  extraEmbeddedRating = undefined
+  extraEmbeddedRating = undefined,
+  displayDims = null
 ) {
   const location = await resolveOriginalMediaLocation(
     imageFolder,
@@ -450,7 +506,7 @@ async function readPhotoXmp(
   const embedCacheKey = `${location.readImagePath}|${location.readStat.size}|${location.readStat.mtimeMs}`;
   const cachedEmbedded = getCachedEmbeddedXmp(embedCacheKey);
 
-  const [sidecarResults, embeddedRaw] = await Promise.all([
+  const [sidecarResults, embeddedMeta] = await Promise.all([
     Promise.all(
       candidateSidecars.map((candidate) =>
         fs.readFile(candidate, 'utf8').catch(() => null)
@@ -458,11 +514,22 @@ async function readPhotoXmp(
     ),
     cachedEmbedded !== undefined
       ? Promise.resolve(cachedEmbedded)
-      : extractEmbeddedXmpFromFile(location.readImagePath).then((raw) => {
-          setCachedEmbeddedXmp(embedCacheKey, raw);
-          return raw;
-        }),
+      : extractEmbeddedXmpAndOrientationFromFile(location.readImagePath).then(
+          (meta) => {
+            setCachedEmbeddedXmp(embedCacheKey, meta);
+            return meta;
+          }
+        ),
   ]);
+
+  const embeddedRaw =
+    embeddedMeta && typeof embeddedMeta === 'object'
+      ? embeddedMeta.rawXml
+      : embeddedMeta;
+  const imageOrientation =
+    embeddedMeta && typeof embeddedMeta === 'object' && embeddedMeta.orientation
+      ? embeddedMeta.orientation
+      : 1;
 
   let effectiveSidecarPath = preferredSidecarPath;
   let sidecarRaw = null;
@@ -509,6 +576,32 @@ async function readPhotoXmp(
   const activeRating =
     sidecar.rating !== undefined ? sidecar.rating : embeddedRating;
 
+  const embeddedOri = resolveEmbeddedFaceOrientation(
+    embedded,
+    imageOrientation,
+    displayDims
+  );
+  const embeddedDisplayFaces = dedupeFaceRegions(
+    (embedded.faceRegions || []).map((r) =>
+      orientFaceRegionToDisplay(r, embeddedOri)
+    )
+  );
+
+  const sidecarOri = resolveSidecarFaceOrientation(
+    sidecar,
+    imageOrientation,
+    displayDims
+  );
+  const sidecarDisplayFaces = dedupeFaceRegions(
+    (sidecar.faceRegions || []).map((r) =>
+      orientFaceRegionToDisplay(r, sidecarOri)
+    )
+  );
+
+  const activeFaceRegions = sidecar.hasFaceRegionSection
+    ? sidecarDisplayFaces
+    : embeddedDisplayFaces;
+
   return {
     relativePath: location.relativePath,
     originalPath: targetImagePath,
@@ -517,11 +610,17 @@ async function readPhotoXmp(
     conflictStatus: reconciled.conflictStatus,
     embedded,
     sidecar,
+    imageOrientation,
+    sidecarFaceOrientation: sidecarOri,
     embeddedTags,
     suppressedEmbeddedTags: reconciled.suppressedEmbeddedTags,
     activeTags: reconciled.activeTags,
     activeRating,
     embeddedRating,
+    activeFaceRegions,
+    embeddedFaceRegions: embeddedDisplayFaces,
+    appliedToDimensions:
+      sidecar.appliedToDimensions || embedded.appliedToDimensions || null,
     activeXml: sidecar.rawXml || embedded.rawXml,
   };
 }
@@ -666,6 +765,83 @@ function stripElements(body, elementNames) {
   return out;
 }
 
+function buildFaceRegionsBlock(
+  faceRegions,
+  nonFaceRegionItems,
+  dimensions,
+  preserveEmptyBlock = false
+) {
+  const normFaces = dedupeFaceRegions(faceRegions);
+  const preservedNonFaces = Array.isArray(nonFaceRegionItems)
+    ? nonFaceRegionItems
+    : [];
+
+  if (normFaces.length === 0 && preservedNonFaces.length === 0) {
+    if (!preserveEmptyBlock) return null;
+    const emptyParts = [];
+    if (
+      dimensions &&
+      Number.isFinite(dimensions.w) &&
+      dimensions.w > 0 &&
+      Number.isFinite(dimensions.h) &&
+      dimensions.h > 0
+    ) {
+      emptyParts.push(
+        `        <mwg-rs:AppliedToDimensions stDim:w="${Math.round(
+          dimensions.w
+        )}" stDim:h="${Math.round(dimensions.h)}" stDim:unit="${escapeXml(
+          dimensions.unit || 'pixel'
+        )}"/>`
+      );
+    }
+    emptyParts.push(`        <mwg-rs:RegionList>
+          <rdf:Bag/>
+        </mwg-rs:RegionList>`);
+    return `      <mwg-rs:Regions rdf:parseType="Resource">
+${emptyParts.join('\n')}
+      </mwg-rs:Regions>`;
+  }
+
+  const parts = [];
+  if (
+    dimensions &&
+    Number.isFinite(dimensions.w) &&
+    dimensions.w > 0 &&
+    Number.isFinite(dimensions.h) &&
+    dimensions.h > 0
+  ) {
+    parts.push(
+      `        <mwg-rs:AppliedToDimensions stDim:w="${Math.round(
+        dimensions.w
+      )}" stDim:h="${Math.round(dimensions.h)}" stDim:unit="${escapeXml(
+        dimensions.unit || 'pixel'
+      )}"/>`
+    );
+  }
+
+  const items = [];
+  for (const nonFace of preservedNonFaces) {
+    items.push(`            ${nonFace.trim()}`);
+  }
+  for (const face of normFaces) {
+    items.push(`            <rdf:li rdf:parseType="Resource">
+              <mwg-rs:Name>${escapeXml(face.name)}</mwg-rs:Name>
+              <mwg-rs:Type>Face</mwg-rs:Type>
+              <mwg-rs:Area stArea:x="${face.x.toFixed(6)}" stArea:y="${face.y.toFixed(6)}" stArea:w="${face.w.toFixed(6)}" stArea:h="${face.h.toFixed(6)}" stArea:unit="normalized"/>
+            </rdf:li>`);
+  }
+
+  parts.push(`        <mwg-rs:RegionList>
+          <rdf:Bag>
+${items.join('\n')}
+          </rdf:Bag>
+        </mwg-rs:RegionList>`);
+
+  return `      <mwg-rs:Regions rdf:parseType="Resource">
+${parts.join('\n')}
+      </mwg-rs:Regions>`;
+}
+
 function patchExistingSidecarXml(
   existingXml,
   keywordBlocks,
@@ -673,7 +849,9 @@ function patchExistingSidecarXml(
   hasSuppressed,
   rating,
   embeddedRating,
-  writeMicrosoftPhoto
+  writeMicrosoftPhoto,
+  faceBlock,
+  updateFaces
 ) {
   const descRegex =
     /(<rdf:Description\b[^>]*?)(?:\/>|>([\s\S]*?)<\/rdf:Description>)/i;
@@ -689,6 +867,7 @@ function patchExistingSidecarXml(
     'pg2:SuppressedEmbeddedTags',
   ];
   const ratingElements = ['xmp:Rating', 'MicrosoftPhoto:Rating'];
+  const faceElements = ['mwg-rs:Regions'];
 
   let openTag = match[1].endsWith('>') ? match[1] : `${match[1]}>`;
   let innerBody = match[2] || '';
@@ -698,6 +877,12 @@ function patchExistingSidecarXml(
   openTag = ensureNamespace(openTag, 'lr', NS.lr);
   openTag = ensureNamespace(openTag, 'digiKam', NS.digiKam);
   openTag = ensureNamespace(openTag, 'MicrosoftPhoto', NS.MicrosoftPhoto);
+
+  if (updateFaces && faceBlock) {
+    openTag = ensureNamespace(openTag, 'mwg-rs', NS.mwgRs);
+    openTag = ensureNamespace(openTag, 'stArea', NS.stArea);
+    openTag = ensureNamespace(openTag, 'stDim', NS.stDim);
+  }
 
   if (hasSuppressed) {
     openTag = ensureNamespace(openTag, 'pg2', NS.pg2);
@@ -732,11 +917,19 @@ function patchExistingSidecarXml(
 
   openTag = upsertAttr(openTag, 'xmp:MetadataDate', nowIso);
   innerBody = stripElements(innerBody, replaceElements);
+  if (updateFaces) {
+    innerBody = stripElements(innerBody, faceElements);
+  }
+
+  const blocksToInsert = [...keywordBlocks];
+  if (updateFaces && faceBlock) {
+    blocksToInsert.push(faceBlock);
+  }
 
   const trimmed = innerBody.trimEnd();
-  const nextInner = `${trimmed ? `${trimmed}\n` : '\n'}${keywordBlocks.join('\n')}\n    `;
+  const nextInner = `${trimmed ? `${trimmed}\n` : '\n'}${blocksToInsert.join('\n')}\n    `;
 
-  // Also clean replaced keyword/rating elements from any secondary <rdf:Description> blocks
+  // Also clean replaced keyword/rating/face elements from any secondary <rdf:Description> blocks
   const matchIdx = match.index;
   const matchEnd = matchIdx + match[0].length;
   const before = existingXml.slice(0, matchIdx);
@@ -757,6 +950,9 @@ function patchExistingSidecarXml(
         if (rating !== undefined) {
           cleanedBody = stripElements(cleanedBody, ratingElements);
         }
+        if (updateFaces) {
+          cleanedBody = stripElements(cleanedBody, faceElements);
+        }
         return `${cleanedOpen}>${cleanedBody}</rdf:Description>`;
       }
     );
@@ -773,7 +969,14 @@ function patchExistingSidecarXml(
   return patched;
 }
 
-function buildXmpSidecarXml(tags, current, config, rating) {
+function buildXmpSidecarXml(
+  tags,
+  current,
+  config,
+  rating,
+  faceRegions = undefined,
+  imageDimensions = null
+) {
   const delim = config.hierarchyDelimiter || '|';
   const normalized = Array.from(
     new Set(tags.map((t) => normalizeHierarchicalTag(t, delim)).filter(Boolean))
@@ -792,6 +995,61 @@ function buildXmpSidecarXml(tags, current, config, rating) {
   );
   const nowIso = new Date().toISOString();
 
+  const updateFaces = faceRegions !== undefined;
+  const nonFaceItems =
+    (current.sidecar &&
+    current.sidecar.nonFaceRegionItems &&
+    current.sidecar.nonFaceRegionItems.length > 0
+      ? current.sidecar.nonFaceRegionItems
+      : current.embedded && current.embedded.nonFaceRegionItems) || [];
+
+  // Only convert display coords back to raw coords when patching an existing sidecar
+  // whose tiff:Orientation > 1 (or raw AppliedToDimensions), so PiGallery2 MetadataLoader matches.
+  const sidecarTiffOri =
+    current.sidecar &&
+    current.sidecar.tiffOrientation &&
+    current.sidecar.tiffOrientation > 1
+      ? current.sidecar.tiffOrientation
+      : 1;
+  let effectiveDims =
+    imageDimensions ||
+    (current.sidecar && current.sidecar.appliedToDimensions) ||
+    (current.embedded && current.embedded.appliedToDimensions) ||
+    null;
+  if (
+    sidecarTiffOri > 4 &&
+    imageDimensions &&
+    current.sidecar &&
+    current.sidecar.appliedToDimensions &&
+    hasOppositeAspect(current.sidecar.appliedToDimensions, imageDimensions)
+  ) {
+    effectiveDims = current.sidecar.appliedToDimensions;
+  } else if (sidecarTiffOri > 4 && imageDimensions) {
+    effectiveDims = {
+      w: imageDimensions.h,
+      h: imageDimensions.w,
+      unit: imageDimensions.unit || 'pixel',
+    };
+  }
+
+  const regionsToWrite = updateFaces
+    ? dedupeFaceRegions(faceRegions).map((r) =>
+        orientFaceRegionFromDisplayToRaw(r, sidecarTiffOri)
+      )
+    : undefined;
+
+  const hasEmbeddedFaces =
+    Array.isArray(current.embeddedFaceRegions) &&
+    current.embeddedFaceRegions.length > 0;
+  const faceBlock = updateFaces
+    ? buildFaceRegionsBlock(
+        regionsToWrite,
+        nonFaceItems,
+        effectiveDims,
+        hasEmbeddedFaces
+      )
+    : null;
+
   if (current.sidecar.rawXml) {
     const patched = patchExistingSidecarXml(
       current.sidecar.rawXml,
@@ -800,7 +1058,9 @@ function buildXmpSidecarXml(tags, current, config, rating) {
       suppressedEmbeddedTags.length > 0,
       rating,
       current.embeddedRating,
-      config.writeMicrosoftPhotoKeywords
+      config.writeMicrosoftPhotoKeywords,
+      faceBlock,
+      updateFaces
     );
     if (patched) return patched;
   }
@@ -828,6 +1088,25 @@ function buildXmpSidecarXml(tags, current, config, rating) {
 
   blocks.push(...keywordBlocks);
 
+  const preservedDisplayFaces =
+    Array.isArray(current.embeddedFaceRegions) &&
+    current.embeddedFaceRegions.length > 0
+      ? current.embeddedFaceRegions
+      : [];
+  const effectiveFaceBlock = updateFaces
+    ? faceBlock
+    : preservedDisplayFaces.length > 0
+    ? buildFaceRegionsBlock(
+        preservedDisplayFaces,
+        nonFaceItems,
+        imageDimensions || effectiveDims,
+        false
+      )
+    : null;
+  if (effectiveFaceBlock) {
+    blocks.push(effectiveFaceBlock);
+  }
+
   const extraAttrs = [];
   if (
     finalRating !== undefined &&
@@ -846,6 +1125,11 @@ function buildXmpSidecarXml(tags, current, config, rating) {
   if (suppressedEmbeddedTags.length > 0) {
     extraAttrs.push(`      xmlns:pg2="${NS.pg2}"`);
     extraAttrs.push(`      pg2:AuthoritativeKeywords="true"`);
+  }
+  if (effectiveFaceBlock) {
+    extraAttrs.push(`      xmlns:mwg-rs="${NS.mwgRs}"`);
+    extraAttrs.push(`      xmlns:stArea="${NS.stArea}"`);
+    extraAttrs.push(`      xmlns:stDim="${NS.stDim}"`);
   }
   const extraAttrsStr =
     extraAttrs.length > 0 ? `\n${extraAttrs.join('\n')}` : '';
@@ -960,7 +1244,9 @@ async function writePhotoSidecarXmp(
   extraEmbeddedKeywords = [],
   rating = undefined,
   extraEmbeddedRating = undefined,
-  preloadedCurrent = null
+  preloadedCurrent = null,
+  faceRegions = undefined,
+  imageDimensions = null
 ) {
   const current =
     preloadedCurrent ||
@@ -969,9 +1255,17 @@ async function writePhotoSidecarXmp(
       relativeMediaPath,
       config,
       extraEmbeddedKeywords,
-      extraEmbeddedRating
+      extraEmbeddedRating,
+      imageDimensions
     ));
-  const xml = buildXmpSidecarXml(tags, current, config, rating);
+  const xml = buildXmpSidecarXml(
+    tags,
+    current,
+    config,
+    rating,
+    faceRegions,
+    imageDimensions
+  );
   await writeSidecarNasSafe(current.sidecarPath, xml);
 
   const delim = config.hierarchyDelimiter || '|';
@@ -986,6 +1280,22 @@ async function writePhotoSidecarXmp(
     nextSidecar.rating !== undefined
       ? nextSidecar.rating
       : current.embeddedRating;
+  const sidecarOri = resolveSidecarFaceOrientation(
+    nextSidecar,
+    current.imageOrientation || 1,
+    imageDimensions
+  );
+  const nextSidecarDisplayFaces = dedupeFaceRegions(
+    (nextSidecar.faceRegions || []).map((r) =>
+      orientFaceRegionToDisplay(r, sidecarOri)
+    )
+  );
+  const nextActiveFaces =
+    faceRegions !== undefined
+      ? dedupeFaceRegions(faceRegions)
+      : nextSidecar.hasFaceRegionSection
+      ? nextSidecarDisplayFaces
+      : current.activeFaceRegions;
   const hasEmbedded =
     Boolean(current.embedded.rawXml) || current.embeddedTags.length > 0;
 
@@ -997,11 +1307,15 @@ async function writePhotoSidecarXmp(
     conflictStatus: reconciled.conflictStatus,
     embedded: current.embedded,
     sidecar: nextSidecar,
+    imageOrientation: current.imageOrientation || 1,
+    sidecarFaceOrientation: sidecarOri,
     embeddedTags: current.embeddedTags,
     suppressedEmbeddedTags: reconciled.suppressedEmbeddedTags,
     activeTags: reconciled.activeTags,
     activeRating: nextActiveRating,
     embeddedRating: current.embeddedRating,
+    activeFaceRegions: nextActiveFaces,
+    embeddedFaceRegions: current.embeddedFaceRegions,
     activeXml: xml,
   };
 }
