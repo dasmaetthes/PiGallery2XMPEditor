@@ -1272,11 +1272,18 @@ function buildXmpSidecarXml(
     new Set(tags.map((t) => normalizeHierarchicalTag(t, delim)).filter(Boolean))
   ).sort((a, b) => a.localeCompare(b));
 
-  const suppressedEmbeddedTags = computeSuppressedEmbeddedTags(
-    current.embeddedTags,
-    normalized,
-    delim
-  );
+  const strategy =
+    (config && config.conflictStrategy) ||
+    XmpConflictStrategy.MergePreserveEmbedded;
+  const suppressedEmbeddedTags =
+    strategy === XmpConflictStrategy.MergePreserveEmbedded
+      ? computeSuppressedEmbeddedTags(current.embeddedTags, normalized, delim)
+      : [];
+  const markAuthoritative =
+    suppressedEmbeddedTags.length > 0 ||
+    (strategy === XmpConflictStrategy.SidecarWins &&
+      normalized.length === 0 &&
+      current.embeddedTags.length > 0);
 
   const keywordBlocks = buildKeywordBlocks(normalized, suppressedEmbeddedTags);
   const nowIso = new Date().toISOString();
@@ -1341,7 +1348,7 @@ function buildXmpSidecarXml(
       current.sidecar.rawXml,
       keywordBlocks,
       nowIso,
-      suppressedEmbeddedTags.length > 0,
+      markAuthoritative,
       rating,
       current.embeddedRating,
       true,
@@ -1406,7 +1413,7 @@ function buildXmpSidecarXml(
   if (base.label) {
     extraAttrs.push(`      xmp:Label="${escapeXml(base.label)}"`);
   }
-  if (suppressedEmbeddedTags.length > 0) {
+  if (markAuthoritative) {
     extraAttrs.push(`      xmlns:pg2="${NS.pg2}"`);
     extraAttrs.push(`      pg2:AuthoritativeKeywords="true"`);
   }

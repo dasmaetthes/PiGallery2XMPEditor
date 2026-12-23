@@ -157,7 +157,7 @@ decorateProp(
     type: MinEditRole,
     tags: { name: 'Minimum role to edit' },
     description:
-      'Minimum user role allowed to edit tags, ratings, and faces (3 = User, 4 = Admin).',
+      'Minimum user role allowed to edit tags, ratings, and faces (3 = User, 4 = Admin). Reload the extension (↻) or restart PiGallery2 after changing this setting.',
   },
   Number
 );

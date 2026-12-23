@@ -8,6 +8,7 @@ const {
 } = require('./xmp-sidecar');
 const {
   dedupeFaceRegions,
+  getTagLeaf,
   normalizeFaceRegion,
   normalizeHierarchicalTag,
   normalizeStarRating,
@@ -19,6 +20,7 @@ const {
   extractMediaRating,
   getMediaDimensions,
   isTaxonomyCacheComplete,
+  rememberHierarchicalTags,
   syncMediaMetadataToDb,
   updateTaxonomyCacheOnSave,
 } = require('./db-sync');
@@ -387,20 +389,37 @@ function parseSubmitPayload(raw) {
 }
 
 function applyIncrementalTagChanges(currentTags, addTags, removeTags, delimiter) {
-  const removeSet = new Set(
-    removeTags
-      .map((t) => normalizeHierarchicalTag(t, delimiter).toLowerCase())
-      .filter(Boolean)
-  );
+  const removeExactSet = new Set();
+  const removeLeafSet = new Set();
+  for (const raw of removeTags) {
+    const norm = normalizeHierarchicalTag(raw, delimiter);
+    if (!norm) continue;
+    const lower = norm.toLowerCase();
+    removeExactSet.add(lower);
+    if (!norm.includes(delimiter)) {
+      removeLeafSet.add(lower);
+    }
+  }
   const seen = new Set();
+  const coveredLeaves = new Set();
   const next = [];
 
   for (const raw of currentTags) {
     const norm = normalizeHierarchicalTag(raw, delimiter);
     if (!norm) continue;
     const lower = norm.toLowerCase();
-    if (removeSet.has(lower) || seen.has(lower)) continue;
+    const leafLower = getTagLeaf(norm, delimiter).toLowerCase();
+    if (
+      removeExactSet.has(lower) ||
+      removeLeafSet.has(leafLower) ||
+      seen.has(lower)
+    ) {
+      continue;
+    }
     seen.add(lower);
+    if (norm.includes(delimiter)) {
+      coveredLeaves.add(leafLower);
+    }
     next.push(norm);
   }
   for (const raw of addTags) {
@@ -408,7 +427,11 @@ function applyIncrementalTagChanges(currentTags, addTags, removeTags, delimiter)
     if (!norm) continue;
     const lower = norm.toLowerCase();
     if (seen.has(lower)) continue;
+    if (!norm.includes(delimiter) && coveredLeaves.has(lower)) continue;
     seen.add(lower);
+    if (norm.includes(delimiter)) {
+      coveredLeaves.add(getTagLeaf(norm, delimiter).toLowerCase());
+    }
     next.push(norm);
   }
   return next;
@@ -537,6 +560,8 @@ async function persistMetadataAndSyncDb({
     dims
   );
 
+  rememberHierarchicalTags(updated.activeTags, delim);
+
   let dbSynced = false;
   if (config.immediateDbSync) {
     await syncMediaMetadataToDb(
@@ -570,10 +595,32 @@ async function persistMetadataAndSyncDb({
   return { updated, dbSynced };
 }
 
+function resolveMinEditRole(raw) {
+  if (raw === 3 || raw === '3') return 3;
+  if (raw === 4 || raw === '4') return 4;
+  if (typeof raw === 'string') {
+    const lower = raw.trim().toLowerCase();
+    if (lower === 'user') return 3;
+    if (lower === 'admin') return 4;
+  }
+  const num = Number(raw);
+  return num === 3 || num === 4 ? num : 4;
+}
+
 const registerTagActions = (extension, options = {}) => {
   const faceEngine = options.faceEngine || null;
   const cfg = () => extension.config.getConfig();
-  const minRole = Number(cfg().minEditRole) || 4;
+  const minRole = resolveMinEditRole(cfg().minEditRole);
+  const enforceCurrentMinRole = (user) => {
+    if (!user || typeof user.role !== 'number') return;
+    const requiredRole = resolveMinEditRole(cfg().minEditRole);
+    if (user.role < requiredRole) {
+      throw createExtensionError(
+        403,
+        'Insufficient permissions for XMP editing.'
+      );
+    }
+  };
 
   // Discovery endpoint for mobile/external clients (e.g. pigallery2_android).
   // Accessible to any authenticated PiGallery2 session (LimitedGuest = 1) so
@@ -583,7 +630,10 @@ const registerTagActions = (extension, options = {}) => {
     1,
     async ({ user }) => {
       const config = cfg();
-      const currentMinRole = Number(config.minEditRole) || 4;
+      const currentMinRole = Math.max(
+        minRole,
+        resolveMinEditRole(config.minEditRole)
+      );
       const userRole = user && typeof user.role === 'number' ? user.role : 0;
       const faceStatus = faceEngine
         ? faceEngine.getStatus()
@@ -645,6 +695,7 @@ const registerTagActions = (extension, options = {}) => {
         ),
         collectFolderTagsForSession(extension, session, media),
       ]);
+      rememberHierarchicalTags(resolved.activeTags, delim);
 
       let faces = {
         enabled: false,
@@ -681,17 +732,38 @@ const registerTagActions = (extension, options = {}) => {
     }
   );
 
-  // Stream a pre-generated gallery thumbnail for instant tag editor popup preview
+  // Stream a pre-generated gallery thumbnail for instant tag editor popup preview.
+  // Accepts optional ?minSize=1280 when the user zooms into the preview for face drawing.
   extension.RESTApi.get.mediaRawResponse(
     ['/xmp/preview/*mediaPath'],
     minRole,
-    async ({ media, session, res }) => {
+    async ({ media, session, query, req, res }) => {
       const mediaPath = getRelativeMediaPath(media);
-      // Omit minSize to hit the smallest thumbnail already cached by the gallery grid
-      const thumbPath = await extension.gallery.getThumbnail(
-        session,
-        mediaPath
-      );
+      const rawMinSize =
+        (query && query.minSize !== undefined ? query.minSize : undefined) ??
+        (req && req.query && req.query.minSize !== undefined
+          ? req.query.minSize
+          : undefined);
+      const parsedMinSize = Number(rawMinSize);
+      const minSize =
+        Number.isFinite(parsedMinSize) && parsedMinSize > 0
+          ? Math.max(240, Math.min(2000, Math.round(parsedMinSize)))
+          : undefined;
+      let thumbPath;
+      if (minSize) {
+        try {
+          thumbPath = await extension.gallery.getThumbnail(
+            session,
+            mediaPath,
+            minSize
+          );
+        } catch {
+          thumbPath = await extension.gallery.getThumbnail(session, mediaPath);
+        }
+      } else {
+        // Omit minSize to hit the smallest thumbnail already cached by the gallery grid
+        thumbPath = await extension.gallery.getThumbnail(session, mediaPath);
+      }
       res.setHeader('Cache-Control', 'private, max-age=86400');
       res.sendFile(thumbPath);
     }
@@ -825,7 +897,8 @@ const registerTagActions = (extension, options = {}) => {
   );
 
   // Save confirmed face regions (standard MWG-RS XMP) and/or dismiss suggestions
-  const handleFacesWrite = async ({ media, repository, session, body }) => {
+  const handleFacesWrite = async ({ media, repository, session, user, body }) => {
+    enforceCurrentMinRole(user || (session && session.user));
     const obj = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
     const hasRegions =
       (Object.prototype.hasOwnProperty.call(obj, 'regions') && obj.regions !== undefined) ||
@@ -924,7 +997,8 @@ const registerTagActions = (extension, options = {}) => {
     handleFacesWrite
   );
 
-  const handlePhotoWrite = async ({ media, repository, session, body, query }) => {
+  const handlePhotoWrite = async ({ media, repository, session, user, body, query }) => {
+    enforceCurrentMinRole(user || (session && session.user));
     const parsed = parseSubmitPayload(body);
     if (
       !parsed.hasTags &&
@@ -1013,7 +1087,8 @@ const registerTagActions = (extension, options = {}) => {
   );
 
   // Dedicated star-rating endpoint (0-5; 0 clears rating without modifying tags)
-  const handleRatingWrite = async ({ media, repository, session, body }) => {
+  const handleRatingWrite = async ({ media, repository, session, user, body }) => {
+    enforceCurrentMinRole(user || (session && session.user));
     const obj = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
     const ratingInfo = parseOptionalRating(
       obj.rating,
@@ -1060,7 +1135,8 @@ const registerTagActions = (extension, options = {}) => {
   extension.RESTApi.post.jsonResponse(
     ['/xmp/batch'],
     minRole,
-    async ({ session, body }) => {
+    async ({ session, user, body }) => {
+      enforceCurrentMinRole(user || (session && session.user));
       const obj =
         body && typeof body === 'object' && !Array.isArray(body) ? body : {};
       if (!Array.isArray(obj.items) || obj.items.length === 0) {
@@ -1205,7 +1281,8 @@ const registerTagActions = (extension, options = {}) => {
   extension.RESTApi.post.jsonResponse(
     ['/xmp/faces-review/decide'],
     minRole,
-    async ({ session, body }) => {
+    async ({ session, user, body }) => {
+      enforceCurrentMinRole(user || (session && session.user));
       if (!faceEngine) {
         throw createExtensionError(400, 'Face recognition engine is unavailable.');
       }

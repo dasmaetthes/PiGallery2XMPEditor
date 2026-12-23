@@ -782,12 +782,15 @@ class FaceRecognitionEngine {
       dismissedFaceIds
     );
 
+    const { yunetPath, sfacePath } = this.models.getPaths();
+    const modelsAvailable =
+      this.models.status === 'ready' ||
+      (fs.existsSync(yunetPath) && fs.existsSync(sfacePath));
     if (
       missingEmbeddingBoxes.length > 0 &&
       !this.alpineUnsupported &&
-      this.models.status === 'ready'
+      modelsAvailable
     ) {
-      const { yunetPath, sfacePath } = this.models.getPaths();
       this.resolveImagePathForInference(media, relativePath)
         .then((imgPath) => {
           if (!imgPath) return null;

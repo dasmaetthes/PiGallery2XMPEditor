@@ -225,6 +225,18 @@
         <source>Closed with unsaved changes</source>
         <target>Closed with unsaved changes</target>
       </trans-unit>
+      <trans-unit id="editor.zoomInAria" datatype="html">
+        <source>Zoom in</source>
+        <target>Zoom in</target>
+      </trans-unit>
+      <trans-unit id="editor.zoomOutAria" datatype="html">
+        <source>Zoom out</source>
+        <target>Zoom out</target>
+      </trans-unit>
+      <trans-unit id="editor.zoomResetAria" datatype="html">
+        <source>Reset zoom</source>
+        <target>Reset zoom</target>
+      </trans-unit>
 
       <!-- Face Review page -->
       <trans-unit id="faceReview.title" datatype="html">

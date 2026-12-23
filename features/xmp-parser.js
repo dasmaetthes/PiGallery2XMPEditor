@@ -75,6 +75,27 @@ function getTagLeaf(fullPath, delimiter = DEFAULT_DELIM) {
   return parts[parts.length - 1] || fullPath;
 }
 
+/**
+ * Converts hierarchical XMP tag paths (e.g. "Länder|Frankreich") into flat
+ * leaf keywords (e.g. "Frankreich") matching dc:subject and PiGallery2's
+ * native MetadataLoader display/DB format.
+ */
+function toFlatKeywords(tags, delimiter = DEFAULT_DELIM) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(tags) ? tags : []) {
+    const norm = normalizeHierarchicalTag(raw, delimiter);
+    if (!norm) continue;
+    const leaf = getTagLeaf(norm, delimiter).replace(/,/g, ' ').trim();
+    if (!leaf) continue;
+    const lower = leaf.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(leaf);
+  }
+  return out;
+}
+
 function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -1189,6 +1210,7 @@ module.exports = {
   microsoftRatingToStars,
   normalizeHierarchicalTag,
   getTagLeaf,
+  toFlatKeywords,
   normalizeFaceRegion,
   faceBoxIoU,
   dedupeFaceRegions,

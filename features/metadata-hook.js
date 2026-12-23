@@ -2,9 +2,11 @@
 
 const path = require('path');
 const { readPhotoXmp } = require('./xmp-sidecar');
+const { toFlatKeywords } = require('./xmp-parser');
 const {
   clearTaxonomyCache,
   normalizedFacesToPiGalleryFaces,
+  rememberHierarchicalTags,
 } = require('./db-sync');
 
 async function reconcileLoadedMetadata(extension, input, output, isVideo) {
@@ -30,8 +32,19 @@ async function reconcileLoadedMetadata(extension, input, output, isVideo) {
       nativeEmbeddedRating
     );
 
-    if (resolved.sidecar.rawXml || resolved.activeTags.length > 0) {
-      output.keywords = resolved.activeTags;
+    rememberHierarchicalTags(resolved.activeTags, '|');
+
+    const sidecarHasKeywords = Boolean(
+      resolved.sidecar.rawXml &&
+        (resolved.sidecar.hasKeywordSection || resolved.sidecar.authoritativeKeywords)
+    );
+    if (sidecarHasKeywords) {
+      output.keywords = toFlatKeywords(resolved.activeTags, '|');
+    } else if (
+      nativeEmbeddedKeywords.length === 0 &&
+      resolved.activeTags.length > 0
+    ) {
+      output.keywords = toFlatKeywords(resolved.activeTags, '|');
     }
     if (resolved.sidecar.rating !== undefined) {
       output.rating =

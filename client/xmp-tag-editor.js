@@ -65,6 +65,9 @@ const DEFAULT_MESSAGES = {
     'editor.unsavedDiscardBtn': 'Discard & close',
     'editor.unsavedKeepBtn': 'Keep editing',
     'editor.unsavedDiscardedToast': 'Closed with unsaved changes',
+    'editor.zoomInAria': 'Zoom in',
+    'editor.zoomOutAria': 'Zoom out',
+    'editor.zoomResetAria': 'Reset zoom',
 };
 const I18N_CACHE_PREFIX = 'pg2_xmp_i18n_v1_';
 const memoryCatalogCache = new Map();
@@ -399,7 +402,22 @@ const STYLES = `
   justify-content: center;
   min-height: 0;
   padding: 0;
+  overflow: hidden;
   user-select: none;
+  touch-action: pan-y;
+}
+
+.photo-stage.is-zoomed,
+.photo-stage.is-drawing {
+  touch-action: none;
+}
+
+.photo-stage.is-zoomed:not(.is-drawing) {
+  cursor: grab;
+}
+
+.photo-stage.is-panning {
+  cursor: grabbing !important;
 }
 
 .photo-frame {
@@ -409,6 +427,8 @@ const STYLES = `
   justify-content: center;
   max-width: 100%;
   line-height: 0;
+  transform-origin: center center;
+  will-change: transform;
 }
 
 .photo-frame.drawing {
@@ -431,6 +451,57 @@ const STYLES = `
   .photo-frame img {
     max-height: 54vh;
   }
+}
+
+.zoom-controls {
+  position: absolute;
+  right: 0.45rem;
+  bottom: 0.45rem;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--pg-radius);
+  background: rgba(24, 24, 27, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+}
+
+.zoom-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.65rem;
+  height: 1.65rem;
+  padding: 0 0.35rem;
+  border: none;
+  border-right: 1px solid rgba(255, 255, 255, 0.16);
+  background: transparent;
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.zoom-btn:last-child {
+  border-right: none;
+}
+
+.zoom-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.zoom-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.zoom-reset-btn {
+  min-width: 2.75rem;
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .face-overlay {
@@ -499,7 +570,8 @@ const STYLES = `
   position: absolute;
   left: 50%;
   top: calc(100% + 2px);
-  transform: translateX(-50%);
+  transform: translateX(-50%) scale(calc(1 / var(--pg-zoom, 1)));
+  transform-origin: top center;
   max-width: 140px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1068,14 +1140,6 @@ const STYLES = `
   white-space: nowrap;
 }
 
-.version-tag {
-  font-size: 0.75rem;
-  color: var(--pg-muted);
-  opacity: 0.78;
-  user-select: text;
-  white-space: nowrap;
-}
-
 .btn-primary {
   display: inline-flex;
   align-items: center;
@@ -1133,10 +1197,15 @@ const TEMPLATE = `
 <div class="xmp-editor" id="editor-root">
   <div class="layout">
     <div class="photo-card">
-      <div class="photo-stage">
+      <div class="photo-stage" id="photo-stage">
         <div class="photo-frame" id="photo-frame">
           <img id="photo-preview" alt="" decoding="async" loading="eager" />
           <div class="face-overlay" id="face-overlay" hidden></div>
+        </div>
+        <div class="zoom-controls" id="zoom-controls">
+          <button type="button" class="zoom-btn" id="zoom-out-btn">−</button>
+          <button type="button" class="zoom-btn zoom-reset-btn" id="zoom-reset-btn">100%</button>
+          <button type="button" class="zoom-btn" id="zoom-in-btn">+</button>
         </div>
       </div>
       <div class="photo-caption" id="photo-name"></div>
@@ -1208,7 +1277,6 @@ const TEMPLATE = `
     <div class="save-progress-bar"></div>
   </div>
   <div class="footer" id="editor-footer">
-    <span class="version-tag" id="editor-version" hidden></span>
     <div class="save-status" id="save-status" role="status" aria-live="polite" hidden></div>
     <button type="button" class="btn-primary" id="save-btn"></button>
   </div>
@@ -1242,7 +1310,6 @@ export default class PiGallery2XMPEditorElement {
     savePhase = 'idle'; // 'idle' | 'writing' | 'refreshing' | 'error'
     saveError = null;
     reloadGalleryAfterSave = true;
-    extensionVersion = '';
     unsavedCloseWarning = false;
     allowCloseWithoutConfirm = false;
     pendingCloseButton = null;
@@ -1264,7 +1331,16 @@ export default class PiGallery2XMPEditorElement {
     draftNewBox = null;
     drawingMode = false;
     drawStart = null;
+    drawPointerId = null;
     drawPreviewEl = null;
+    previewZoom = 1;
+    previewPanX = 0;
+    previewPanY = 0;
+    hdPreviewRequested = false;
+    activePointers = new Map();
+    panSession = null;
+    pinchSession = null;
+    suppressNextClick = false;
     faceNameQuery = '';
     faceHighlightIdx = -1;
     userEditedFaces = false;
@@ -1382,6 +1458,14 @@ export default class PiGallery2XMPEditorElement {
         this.selectedFaceKey = null;
         this.draftNewBox = null;
         this.drawingMode = false;
+        this.previewZoom = 1;
+        this.previewPanX = 0;
+        this.previewPanY = 0;
+        this.hdPreviewRequested = false;
+        this.activePointers = new Map();
+        this.panSession = null;
+        this.pinchSession = null;
+        this.suppressNextClick = false;
         this.media = ui.items[0] ?? null;
         this.isVideo = isVideoMediaClient(this.media);
         this.locale = resolveLocale(context.locale);
@@ -1403,6 +1487,7 @@ export default class PiGallery2XMPEditorElement {
             let usedFallback = !cachedDomSrc;
             img.addEventListener('load', () => {
                 img.classList.add('loaded');
+                this.applyPreviewTransform();
                 this.renderFaces();
             });
             img.addEventListener('error', () => {
@@ -1459,14 +1544,33 @@ export default class PiGallery2XMPEditorElement {
         if (typeof photoRes.reloadGalleryAfterSave === 'boolean') {
             this.reloadGalleryAfterSave = photoRes.reloadGalleryAfterSave;
         }
-        if (typeof photoRes.extensionVersion === 'string' && photoRes.extensionVersion) {
-            this.extensionVersion = photoRes.extensionVersion;
-        }
         if (Array.isArray(photoRes.tags)) {
             this.savedTags = this.normalizeTagList(photoRes.tags);
             if (!this.userEditedTags) {
                 this.tags = [...this.savedTags];
             }
+            else {
+                // Upgrade any flat seed tags loaded from PiGallery2 DB to their full XMP hierarchy
+                const hierByLeaf = new Map();
+                for (const st of this.savedTags) {
+                    if (st.includes(this.delimiter)) {
+                        const leafLower = getLeaf(st, this.delimiter).toLowerCase();
+                        if (!hierByLeaf.has(leafLower)) {
+                            hierByLeaf.set(leafLower, st);
+                        }
+                    }
+                }
+                if (hierByLeaf.size > 0) {
+                    this.tags = this.normalizeTagList(
+                        this.tags.map((t) =>
+                            !t.includes(this.delimiter) && hierByLeaf.has(t.toLowerCase())
+                                ? hierByLeaf.get(t.toLowerCase())
+                                : t
+                        )
+                    );
+                }
+            }
+            this.mergeKnownTags(this.savedTags);
         }
         if (typeof photoRes.rating === 'number') {
             this.savedRating = Math.max(0, Math.min(5, Math.round(photoRes.rating)));
@@ -1486,6 +1590,9 @@ export default class PiGallery2XMPEditorElement {
             this.confirmedFaces = [];
             this.savedConfirmedFaces = [];
             this.faceSuggestions = [];
+            this.previewZoom = 1;
+            this.previewPanX = 0;
+            this.previewPanY = 0;
         }
         else if (photoRes.faces) {
             const loadedRegions = Array.isArray(photoRes.faces.regions)
@@ -1507,6 +1614,7 @@ export default class PiGallery2XMPEditorElement {
         this.renderRating();
         this.renderAssignedPills();
         this.renderLastFive();
+        this.applyPreviewTransform();
         this.renderFaces();
         this.renderFooter();
         if (this.query.trim()) {
@@ -1536,10 +1644,16 @@ export default class PiGallery2XMPEditorElement {
         }
     }
     mergeKnownTags(extraTags) {
-        const merged = [...this.taxonomy.allTags];
+        let merged = [...this.taxonomy.allTags];
         for (const raw of extraTags) {
             const norm = normalizeClientTag(raw, this.delimiter);
-            if (norm && !this.hasTag(merged, norm)) {
+            if (!norm)
+                continue;
+            if (norm.includes(this.delimiter)) {
+                const leafLower = getLeaf(norm, this.delimiter).toLowerCase();
+                merged = merged.filter((t) => t.includes(this.delimiter) || t.toLowerCase() !== leafLower);
+            }
+            if (!this.hasTag(merged, norm)) {
                 merged.push(norm);
             }
         }
@@ -1825,7 +1939,9 @@ export default class PiGallery2XMPEditorElement {
                 this.showFaceBoxes = true;
                 this.selectedFaceKey = null;
                 this.draftNewBox = null;
+                this.upgradePreviewToHighRes();
             }
+            this.applyPreviewTransform();
             this.renderFaces();
         });
         this.q('#rescan-faces-btn').addEventListener('click', () => {
@@ -1889,6 +2005,7 @@ export default class PiGallery2XMPEditorElement {
                 }
             }
         });
+        this.bindPreviewZoomHandlers();
         this.bindFaceDrawHandlers();
         this.q('#save-btn').addEventListener('click', () => {
             void this.saveSidecar();
@@ -1905,6 +2022,283 @@ export default class PiGallery2XMPEditorElement {
             this.renderFooter();
         });
     }
+    upgradePreviewToHighRes() {
+        if (this.hdPreviewRequested || this.isVideo || !this.media || !this.ctx?.api?.mediaUrl) {
+            return;
+        }
+        this.hdPreviewRequested = true;
+        const baseUrl = this.ctx.api.mediaUrl('/xmp/preview', this.media);
+        const sep = baseUrl.includes('?') ? '&' : '?';
+        const hdUrl = `${baseUrl}${sep}minSize=1280`;
+        const preloader = new Image();
+        preloader.decoding = 'async';
+        preloader.onload = () => {
+            if (this.destroyed)
+                return;
+            const img = this.q('#photo-preview');
+            if (img && preloader.naturalWidth > (img.naturalWidth || 0)) {
+                img.src = hdUrl;
+            }
+        };
+        preloader.src = hdUrl;
+    }
+    clampPreviewPan(panX, panY, zoom) {
+        if (zoom <= 1.001) {
+            return { x: 0, y: 0 };
+        }
+        const stage = this.q('#photo-stage');
+        const frame = this.q('#photo-frame');
+        if (!stage || !frame) {
+            return { x: panX, y: panY };
+        }
+        const stageW = stage.clientWidth || 0;
+        const stageH = stage.clientHeight || 0;
+        const baseW = frame.offsetWidth || 0;
+        const baseH = frame.offsetHeight || 0;
+        const maxPanX = Math.max(0, (baseW * zoom - stageW) / 2);
+        const maxPanY = Math.max(0, (baseH * zoom - stageH) / 2);
+        return {
+            x: Math.max(-maxPanX, Math.min(maxPanX, panX)),
+            y: Math.max(-maxPanY, Math.min(maxPanY, panY)),
+        };
+    }
+    applyPreviewTransform() {
+        const stage = this.q('#photo-stage');
+        const frame = this.q('#photo-frame');
+        const zoomControls = this.q('#zoom-controls');
+        const zoomOutBtn = this.q('#zoom-out-btn');
+        const zoomResetBtn = this.q('#zoom-reset-btn');
+        const zoomInBtn = this.q('#zoom-in-btn');
+        const clamped = this.clampPreviewPan(this.previewPanX, this.previewPanY, this.previewZoom);
+        this.previewPanX = clamped.x;
+        this.previewPanY = clamped.y;
+        const isZoomed = this.previewZoom > 1.001;
+        if (frame) {
+            frame.style.transform = isZoomed
+                ? `translate3d(${this.previewPanX}px, ${this.previewPanY}px, 0) scale(${this.previewZoom})`
+                : '';
+            frame.style.setProperty('--pg-zoom', String(this.previewZoom));
+        }
+        if (stage) {
+            stage.classList.toggle('is-zoomed', isZoomed);
+            stage.classList.toggle('is-drawing', this.drawingMode);
+            stage.classList.toggle('is-panning', Boolean(this.panSession?.moved));
+        }
+        if (zoomControls) {
+            zoomControls.hidden = this.isVideo;
+        }
+        if (zoomOutBtn) {
+            zoomOutBtn.disabled = !isZoomed;
+            const aria = this.tr('editor.zoomOutAria');
+            zoomOutBtn.setAttribute('aria-label', aria);
+            zoomOutBtn.title = aria;
+        }
+        if (zoomResetBtn) {
+            zoomResetBtn.textContent = `${Math.round(this.previewZoom * 100)}%`;
+            zoomResetBtn.disabled = !isZoomed;
+            const aria = this.tr('editor.zoomResetAria');
+            zoomResetBtn.setAttribute('aria-label', aria);
+            zoomResetBtn.title = aria;
+        }
+        if (zoomInBtn) {
+            zoomInBtn.disabled = this.previewZoom >= 5.99;
+            const aria = this.tr('editor.zoomInAria');
+            zoomInBtn.setAttribute('aria-label', aria);
+            zoomInBtn.title = aria;
+        }
+    }
+    setPreviewZoom(nextZoom, anchorClientX, anchorClientY) {
+        const clampedZoom = Math.max(1, Math.min(6, Math.round(nextZoom * 1000) / 1000));
+        const oldZoom = this.previewZoom;
+        if (clampedZoom <= 1.001) {
+            this.previewZoom = 1;
+            this.previewPanX = 0;
+            this.previewPanY = 0;
+            this.applyPreviewTransform();
+            return;
+        }
+        if (clampedZoom > 1.15) {
+            this.upgradePreviewToHighRes();
+        }
+        const stage = this.q('#photo-stage');
+        if (stage && typeof anchorClientX === 'number' && typeof anchorClientY === 'number') {
+            const rect = stage.getBoundingClientRect();
+            const dx = anchorClientX - (rect.left + rect.width / 2);
+            const dy = anchorClientY - (rect.top + rect.height / 2);
+            const ratio = clampedZoom / oldZoom;
+            this.previewPanX = dx - (dx - this.previewPanX) * ratio;
+            this.previewPanY = dy - (dy - this.previewPanY) * ratio;
+        }
+        else {
+            const ratio = clampedZoom / oldZoom;
+            this.previewPanX *= ratio;
+            this.previewPanY *= ratio;
+        }
+        this.previewZoom = clampedZoom;
+        this.applyPreviewTransform();
+    }
+    resetPreviewZoom() {
+        this.setPreviewZoom(1);
+    }
+    cancelActiveDrawPreview() {
+        const overlay = this.q('#face-overlay');
+        if (overlay && this.drawPointerId !== null && overlay.hasPointerCapture?.(this.drawPointerId)) {
+            try {
+                overlay.releasePointerCapture(this.drawPointerId);
+            }
+            catch {
+                // ignore if pointer already released
+            }
+        }
+        this.drawStart = null;
+        this.drawPointerId = null;
+        if (this.drawPreviewEl) {
+            this.drawPreviewEl.remove();
+            this.drawPreviewEl = null;
+        }
+    }
+    bindPreviewZoomHandlers() {
+        const stage = this.q('#photo-stage');
+        const zoomControls = this.q('#zoom-controls');
+        if (!stage)
+            return;
+        if (zoomControls) {
+            zoomControls.addEventListener('pointerdown', (e) => e.stopPropagation());
+            zoomControls.addEventListener('dblclick', (e) => e.stopPropagation());
+        }
+        this.q('#zoom-in-btn')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this.setPreviewZoom(this.previewZoom * 1.4);
+        });
+        this.q('#zoom-out-btn')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this.setPreviewZoom(this.previewZoom / 1.4);
+        });
+        this.q('#zoom-reset-btn')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this.resetPreviewZoom();
+        });
+        stage.addEventListener('wheel', (e) => {
+            if (this.isVideo)
+                return;
+            e.preventDefault();
+            const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+            this.setPreviewZoom(this.previewZoom * factor, e.clientX, e.clientY);
+        }, { passive: false });
+        stage.addEventListener('dblclick', (e) => {
+            if (this.isVideo || this.drawingMode)
+                return;
+            const target = e.target;
+            if (target instanceof Element && target.closest('.face-box, .zoom-controls')) {
+                return;
+            }
+            e.preventDefault();
+            if (this.previewZoom > 1.05) {
+                this.resetPreviewZoom();
+            }
+            else {
+                this.setPreviewZoom(2.5, e.clientX, e.clientY);
+            }
+        });
+        // Capture click suppression after panning so releasing over a face box doesn't select it
+        stage.addEventListener('click', (e) => {
+            if (this.suppressNextClick) {
+                this.suppressNextClick = false;
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                e.stopPropagation();
+            }
+        }, true);
+        stage.addEventListener('pointerdown', (e) => {
+            if (this.isVideo)
+                return;
+            const target = e.target;
+            if (target instanceof Element && target.closest('.zoom-controls')) {
+                return;
+            }
+            this.suppressNextClick = false;
+            this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+            if (this.activePointers.size === 2) {
+                // Two-finger pinch-to-zoom + pan (works even in drawingMode)
+                this.cancelActiveDrawPreview();
+                this.panSession = null;
+                const pts = Array.from(this.activePointers.values());
+                const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+                const midX = (pts[0].x + pts[1].x) / 2;
+                const midY = (pts[0].y + pts[1].y) / 2;
+                this.pinchSession = {
+                    startDist: dist,
+                    startZoom: this.previewZoom,
+                    lastMidX: midX,
+                    lastMidY: midY,
+                };
+                stage.setPointerCapture?.(e.pointerId);
+                return;
+            }
+            const wantsPan =
+                this.previewZoom > 1.001 &&
+                (!this.drawingMode || e.button === 1 || e.altKey);
+            if (wantsPan && this.activePointers.size === 1) {
+                if (e.button === 1 || e.altKey) {
+                    e.preventDefault();
+                }
+                this.panSession = {
+                    pointerId: e.pointerId,
+                    startX: e.clientX,
+                    startY: e.clientY,
+                    originPanX: this.previewPanX,
+                    originPanY: this.previewPanY,
+                    moved: false,
+                };
+            }
+        }, true);
+        stage.addEventListener('pointermove', (e) => {
+            if (!this.activePointers.has(e.pointerId))
+                return;
+            this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+            if (this.pinchSession && this.activePointers.size >= 2) {
+                e.preventDefault();
+                const pts = Array.from(this.activePointers.values());
+                const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+                const midX = (pts[0].x + pts[1].x) / 2;
+                const midY = (pts[0].y + pts[1].y) / 2;
+                this.previewPanX += midX - this.pinchSession.lastMidX;
+                this.previewPanY += midY - this.pinchSession.lastMidY;
+                this.pinchSession.lastMidX = midX;
+                this.pinchSession.lastMidY = midY;
+                const nextZoom = this.pinchSession.startZoom * (dist / this.pinchSession.startDist);
+                this.setPreviewZoom(nextZoom, midX, midY);
+                return;
+            }
+            if (this.panSession && this.panSession.pointerId === e.pointerId) {
+                const dx = e.clientX - this.panSession.startX;
+                const dy = e.clientY - this.panSession.startY;
+                if (!this.panSession.moved && Math.hypot(dx, dy) > 4) {
+                    this.panSession.moved = true;
+                    this.suppressNextClick = true;
+                    stage.setPointerCapture?.(e.pointerId);
+                }
+                if (this.panSession.moved) {
+                    e.preventDefault();
+                    this.previewPanX = this.panSession.originPanX + dx;
+                    this.previewPanY = this.panSession.originPanY + dy;
+                    this.applyPreviewTransform();
+                }
+            }
+        });
+        const endPointer = (e) => {
+            this.activePointers.delete(e.pointerId);
+            if (this.activePointers.size < 2) {
+                this.pinchSession = null;
+            }
+            if (this.panSession && this.panSession.pointerId === e.pointerId) {
+                this.panSession = null;
+                this.applyPreviewTransform();
+            }
+        };
+        stage.addEventListener('pointerup', endPointer, true);
+        stage.addEventListener('pointercancel', endPointer, true);
+    }
     bindFaceDrawHandlers() {
         const overlay = this.q('#face-overlay');
         const getRelativePoint = (e) => {
@@ -1919,12 +2313,16 @@ export default class PiGallery2XMPEditorElement {
         overlay.addEventListener('pointerdown', (e) => {
             if (!this.drawingMode)
                 return;
+            // Let middle-click, Alt+drag, or multi-touch pinch pan instead of drawing
+            if (e.button === 1 || e.altKey || this.activePointers.size >= 2)
+                return;
             const pt = getRelativePoint(e);
             if (!pt)
                 return;
             e.preventDefault();
             overlay.setPointerCapture?.(e.pointerId);
             this.drawStart = pt;
+            this.drawPointerId = e.pointerId;
             if (!this.drawPreviewEl) {
                 this.drawPreviewEl = el('div', 'face-draw-rect');
                 overlay.appendChild(this.drawPreviewEl);
@@ -1937,6 +2335,10 @@ export default class PiGallery2XMPEditorElement {
         overlay.addEventListener('pointermove', (e) => {
             if (!this.drawingMode || !this.drawStart || !this.drawPreviewEl)
                 return;
+            if (this.activePointers.size >= 2 || this.pinchSession) {
+                this.cancelActiveDrawPreview();
+                return;
+            }
             const pt = getRelativePoint(e);
             if (!pt)
                 return;
@@ -1954,18 +2356,15 @@ export default class PiGallery2XMPEditorElement {
                 return;
             const pt = getRelativePoint(e);
             const start = this.drawStart;
-            this.drawStart = null;
-            if (this.drawPreviewEl) {
-                this.drawPreviewEl.remove();
-                this.drawPreviewEl = null;
-            }
+            this.cancelActiveDrawPreview();
             if (!pt)
                 return;
             const left = Math.min(start.x, pt.x);
             const top = Math.min(start.y, pt.y);
             const w = Math.abs(pt.x - start.x);
             const h = Math.abs(pt.y - start.y);
-            if (w < 0.025 || h < 0.025)
+            const minSide = Math.max(0.008, 0.025 / Math.max(1, this.previewZoom));
+            if (w < minSide || h < minSide)
                 return;
             this.drawingMode = false;
             this.draftNewBox = {
@@ -1977,6 +2376,7 @@ export default class PiGallery2XMPEditorElement {
             this.selectedFaceKey = 'draft';
             this.faceNameQuery = '';
             this.faceHighlightIdx = -1;
+            this.applyPreviewTransform();
             this.renderFaces();
             const input = this.q('#face-name-input');
             input.value = '';
@@ -1984,11 +2384,7 @@ export default class PiGallery2XMPEditorElement {
         };
         overlay.addEventListener('pointerup', finishDraw);
         overlay.addEventListener('pointercancel', () => {
-            this.drawStart = null;
-            if (this.drawPreviewEl) {
-                this.drawPreviewEl.remove();
-                this.drawPreviewEl = null;
-            }
+            this.cancelActiveDrawPreview();
         });
     }
     selectFace(key) {
@@ -2005,6 +2401,7 @@ export default class PiGallery2XMPEditorElement {
                 ? selected.item.suggestedName || ''
                 : '';
         this.faceNameQuery = initialName;
+        this.applyPreviewTransform();
         this.renderFaces();
         const input = this.q('#face-name-input');
         if (input && !this.q('#face-editor-card').hidden) {
@@ -2196,12 +2593,19 @@ export default class PiGallery2XMPEditorElement {
         const q = this.query.trim().toLowerCase();
         if (!q)
             return [];
+        const assignedLeaves = new Set(
+            this.tags
+                .filter((t) => t.includes(this.delimiter))
+                .map((t) => getLeaf(t, this.delimiter).toLowerCase())
+        );
         const prefixMatches = [];
         const otherMatches = [];
         for (const tag of this.taxonomy.allTags) {
             if (this.hasTag(this.tags, tag))
                 continue;
             const lower = tag.toLowerCase();
+            if (!tag.includes(this.delimiter) && assignedLeaves.has(lower))
+                continue;
             const leafLower = getLeaf(tag, this.delimiter).toLowerCase();
             if (lower.startsWith(q) || leafLower.startsWith(q)) {
                 prefixMatches.push(tag);
@@ -2288,7 +2692,19 @@ export default class PiGallery2XMPEditorElement {
                     if (!this.media.metadata) {
                         this.media.metadata = {};
                     }
-                    this.media.metadata.keywords = [...this.tags];
+                    const flatKeywords = [];
+                    const seenFlat = new Set();
+                    for (const t of this.tags) {
+                        const leaf = getLeaf(t, this.delimiter).replace(/,/g, ' ').trim();
+                        if (!leaf)
+                            continue;
+                        const lower = leaf.toLowerCase();
+                        if (seenFlat.has(lower))
+                            continue;
+                        seenFlat.add(lower);
+                        flatKeywords.push(leaf);
+                    }
+                    this.media.metadata.keywords = flatKeywords;
                     this.media.metadata.rating = this.rating;
                     if (!this.isVideo && payload.faces) {
                         const dims = this.media.metadata.size;
@@ -2429,6 +2845,7 @@ export default class PiGallery2XMPEditorElement {
         this.renderAssignedPills();
         this.renderSuggestions();
         this.renderLastFive();
+        this.applyPreviewTransform();
         this.renderFaces();
         this.renderFooter();
     }
@@ -2831,7 +3248,6 @@ export default class PiGallery2XMPEditorElement {
         if (footerEl) {
             footerEl.classList.toggle('has-progress', isBusy);
         }
-        const versionEl = this.q('#editor-version');
         if (statusEl) {
             statusEl.replaceChildren();
             statusEl.className = 'save-status';
@@ -2857,13 +3273,6 @@ export default class PiGallery2XMPEditorElement {
             }
             else {
                 statusEl.hidden = true;
-            }
-        }
-        if (versionEl) {
-            const showVersion = Boolean(this.extensionVersion) && (!statusEl || statusEl.hidden);
-            versionEl.hidden = !showVersion;
-            if (showVersion) {
-                versionEl.textContent = `v${this.extensionVersion}`;
             }
         }
         saveBtn.disabled = isBusy;
