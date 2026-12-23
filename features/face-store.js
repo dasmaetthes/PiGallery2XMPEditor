@@ -88,10 +88,10 @@ class FaceStore {
     this.db = null;
     this.stmts = null;
 
-    // JSON fallback state
+    // JSON fallback state (null-prototype maps prevent prototype key collisions)
     this.jsonState = {
-      scanned: {}, // relPath -> { mtimeMs, fileSize, scannedAt }
-      faces: {}, // relPath -> Array<FaceEntry>
+      scanned: Object.create(null), // relPath -> { mtimeMs, fileSize, scannedAt }
+      faces: Object.create(null), // relPath -> Array<FaceEntry>
     };
     this.jsonFlushTimer = null;
     this.jsonDirty = false;
@@ -232,8 +232,16 @@ class FaceStore {
       try {
         const raw = JSON.parse(fs.readFileSync(this.jsonPath, 'utf8'));
         if (raw && typeof raw === 'object') {
-          this.jsonState.scanned = raw.scanned && typeof raw.scanned === 'object' ? raw.scanned : {};
-          this.jsonState.faces = {};
+          const nextScanned = Object.create(null);
+          if (raw.scanned && typeof raw.scanned === 'object') {
+            for (const [relPath, meta] of Object.entries(raw.scanned)) {
+              if (meta && typeof meta === 'object') {
+                nextScanned[relPath] = meta;
+              }
+            }
+          }
+          this.jsonState.scanned = nextScanned;
+          this.jsonState.faces = Object.create(null);
           if (raw.faces && typeof raw.faces === 'object') {
             for (const [relPath, list] of Object.entries(raw.faces)) {
               if (!Array.isArray(list)) continue;
@@ -321,15 +329,18 @@ class FaceStore {
       }
       return true;
     }
-    const row = this.jsonState.scanned[relativePath];
+    const row = Object.prototype.hasOwnProperty.call(this.jsonState.scanned, relativePath)
+      ? this.jsonState.scanned[relativePath]
+      : null;
     if (!row) return false;
     if (requireFullScan) {
+      const existingFaces = Object.prototype.hasOwnProperty.call(this.jsonState.faces, relativePath)
+        ? this.jsonState.faces[relativePath]
+        : [];
       const hasFull =
         typeof row.fullScan === 'boolean'
           ? row.fullScan
-          : !(this.jsonState.faces[relativePath] || []).some(
-              (f) => f.status === 'confirmed'
-            );
+          : !existingFaces.some((f) => f.status === 'confirmed');
       if (!hasFull) return false;
     }
     if (mtimeMs !== undefined && fileSize !== undefined) {
@@ -382,7 +393,10 @@ class FaceStore {
         updatedAt: r.updated_at,
       }));
     }
-    return (this.jsonState.faces[relativePath] || []).map((f) => ({ ...f }));
+    const list = Object.prototype.hasOwnProperty.call(this.jsonState.faces, relativePath)
+      ? this.jsonState.faces[relativePath]
+      : [];
+    return list.map((f) => ({ ...f }));
   }
 
   saveFacesForPhoto(relativePath, entries) {
@@ -709,18 +723,25 @@ class FaceStore {
   }
 
   /**
-   * Match a 128D normalized face embedding against all learned person prototypes.
+   * Match a 128D normalized face embedding against learned person prototypes.
+   * When allowedLowerNames (Set<string>) is provided, only prototypes in that
+   * set are considered so non-Admin sessions never receive person names from
+   * hidden folders.
    * Returns { suggestedName, confidence, candidates: [{ name, confidence }] }.
    */
-  matchEmbedding(embedding, threshold = 0.4) {
+  matchEmbedding(embedding, threshold = 0.4, allowedLowerNames = null) {
     this.ensurePrototypes();
     const emb = embedding instanceof Float32Array ? embedding : normalizeEmbedding(embedding);
     if (!emb || this.prototypes.size === 0) {
       return { suggestedName: null, confidence: 0, candidates: [] };
     }
+    const filterByAllowed = allowedLowerNames instanceof Set;
 
     const candidates = [];
-    for (const proto of this.prototypes.values()) {
+    for (const [lowerName, proto] of this.prototypes.entries()) {
+      if (filterByAllowed && !allowedLowerNames.has(lowerName)) {
+        continue;
+      }
       const centroidSim = cosineDot(emb, proto.centroid);
       let bestEx = -1;
       for (const ex of proto.exemplars) {
@@ -817,7 +838,9 @@ class FaceStore {
         updatedAt: r.updated_at,
       };
     }
-    const list = this.jsonState.faces[relativePath] || [];
+    const list = Object.prototype.hasOwnProperty.call(this.jsonState.faces, relativePath)
+      ? this.jsonState.faces[relativePath]
+      : [];
     const found = list.find((f) => f.id === id);
     return found ? { ...found } : null;
   }

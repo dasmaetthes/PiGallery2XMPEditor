@@ -6,16 +6,37 @@ const path = require('path');
 const TRANSLATE_DIR = path.join(__dirname, '..', 'translate');
 
 function decodeXmlEntities(text) {
-  return String(text || '')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) =>
-      String.fromCodePoint(parseInt(hex, 16))
-    )
-    .replace(/&amp;/g, '&');
+  return String(text || '').replace(
+    /&(?:#x([0-9a-f]+)|#(\d+)|(lt|gt|quot|apos|amp));/gi,
+    (match, hex, dec, named) => {
+      if (hex !== undefined) {
+        const cp = parseInt(hex, 16);
+        return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff
+          ? String.fromCodePoint(cp)
+          : '';
+      }
+      if (dec !== undefined) {
+        const cp = parseInt(dec, 10);
+        return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff
+          ? String.fromCodePoint(cp)
+          : '';
+      }
+      switch (named.toLowerCase()) {
+        case 'lt':
+          return '<';
+        case 'gt':
+          return '>';
+        case 'quot':
+          return '"';
+        case 'apos':
+          return "'";
+        case 'amp':
+          return '&';
+        default:
+          return match;
+      }
+    }
+  );
 }
 
 function stripInnerXmlTags(raw) {
@@ -28,7 +49,7 @@ function stripInnerXmlTags(raw) {
  */
 function parseXliffFile(filePath) {
   const xml = fs.readFileSync(filePath, 'utf8');
-  const messages = {};
+  const messages = Object.create(null);
   const unitRe = /<trans-unit\b[^>]*\bid=["']([^"']+)["'][^>]*>([\s\S]*?)<\/trans-unit>/gi;
   let match;
   while ((match = unitRe.exec(xml)) !== null) {
@@ -54,7 +75,7 @@ let cachedCatalogs = null;
  */
 function loadCatalogs() {
   if (cachedCatalogs) return cachedCatalogs;
-  const catalogs = {};
+  const catalogs = Object.create(null);
   try {
     const entries = fs.readdirSync(TRANSLATE_DIR, { withFileTypes: true });
     for (const entry of entries) {
@@ -85,13 +106,16 @@ function clearI18nCache() {
  */
 function getMessagesForLocale(locale) {
   const catalogs = loadCatalogs();
-  const base = catalogs.en || {};
-  const raw = String(locale || 'en').trim().toLowerCase().replace(/_/g, '-');
+  const hasCatalog = (key) =>
+    Boolean(key && Object.prototype.hasOwnProperty.call(catalogs, key));
+  const base = hasCatalog('en') ? catalogs.en : {};
+  const cleaned = String(locale || 'en').trim().toLowerCase().replace(/_/g, '-');
+  const raw = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/.test(cleaned) ? cleaned : 'en';
   const lang = raw.split('-')[0];
-  const langCatalog = lang && catalogs[lang] ? catalogs[lang] : {};
-  const exactCatalog = raw && catalogs[raw] ? catalogs[raw] : {};
+  const langCatalog = hasCatalog(lang) ? catalogs[lang] : {};
+  const exactCatalog = hasCatalog(raw) ? catalogs[raw] : {};
   return {
-    locale: catalogs[raw] ? raw : catalogs[lang] ? lang : 'en',
+    locale: hasCatalog(raw) ? raw : hasCatalog(lang) ? lang : 'en',
     availableLocales: Object.keys(catalogs).sort(),
     messages: {
       ...base,
@@ -109,7 +133,11 @@ function getLocalizedMap(unitId, fallbackText) {
   const catalogs = loadCatalogs();
   const out = {};
   for (const [loc, msgs] of Object.entries(catalogs)) {
-    if (typeof msgs[unitId] === 'string' && msgs[unitId].trim() !== '') {
+    if (
+      Object.prototype.hasOwnProperty.call(msgs, unitId) &&
+      typeof msgs[unitId] === 'string' &&
+      msgs[unitId].trim() !== ''
+    ) {
       out[loc] = msgs[unitId];
     }
   }

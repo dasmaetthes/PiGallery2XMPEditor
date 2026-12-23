@@ -19,6 +19,7 @@ const {
   extractMediaKeywords,
   extractMediaRating,
   getMediaDimensions,
+  getSessionCacheKey,
   isTaxonomyCacheComplete,
   rememberHierarchicalTags,
   syncMediaMetadataToDb,
@@ -73,17 +74,47 @@ const FACE_REVIEW_ICON_SVG = {
   viewBox: '0 0 24 24',
 };
 
-let recentTagsHistory = [];
+const STAR_DIGIT_PATHS = {
+  1: 'M3.1 8.4 L5.7 6.0 L5.7 18.0 M3.1 18.0 L8.3 18.0',
+  2: 'M2.2 8.4 C2.5 6.6 3.8 6.0 5.3 6.0 C7.1 6.0 8.2 7.1 8.2 8.6 C8.2 10.6 5.9 12.6 2.2 18.0 L8.4 18.0',
+  3: 'M2.3 7.3 C3.0 6.3 4.1 6.0 5.3 6.0 C7.0 6.0 8.1 7.0 8.1 8.5 C8.1 10.1 7.0 11.3 4.9 11.5 C7.2 11.7 8.4 13.1 8.4 14.9 C8.4 16.8 7.0 18.0 5.1 18.0 C3.7 18.0 2.6 17.4 2.0 16.4',
+  4: 'M7.1 18.0 L7.1 6.0 L1.9 14.0 L8.7 14.0',
+  5: 'M8.0 6.0 L2.8 6.0 L2.4 11.2 C3.1 10.7 4.0 10.4 5.1 10.4 C7.1 10.4 8.4 11.8 8.4 14.2 C8.4 16.7 7.0 18.0 4.9 18.0 C3.6 18.0 2.6 17.4 2.0 16.5',
+};
 
-function recordRecentTags(tags, delimiter) {
+const STAR_OVERLAY_STAR_PATH =
+  'M17.2,6.3 L18.8,10.3 L23.0,10.5 L19.7,13.2 L20.8,17.3 L17.2,15.1 L13.6,17.3 L14.7,13.2 L11.4,10.5 L15.6,10.3 Z';
+
+function buildStarOverlaySvg(rating) {
+  const digitPath = STAR_DIGIT_PATHS[rating];
+  return {
+    viewBox: '0 0 24 24',
+    items: `<path fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" d="${digitPath}"/><path fill="#fbbf24" d="${STAR_OVERLAY_STAR_PATH}"/>`,
+  };
+}
+
+const RECENT_TAGS_MAX_SESSIONS = 64;
+const recentTagsBySession = new Map();
+
+function getRecentTagsForSession(session, delimiter = '|') {
+  const key = getSessionCacheKey(session, delimiter);
+  return recentTagsBySession.get(key) || [];
+}
+
+function recordRecentTags(tags, delimiter, session = null) {
+  if (!Array.isArray(tags) || tags.length === 0) return;
+  const key = getSessionCacheKey(session, delimiter);
+  let history = recentTagsBySession.get(key) || [];
   for (const raw of tags) {
     const norm = normalizeHierarchicalTag(raw, delimiter);
     if (!norm) continue;
-    recentTagsHistory = [
-      norm,
-      ...recentTagsHistory.filter((t) => t !== norm),
-    ].slice(0, 5);
+    history = [norm, ...history.filter((t) => t !== norm)].slice(0, 5);
   }
+  if (!recentTagsBySession.has(key) && recentTagsBySession.size >= RECENT_TAGS_MAX_SESSIONS) {
+    const oldest = recentTagsBySession.keys().next().value;
+    if (oldest !== undefined) recentTagsBySession.delete(oldest);
+  }
+  recentTagsBySession.set(key, history);
 }
 
 function getRelativeMediaPath(media) {
@@ -447,7 +478,7 @@ async function collectGalleryTaxonomy(extension, session, query = {}) {
 
   const delim = '|';
 
-  const lastFive = [...recentTagsHistory];
+  const lastFive = [...getRecentTagsForSession(session, delim)];
   for (const [tag] of sorted) {
     if (lastFive.length >= 5) break;
     if (!lastFive.includes(tag)) lastFive.push(tag);
@@ -542,11 +573,11 @@ async function persistMetadataAndSyncDb({
       delim
     );
     if (faceTagsToAdd.length > 0) {
-      recordRecentTags(faceTagsToAdd, delim);
+      recordRecentTags(faceTagsToAdd, delim, session);
     }
   }
 
-  recordRecentTags(newlyAdded, delim);
+  recordRecentTags(newlyAdded, delim, session);
   const updated = await writePhotoSidecarXmp(
     extension.paths.ImageFolder,
     mediaPath,
@@ -560,7 +591,7 @@ async function persistMetadataAndSyncDb({
     dims
   );
 
-  rememberHierarchicalTags(updated.activeTags, delim);
+  rememberHierarchicalTags(updated.activeTags, delim, session);
 
   let dbSynced = false;
   if (config.immediateDbSync) {
@@ -611,10 +642,14 @@ const registerTagActions = (extension, options = {}) => {
   const faceEngine = options.faceEngine || null;
   const cfg = () => extension.config.getConfig();
   const minRole = resolveMinEditRole(cfg().minEditRole);
-  const enforceCurrentMinRole = (user) => {
-    if (!user || typeof user.role !== 'number') return;
+  const enforceCurrentMinRole = (user, session) => {
+    const resolvedUser = user || (session && session.user);
     const requiredRole = resolveMinEditRole(cfg().minEditRole);
-    if (user.role < requiredRole) {
+    if (
+      !resolvedUser ||
+      typeof resolvedUser.role !== 'number' ||
+      resolvedUser.role < requiredRole
+    ) {
       throw createExtensionError(
         403,
         'Insufficient permissions for XMP editing.'
@@ -675,7 +710,8 @@ const registerTagActions = (extension, options = {}) => {
     ['/xmp/photo/*mediaPath'],
     minRole,
     false,
-    async ({ media, session }) => {
+    async ({ media, session, user }) => {
+      enforceCurrentMinRole(user, session);
       if (!media || !media.name) {
         throw createExtensionError(400, 'Invalid media item.');
       }
@@ -695,7 +731,7 @@ const registerTagActions = (extension, options = {}) => {
         ),
         collectFolderTagsForSession(extension, session, media),
       ]);
-      rememberHierarchicalTags(resolved.activeTags, delim);
+      rememberHierarchicalTags(resolved.activeTags, delim, session);
 
       let faces = {
         enabled: false,
@@ -706,9 +742,9 @@ const registerTagActions = (extension, options = {}) => {
       };
       if (faceEngine) {
         if (isPhoto) {
-          faces = faceEngine.getPhotoFaces(media, resolved);
+          faces = await faceEngine.getPhotoFacesForSession(session, media, resolved);
         } else {
-          const videoFaces = faceEngine.getPhotoFaces(media, resolved);
+          const videoFaces = await faceEngine.getPhotoFacesForSession(session, media, resolved);
           if (videoFaces.regions.length > 0 || videoFaces.suggestions.length > 0) {
             faces = videoFaces;
           }
@@ -737,7 +773,8 @@ const registerTagActions = (extension, options = {}) => {
   extension.RESTApi.get.mediaRawResponse(
     ['/xmp/preview/*mediaPath'],
     minRole,
-    async ({ media, session, query, req, res }) => {
+    async ({ media, session, user, query, req, res }) => {
+      enforceCurrentMinRole(user, session);
       const mediaPath = getRelativeMediaPath(media);
       const rawMinSize =
         (query && query.minSize !== undefined ? query.minSize : undefined) ??
@@ -764,6 +801,9 @@ const registerTagActions = (extension, options = {}) => {
         // Omit minSize to hit the smallest thumbnail already cached by the gallery grid
         thumbPath = await extension.gallery.getThumbnail(session, mediaPath);
       }
+      if (!thumbPath || typeof thumbPath !== 'string') {
+        throw createExtensionError(404, 'Preview thumbnail is unavailable.');
+      }
       res.setHeader('Cache-Control', 'private, max-age=86400');
       res.sendFile(thumbPath);
     }
@@ -774,15 +814,18 @@ const registerTagActions = (extension, options = {}) => {
   extension.RESTApi.get.jsonResponse(
     ['/xmp/taxonomy'],
     minRole,
-    async ({ session, query }) =>
-      collectGalleryTaxonomy(extension, session, query)
+    async ({ session, user, query }) => {
+      enforceCurrentMinRole(user, session);
+      return collectGalleryTaxonomy(extension, session, query);
+    }
   );
 
   // Return resolved XLIFF 1.2 translation catalog (translate/messages.<locale>.xlf)
   extension.RESTApi.get.jsonResponse(
     ['/xmp/i18n'],
     minRole,
-    async ({ query }) => {
+    async ({ session, user, query }) => {
+      enforceCurrentMinRole(user, session);
       const requestedLocale =
         query && typeof query.locale === 'string' ? query.locale : 'en';
       return getMessagesForLocale(requestedLocale);
@@ -793,7 +836,8 @@ const registerTagActions = (extension, options = {}) => {
   extension.RESTApi.get.jsonResponse(
     ['/xmp/people'],
     minRole,
-    async ({ session, query }) => {
+    async ({ session, user, query }) => {
+      enforceCurrentMinRole(user, session);
       const q =
         query && typeof query.q === 'string'
           ? query.q.trim().slice(0, MAX_TAXONOMY_QUERY_LEN)
@@ -812,7 +856,8 @@ const registerTagActions = (extension, options = {}) => {
     ['/xmp/faces/*mediaPath'],
     minRole,
     false,
-    async ({ media }) => {
+    async ({ media, session, user }) => {
+      enforceCurrentMinRole(user, session);
       if (!media || !media.name) {
         throw createExtensionError(400, 'Invalid media item.');
       }
@@ -828,7 +873,7 @@ const registerTagActions = (extension, options = {}) => {
         getMediaDimensions(media)
       );
       const faces = faceEngine
-        ? faceEngine.getPhotoFaces(media, resolved)
+        ? await faceEngine.getPhotoFacesForSession(session, media, resolved)
         : {
             enabled: false,
             status: 'disabled',
@@ -848,7 +893,8 @@ const registerTagActions = (extension, options = {}) => {
     ['/xmp/faces-rescan/*mediaPath'],
     minRole,
     false,
-    async ({ media, body }) => {
+    async ({ media, session, user, body }) => {
+      enforceCurrentMinRole(user, session);
       if (!media || !media.name) {
         throw createExtensionError(400, 'Invalid media item.');
       }
@@ -878,10 +924,15 @@ const registerTagActions = (extension, options = {}) => {
           extractMediaRating(media),
           getMediaDimensions(media)
         );
-        const faces = await faceEngine.rescanPhoto(media, {
+        await faceEngine.rescanPhoto(media, {
           resolvedXmp: resolved,
           confirmedRegions,
         });
+        const faces = await faceEngine.getPhotoFacesForSession(
+          session,
+          media,
+          resolved
+        );
         return {
           rescanned: true,
           originalPath: mediaPath,
@@ -891,14 +942,14 @@ const registerTagActions = (extension, options = {}) => {
         if (err && err.isExtensionError) throw err;
         const msg = (err && err.message) || String(err);
         extension.Logger.warn(`Face rescan failed for "${mediaPath}": ${msg}`);
-        throw createExtensionError(500, msg || 'Face scan failed.');
+        throw createExtensionError(500, 'Face scan failed.');
       }
     }
   );
 
   // Save confirmed face regions (standard MWG-RS XMP) and/or dismiss suggestions
   const handleFacesWrite = async ({ media, repository, session, user, body }) => {
-    enforceCurrentMinRole(user || (session && session.user));
+    enforceCurrentMinRole(user, session);
     const obj = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
     const hasRegions =
       (Object.prototype.hasOwnProperty.call(obj, 'regions') && obj.regions !== undefined) ||
@@ -943,7 +994,7 @@ const registerTagActions = (extension, options = {}) => {
         );
       }
       const nextFaces = faceEngine
-        ? faceEngine.getPhotoFaces(media, resolved)
+        ? await faceEngine.getPhotoFacesForSession(session, media, resolved)
         : { enabled: false, status: 'disabled', problem: null, regions: [], suggestions: [] };
       return {
         saved: true,
@@ -966,7 +1017,7 @@ const registerTagActions = (extension, options = {}) => {
     });
 
     const nextFaces = faceEngine
-      ? faceEngine.getPhotoFaces(media, updated)
+      ? await faceEngine.getPhotoFacesForSession(session, media, updated)
       : {
           enabled: false,
           status: 'disabled',
@@ -998,7 +1049,7 @@ const registerTagActions = (extension, options = {}) => {
   );
 
   const handlePhotoWrite = async ({ media, repository, session, user, body, query }) => {
-    enforceCurrentMinRole(user || (session && session.user));
+    enforceCurrentMinRole(user, session);
     const parsed = parseSubmitPayload(body);
     if (
       !parsed.hasTags &&
@@ -1039,7 +1090,7 @@ const registerTagActions = (extension, options = {}) => {
         suggestions: [],
       };
       if (faceEngine) {
-        const nextFaces = faceEngine.getPhotoFaces(media, updated);
+        const nextFaces = await faceEngine.getPhotoFacesForSession(session, media, updated);
         if (isPhoto || nextFaces.regions.length > 0 || nextFaces.suggestions.length > 0) {
           facesPayload = nextFaces;
         }
@@ -1068,7 +1119,7 @@ const registerTagActions = (extension, options = {}) => {
       if (err && err.isExtensionError) throw err;
       const msg = (err && err.message) || String(err);
       extension.Logger.warn(`Photo metadata write failed: ${msg}`);
-      throw createExtensionError(500, msg || 'Failed to save photo metadata.');
+      throw createExtensionError(500, 'Failed to save photo metadata.');
     }
   };
 
@@ -1088,7 +1139,7 @@ const registerTagActions = (extension, options = {}) => {
 
   // Dedicated star-rating endpoint (0-5; 0 clears rating without modifying tags)
   const handleRatingWrite = async ({ media, repository, session, user, body }) => {
-    enforceCurrentMinRole(user || (session && session.user));
+    enforceCurrentMinRole(user, session);
     const obj = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
     const ratingInfo = parseOptionalRating(
       obj.rating,
@@ -1136,7 +1187,7 @@ const registerTagActions = (extension, options = {}) => {
     ['/xmp/batch'],
     minRole,
     async ({ session, user, body }) => {
-      enforceCurrentMinRole(user || (session && session.user));
+      enforceCurrentMinRole(user, session);
       const obj =
         body && typeof body === 'object' && !Array.isArray(body) ? body : {};
       if (!Array.isArray(obj.items) || obj.items.length === 0) {
@@ -1243,7 +1294,8 @@ const registerTagActions = (extension, options = {}) => {
   extension.RESTApi.get.jsonResponse(
     ['/xmp/faces-review'],
     minRole,
-    async ({ session, query }) => {
+    async ({ session, user, query }) => {
+      enforceCurrentMinRole(user, session);
       if (!faceEngine) {
         return {
           extensionVersion: EXTENSION_VERSION,
@@ -1282,7 +1334,7 @@ const registerTagActions = (extension, options = {}) => {
     ['/xmp/faces-review/decide'],
     minRole,
     async ({ session, user, body }) => {
-      enforceCurrentMinRole(user || (session && session.user));
+      enforceCurrentMinRole(user, session);
       if (!faceEngine) {
         throw createExtensionError(400, 'Face recognition engine is unavailable.');
       }
@@ -1306,12 +1358,8 @@ const registerTagActions = (extension, options = {}) => {
       }
 
       const uniquePaths = Array.from(byPath.keys());
-      // Projection-checked media lookup ensures users can only confirm/dismiss visible photos
-      const mediaList = await extension.gallery.getMediaList(session, uniquePaths);
-      const mediaByPath = new Map();
-      for (const media of mediaList) {
-        mediaByPath.set(getRelativeMediaPath(media), media);
-      }
+      // Projection-checked media lookup isolates missing/deleted photos instead of failing the whole batch
+      const mediaByPath = await faceEngine.getVisibleMediaMap(session, uniquePaths);
 
       const repository = extension.gallery.getMediaRepository(session);
       const config = cfg();
@@ -1462,6 +1510,15 @@ const registerTagActions = (extension, options = {}) => {
     return 'always';
   };
 
+  const resolveTileStarOverlayMode = () => {
+    const config = cfg();
+    const mode = config && config.tileStarOverlayMode;
+    if (mode === 'never' || mode === 'hover' || mode === 'always') {
+      return mode;
+    }
+    return 'always';
+  };
+
   const placements = {
     lightbox: {},
   };
@@ -1480,7 +1537,8 @@ const registerTagActions = (extension, options = {}) => {
   const editorActionConfig = {
     element: popupEditorElement,
     invalidateDirectory: false,
-    handler: async ({ media, data, repository, session }) => {
+    handler: async ({ media, data, repository, session, user }) => {
+      enforceCurrentMinRole(user, session);
       if (data && data._alreadySaved === true) {
         return;
       }
@@ -1506,17 +1564,59 @@ const registerTagActions = (extension, options = {}) => {
       cfg().reloadGalleryAfterSave === false ? 'none' : 'reloadContent',
   });
 
-  extension.ui.addAction({
-    id: 'PiGallery2XMPEditor',
-    label: 'Edit metadata',
-    svgIcon: TAG_ICON_SVG,
-    target: 'media',
-    placements,
-    when: {
-      minRole,
-    },
-    action: editorActionConfig,
-  });
+  const registerEditorAction = () => {
+    extension.ui.addAction({
+      id: 'PiGallery2XMPEditor',
+      label: 'Edit metadata',
+      svgIcon: TAG_ICON_SVG,
+      target: 'media',
+      placements,
+      when: {
+        minRole,
+      },
+      action: editorActionConfig,
+    });
+  };
+
+  const registerStarBadges = () => {
+    if (resolveTileStarOverlayMode() === 'never') {
+      return;
+    }
+    const starPlacements = {};
+    Object.defineProperty(starPlacements, 'mediaTile', {
+      enumerable: true,
+      configurable: true,
+      get: () => {
+        const mode = resolveTileStarOverlayMode();
+        if (mode === 'never') return undefined;
+        return { show: mode === 'hover' ? 'hover' : 'always' };
+      },
+    });
+    for (const rating of [1, 2, 3, 4, 5]) {
+      extension.ui.addAction({
+        id: `star-rating-${rating}`,
+        label: `${rating} ★`,
+        svgIcon: buildStarOverlaySvg(rating),
+        target: 'media',
+        placements: starPlacements,
+        when: {
+          metadata: [{ field: 'rating', comparator: '==', value: rating }],
+        },
+      });
+    }
+  };
+
+  // Register any 'always' tile item before 'hover' items so visible badges sit flush at the tile corner.
+  if (
+    resolveTileStarOverlayMode() === 'always' &&
+    resolveTileButtonMode() !== 'always'
+  ) {
+    registerStarBadges();
+    registerEditorAction();
+  } else {
+    registerEditorAction();
+    registerStarBadges();
+  }
 
   if (
     extension.ui &&

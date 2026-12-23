@@ -549,9 +549,10 @@ if (require.main === module) {
       320,
       1600
     );
+    const MAX_INPUT_PIXELS = 268402689; // ~268 MP ceiling: allows high-res panoramas while blocking decompression bombs
     const { data, info } = await sharp(imagePath, {
       failOn: 'none',
-      limitInputPixels: false,
+      limitInputPixels: MAX_INPUT_PIXELS,
     })
       .rotate()
       .resize({
@@ -735,27 +736,36 @@ if (require.main === module) {
     return { results };
   }
 
+  const safeSend = (payload) => {
+    if (!process.connected || typeof process.send !== 'function') return;
+    try {
+      process.send(payload);
+    } catch {
+      // Parent process already disconnected or terminated
+    }
+  };
+
   process.on('message', async (msg) => {
     if (!msg || typeof msg !== 'object') return;
     const { id, type } = msg;
     try {
       if (type === 'init') {
         await initRuntime(msg);
-        process.send({ id, ok: true, result: { ready: true } });
+        safeSend({ id, ok: true, result: { ready: true } });
       } else if (type === 'analyse') {
         const result = await handleAnalyse(msg);
-        process.send({ id, ok: true, result });
+        safeSend({ id, ok: true, result });
       } else if (type === 'embedBoxes') {
         const result = await handleEmbedBoxes(msg);
-        process.send({ id, ok: true, result });
+        safeSend({ id, ok: true, result });
       } else if (type === 'shutdown') {
-        process.send({ id, ok: true, result: { bye: true } });
+        safeSend({ id, ok: true, result: { bye: true } });
         process.exit(0);
       } else {
         throw new Error(`Unknown worker message type: ${type}`);
       }
     } catch (err) {
-      process.send({
+      safeSend({
         id,
         ok: false,
         error: (err && err.message) || String(err),

@@ -102,23 +102,37 @@ function escapeRegExp(str) {
 
 function unescapeXml(value) {
   return String(value || '')
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
-      const cp = parseInt(hex, 16);
-      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff
-        ? String.fromCodePoint(cp)
-        : '';
-    })
-    .replace(/&#(\d+);/g, (_, dec) => {
-      const cp = parseInt(dec, 10);
-      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff
-        ? String.fromCodePoint(cp)
-        : '';
-    })
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&')
+    .replace(
+      /&(?:#x([0-9a-f]+)|#(\d+)|(lt|gt|quot|apos|amp));/gi,
+      (match, hex, dec, named) => {
+        if (hex !== undefined) {
+          const cp = parseInt(hex, 16);
+          return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff
+            ? String.fromCodePoint(cp)
+            : '';
+        }
+        if (dec !== undefined) {
+          const cp = parseInt(dec, 10);
+          return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff
+            ? String.fromCodePoint(cp)
+            : '';
+        }
+        switch (named.toLowerCase()) {
+          case 'lt':
+            return '<';
+          case 'gt':
+            return '>';
+          case 'quot':
+            return '"';
+          case 'apos':
+            return "'";
+          case 'amp':
+            return '&';
+          default:
+            return match;
+        }
+      }
+    )
     .trim();
 }
 
@@ -237,6 +251,10 @@ function parseAcdseeCategoriesTree(rawCategoriesXml, delimiter) {
       }
     } else if (m[2] !== undefined) {
       const attrs = m[2] || '';
+      if (/\/\s*$/.test(attrs)) {
+        // Self-closing <Category .../> has no body and must not remain open on the stack
+        continue;
+      }
       const assignedMatch = attrs.match(/Assigned\s*=\s*["']([^"']*)["']/i);
       const assigned = assignedMatch
         ? assignedMatch[1] === '1' || assignedMatch[1].toLowerCase() === 'true'
@@ -343,6 +361,9 @@ async function readExact(handle, buffer, length, position) {
 const FAST_HEAD_BYTES = 128 * 1024;
 const FALLBACK_TAIL_BYTES = 64 * 1024;
 
+const MAX_EXTENDED_XMP_GUIDS = 4;
+const MAX_EXTENDED_XMP_TOTAL_BYTES = 16 * 1024 * 1024;
+
 function parseJpegApp1Payload(payload, packets, extendedByGuid) {
   if (
     payload.length >= JPEG_XMP_HEADER.length &&
@@ -373,11 +394,23 @@ function parseJpegApp1Payload(payload, packets, extendedByGuid) {
     ) {
       let entry = extendedByGuid.get(guid);
       if (!entry) {
+        if (extendedByGuid.size >= MAX_EXTENDED_XMP_GUIDS) {
+          return;
+        }
+        let allocatedBytes = 0;
+        for (const existing of extendedByGuid.values()) {
+          allocatedBytes += existing.buf.length;
+        }
+        if (allocatedBytes + fullLen > MAX_EXTENDED_XMP_TOTAL_BYTES) {
+          return;
+        }
         entry = { buf: Buffer.alloc(fullLen), received: 0 };
         extendedByGuid.set(guid, entry);
       }
-      payload.copy(entry.buf, offset, chunkStart, payload.length);
-      entry.received += chunkLen;
+      if (offset + chunkLen <= entry.buf.length) {
+        payload.copy(entry.buf, offset, chunkStart, payload.length);
+        entry.received += chunkLen;
+      }
     }
   }
 }

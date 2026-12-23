@@ -23,22 +23,47 @@ const taxonomyBgTimers = new Set();
 let taxonomyGeneration = 0;
 
 const KNOWN_HIERARCHIES_MAX = 5000;
-const knownHierarchiesByLeaf = new Map();
+const knownHierarchiesBySession = new Map();
 
-function rememberHierarchicalTags(tags, delimiter = '|') {
+function getSessionCacheKey(session, delimiter) {
+  const proj =
+    session && typeof session.projectionKey === 'string'
+      ? session.projectionKey
+      : session && session.user && session.user.id !== undefined
+      ? `user:${session.user.id}:${session.user.role}`
+      : 'default';
+  return `${proj}::${delimiter}`;
+}
+
+function getSessionHierarchyMap(session, delimiter, createIfMissing) {
+  const key = getSessionCacheKey(session, delimiter);
+  let map = knownHierarchiesBySession.get(key);
+  if (!map && createIfMissing) {
+    if (knownHierarchiesBySession.size >= TAXONOMY_CACHE_MAX_SESSIONS) {
+      const oldest = knownHierarchiesBySession.keys().next().value;
+      if (oldest !== undefined) knownHierarchiesBySession.delete(oldest);
+    }
+    map = new Map();
+    knownHierarchiesBySession.set(key, map);
+  }
+  return map || null;
+}
+
+function rememberHierarchicalTags(tags, delimiter = '|', session = null) {
+  const map = getSessionHierarchyMap(session, delimiter, true);
   for (const raw of Array.isArray(tags) ? tags : []) {
     const norm = normalizeHierarchicalTag(raw, delimiter);
     if (!norm || !norm.includes(delimiter)) continue;
     const leafLower = getTagLeaf(norm, delimiter).toLowerCase();
     if (!leafLower) continue;
-    let paths = knownHierarchiesByLeaf.get(leafLower);
+    let paths = map.get(leafLower);
     if (!paths) {
-      if (knownHierarchiesByLeaf.size >= KNOWN_HIERARCHIES_MAX) {
-        const oldest = knownHierarchiesByLeaf.keys().next().value;
-        if (oldest !== undefined) knownHierarchiesByLeaf.delete(oldest);
+      if (map.size >= KNOWN_HIERARCHIES_MAX) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
       }
       paths = new Map();
-      knownHierarchiesByLeaf.set(leafLower, paths);
+      map.set(leafLower, paths);
     }
     const pathLower = norm.toLowerCase();
     if (!paths.has(pathLower)) {
@@ -47,13 +72,14 @@ function rememberHierarchicalTags(tags, delimiter = '|') {
   }
 }
 
-function expandCountsWithKnownHierarchies(counts, delimiter = '|') {
+function expandCountsWithKnownHierarchies(counts, delimiter = '|', session = null) {
+  const map = getSessionHierarchyMap(session, delimiter, false);
   const expanded = new Map();
   for (const [tag, count] of counts.entries()) {
     const norm = normalizeHierarchicalTag(tag, delimiter);
     if (!norm) continue;
-    if (!norm.includes(delimiter)) {
-      const known = knownHierarchiesByLeaf.get(norm.toLowerCase());
+    if (!norm.includes(delimiter) && map) {
+      const known = map.get(norm.toLowerCase());
       if (known && known.size > 0) {
         for (const hPath of known.values()) {
           expanded.set(hPath, (expanded.get(hPath) || 0) + count);
@@ -66,16 +92,6 @@ function expandCountsWithKnownHierarchies(counts, delimiter = '|') {
   return expanded;
 }
 
-function getSessionCacheKey(session, delimiter) {
-  const proj =
-    session && typeof session.projectionKey === 'string'
-      ? session.projectionKey
-      : session && session.user && session.user.id !== undefined
-      ? `user:${session.user.id}:${session.user.role}`
-      : 'default';
-  return `${proj}::${delimiter}`;
-}
-
 function clearTaxonomyCache() {
   taxonomyGeneration += 1;
   for (const timer of taxonomyBgTimers) {
@@ -84,6 +100,7 @@ function clearTaxonomyCache() {
   taxonomyBgTimers.clear();
   taxonomyCache.clear();
   taxonomyInFlight.clear();
+  knownHierarchiesBySession.clear();
 }
 
 function updateTaxonomyCacheOnSave(
@@ -278,15 +295,18 @@ async function collectFolderTagsForSession(extension, session, media) {
     const dir = await extension.gallery.getDirectory(session, dirPath);
     if (!dir || !Array.isArray(dir.media)) return [];
 
+    const sessionHierarchies = getSessionHierarchyMap(session, delim, false);
     const seen = new Map();
     for (const item of dir.media) {
       for (const tag of extractMediaKeywords(item, delim)) {
         if (tag.includes(delim)) {
-          rememberHierarchicalTags([tag], delim);
+          rememberHierarchicalTags([tag], delim, session);
           const lower = tag.toLowerCase();
           if (!seen.has(lower)) seen.set(lower, tag);
         } else {
-          const known = knownHierarchiesByLeaf.get(tag.toLowerCase());
+          const known = sessionHierarchies
+            ? sessionHierarchies.get(tag.toLowerCase())
+            : null;
           if (known && known.size > 0) {
             for (const hPath of known.values()) {
               const lower = hPath.toLowerCase();
@@ -374,12 +394,12 @@ async function collectGalleryTaxonomyForSession(extension, session) {
 
   const cached = taxonomyCache.get(cacheKey);
   if (cached && now - cached.updatedAt < TAXONOMY_CACHE_TTL_MS) {
-    return expandCountsWithKnownHierarchies(cached.counts, delim);
+    return expandCountsWithKnownHierarchies(cached.counts, delim, session);
   }
 
   if (taxonomyInFlight.has(cacheKey)) {
     const shared = await taxonomyInFlight.get(cacheKey);
-    return expandCountsWithKnownHierarchies(shared, delim);
+    return expandCountsWithKnownHierarchies(shared, delim, session);
   }
 
   const gen = taxonomyGeneration;
@@ -448,7 +468,7 @@ async function collectGalleryTaxonomyForSession(extension, session) {
   taxonomyInFlight.set(cacheKey, loadPromise);
   try {
     const result = await loadPromise;
-    return expandCountsWithKnownHierarchies(result, delim);
+    return expandCountsWithKnownHierarchies(result, delim, session);
   } finally {
     taxonomyInFlight.delete(cacheKey);
   }
@@ -474,4 +494,5 @@ module.exports = {
   updateTaxonomyCacheOnSave,
   clearTaxonomyCache,
   rememberHierarchicalTags,
+  getSessionCacheKey,
 };

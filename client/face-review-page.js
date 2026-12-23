@@ -42,6 +42,8 @@ const DEFAULT_MESSAGES = {
     'faceReview.singlesCount.other': '{count} unassigned faces',
     'faceReview.backBtn': '← Overview',
     'faceReview.confirmAllPerson': 'Confirm all {count} as "{name}"',
+    'faceReview.confirmSelectedPerson': 'Confirm selected ({count}) as "{name}"',
+    'faceReview.rejectSelectedPerson': 'Reject selected ({count})',
     'faceReview.confirmOne': '✓ Confirm',
     'faceReview.otherPerson': 'Other person',
     'faceReview.dismissOne': 'Dismiss',
@@ -1213,9 +1215,14 @@ export default class FaceReviewPage {
             this.data = res;
             // If current person/cluster is now empty, return cleanly to overview
             if (this.view.mode === 'person') {
-                const exists = (res.people || []).some((p) => p.name.toLowerCase() === this.view.name.toLowerCase());
-                if (!exists)
+                const personGroup = (res.people || []).find((p) => p.name.toLowerCase() === this.view.name.toLowerCase());
+                if (!personGroup) {
                     this.view = { mode: 'overview' };
+                }
+                else {
+                    this.selectedIds = new Set(personGroup.items.map((i) => i.id));
+                    this.lastSelectedId = null;
+                }
             }
             else if (this.view.mode === 'cluster') {
                 const cluster = (res.unknownClusters || []).find((c) => c.clusterId === this.view.clusterId);
@@ -1255,9 +1262,9 @@ export default class FaceReviewPage {
             return;
         this.busy = true;
         this.render();
+        let totalConfirmed = 0;
+        let totalDismissed = 0;
         try {
-            let totalConfirmed = 0;
-            let totalDismissed = 0;
             const CHUNK_SIZE = 100;
             for (let i = 0; i < decisions.length; i += CHUNK_SIZE) {
                 const chunk = decisions.slice(i, i + CHUNK_SIZE);
@@ -1289,7 +1296,14 @@ export default class FaceReviewPage {
             if (!this.destroyed) {
                 this.busy = false;
                 this.ctx.toast.error(err?.message || this.tr('faceReview.toastError'));
-                this.render();
+                if (totalConfirmed > 0 || totalDismissed > 0) {
+                    this.selectedIds.clear();
+                    this.lastSelectedId = null;
+                    await this.loadReviewData();
+                }
+                else {
+                    this.render();
+                }
             }
         }
     }
@@ -1518,6 +1532,8 @@ export default class FaceReviewPage {
                 card.addEventListener('click', () => {
                     this.view = { mode: 'person', name: p.name };
                     this.reassignOpenIds.clear();
+                    this.selectedIds = new Set(p.items.map((i) => i.id));
+                    this.lastSelectedId = null;
                     this.render();
                 });
                 grid.appendChild(card);
@@ -1858,15 +1874,33 @@ export default class FaceReviewPage {
         );
         bar.appendChild(left);
 
-        const confirmAllBtn = el(
+        const initialCount = group.items.filter((i) => this.selectedIds.has(i.id)).length;
+        const barActions = el('div', 'header-actions');
+        const selectAllBtn = el('button', 'btn btn-sm', this.tr('faceReview.batchSelectAll', { count: group.items.length }));
+        selectAllBtn.type = 'button';
+        selectAllBtn.disabled = this.busy || initialCount === group.items.length;
+        const clearBtn = el('button', 'btn btn-sm', this.tr('faceReview.batchClearSelection'));
+        clearBtn.type = 'button';
+        clearBtn.disabled = this.busy || initialCount === 0;
+        barActions.appendChild(selectAllBtn);
+        barActions.appendChild(clearBtn);
+        bar.appendChild(barActions);
+        container.appendChild(bar);
+
+        // Sticky batch confirm / reject bar for selected faces of this suggested person
+        const actionBar = el('div', 'cluster-assign-bar');
+        const confirmSelBtn = el(
             'button',
             'btn btn-primary',
-            this.tr('faceReview.confirmAllPerson', { count: group.items.length, name: group.name })
+            this.tr('faceReview.confirmSelectedPerson', { count: initialCount, name: group.name })
         );
-        confirmAllBtn.type = 'button';
-        confirmAllBtn.disabled = this.busy;
-        confirmAllBtn.addEventListener('click', () => {
-            const batch = group.items.map((item) => ({
+        confirmSelBtn.type = 'button';
+        confirmSelBtn.disabled = this.busy || initialCount === 0;
+        confirmSelBtn.addEventListener('click', () => {
+            const picked = group.items.filter((item) => this.selectedIds.has(item.id));
+            if (picked.length === 0)
+                return;
+            const batch = picked.map((item) => ({
                 id: item.id,
                 relativePath: item.relativePath,
                 action: 'confirm',
@@ -1874,16 +1908,71 @@ export default class FaceReviewPage {
             }));
             void this.submitDecisions(batch, group.name);
         });
-        bar.appendChild(confirmAllBtn);
-        container.appendChild(bar);
+
+        const rejectSelBtn = el(
+            'button',
+            'btn btn-danger-outline',
+            this.tr('faceReview.rejectSelectedPerson', { count: initialCount })
+        );
+        rejectSelBtn.type = 'button';
+        rejectSelBtn.disabled = this.busy || initialCount === 0;
+        rejectSelBtn.addEventListener('click', () => {
+            const picked = group.items.filter((item) => this.selectedIds.has(item.id));
+            if (picked.length === 0)
+                return;
+            const batch = picked.map((item) => ({
+                id: item.id,
+                relativePath: item.relativePath,
+                action: 'dismiss',
+            }));
+            void this.submitDecisions(batch);
+        });
+
+        actionBar.appendChild(confirmSelBtn);
+        actionBar.appendChild(rejectSelBtn);
+        container.appendChild(actionBar);
 
         const grid = el('div', 'review-grid');
+        const refreshBarCounts = () => {
+            const count = group.items.filter((i) => this.selectedIds.has(i.id)).length;
+            confirmSelBtn.textContent = this.tr('faceReview.confirmSelectedPerson', { count, name: group.name });
+            rejectSelBtn.textContent = this.tr('faceReview.rejectSelectedPerson', { count });
+            confirmSelBtn.disabled = this.busy || count === 0;
+            rejectSelBtn.disabled = this.busy || count === 0;
+            selectAllBtn.disabled = this.busy || count === group.items.length;
+            clearBtn.disabled = this.busy || count === 0;
+            for (const cardEl of grid.querySelectorAll('.face-card[data-face-id]')) {
+                const fid = cardEl.getAttribute('data-face-id');
+                const isSel = Boolean(fid && this.selectedIds.has(fid));
+                cardEl.classList.toggle('is-selected', isSel);
+                const cb = cardEl.querySelector('.select-check');
+                if (cb)
+                    cb.checked = isSel;
+            }
+        };
+
+        selectAllBtn.addEventListener('click', () => {
+            for (const item of group.items)
+                this.selectedIds.add(item.id);
+            refreshBarCounts();
+        });
+        clearBtn.addEventListener('click', () => {
+            this.selectedIds.clear();
+            this.lastSelectedId = null;
+            refreshBarCounts();
+        });
+
         for (const item of group.items) {
-            grid.appendChild(this.renderReviewCard(item, {
+            const card = this.renderReviewCard(item, {
                 suggestedName: group.name,
                 showConfidence: true,
-                selectable: false,
-            }));
+                selectable: true,
+                clickCardToSelect: true,
+                visibleItems: group.items,
+                onSelectionChange: refreshBarCounts,
+            });
+            card.setAttribute('data-face-id', item.id);
+            grid.appendChild(card);
         }
         container.appendChild(grid);
     }

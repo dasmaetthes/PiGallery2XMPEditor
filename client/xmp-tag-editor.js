@@ -839,6 +839,16 @@ const STYLES = `
   border-color: rgba(255, 193, 7, 0.55);
 }
 
+.stars.unsaved {
+  border-color: var(--bs-success, #198754);
+  box-shadow: 0 0 0 1px rgba(25, 135, 84, 0.25);
+  background: var(--pg-pill-new-bg);
+}
+
+.stars.unsaved:hover {
+  border-color: var(--bs-success, #198754);
+}
+
 .star-btn {
   background: transparent;
   border: none;
@@ -1817,6 +1827,14 @@ export default class PiGallery2XMPEditorElement {
         const hadUnsaved = !this.allowCloseWithoutConfirm && !this.saving && this.hasUnsavedChanges();
         this.destroyed = true;
         this.unbindModalCloseGuard();
+        if (this.boundWindowPointerEndHandler) {
+            window.removeEventListener('pointerup', this.boundWindowPointerEndHandler, true);
+            window.removeEventListener('pointercancel', this.boundWindowPointerEndHandler, true);
+            this.boundWindowPointerEndHandler = null;
+        }
+        this.activePointers.clear();
+        this.panSession = null;
+        this.pinchSession = null;
         this.themeObserver?.disconnect();
         this.themeObserver = null;
         if (this.sizedModalDialog && this.prevModalStyles) {
@@ -2287,6 +2305,8 @@ export default class PiGallery2XMPEditorElement {
             }
         });
         const endPointer = (e) => {
+            if (!this.activePointers.has(e.pointerId))
+                return;
             this.activePointers.delete(e.pointerId);
             if (this.activePointers.size < 2) {
                 this.pinchSession = null;
@@ -2298,6 +2318,9 @@ export default class PiGallery2XMPEditorElement {
         };
         stage.addEventListener('pointerup', endPointer, true);
         stage.addEventListener('pointercancel', endPointer, true);
+        this.boundWindowPointerEndHandler = endPointer;
+        window.addEventListener('pointerup', endPointer, true);
+        window.addEventListener('pointercancel', endPointer, true);
     }
     bindFaceDrawHandlers() {
         const overlay = this.q('#face-overlay');
@@ -2722,6 +2745,7 @@ export default class PiGallery2XMPEditorElement {
                         }
                     }
                 }
+                this.renderRating();
                 this.renderAssignedPills();
                 this.renderFaces();
                 const userKey = getUserCacheKey(this.ctx?.user);
@@ -2735,13 +2759,19 @@ export default class PiGallery2XMPEditorElement {
             }
             else {
                 await this.ui.submit(payload);
+                if (this.destroyed)
+                    return;
                 this.savedTags = [...this.tags];
                 this.savedRating = this.rating;
                 this.savedConfirmedFaces = this.confirmedFaces.map((f) => ({ ...f }));
                 this.dismissedFaceIds = [];
                 this.draftNewBox = null;
                 this.newlyAdded = [];
+                this.userEditedTags = false;
+                this.userEditedRating = false;
+                this.userEditedFaces = false;
                 this.allowCloseWithoutConfirm = true;
+                this.renderRating();
                 this.renderAssignedPills();
                 this.renderFaces();
                 const userKey = getUserCacheKey(this.ctx?.user);
@@ -2753,7 +2783,7 @@ export default class PiGallery2XMPEditorElement {
             }
         }
         catch (err) {
-            if (!this.destroyed && canDirectSave && this.savePhase === 'writing') {
+            if (!this.destroyed && this.savePhase === 'writing') {
                 const msg = err && err.message ? String(err.message) : this.tr('editor.saveError');
                 this.savePhase = 'error';
                 this.saveError = msg;
@@ -3069,6 +3099,7 @@ export default class PiGallery2XMPEditorElement {
         const wrap = starsWrap || this.q('#rating-row .stars');
         if (!wrap)
             return;
+        wrap.classList.toggle('unsaved', this.rating !== this.savedRating);
         const buttons = wrap.querySelectorAll('.star-btn');
         buttons.forEach((btn, idx) => {
             const n = idx + 1;
@@ -3085,7 +3116,7 @@ export default class PiGallery2XMPEditorElement {
     renderRating() {
         const row = this.q('#rating-row');
         row.replaceChildren();
-        const starsWrap = el('div', 'stars');
+        const starsWrap = el('div', this.rating !== this.savedRating ? 'stars unsaved' : 'stars');
         starsWrap.setAttribute('role', 'radiogroup');
         starsWrap.setAttribute('aria-label', this.tr('editor.ratingLabel'));
         starsWrap.addEventListener('mouseleave', () => {

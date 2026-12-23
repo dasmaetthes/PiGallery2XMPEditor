@@ -236,10 +236,61 @@ class FaceRecognitionEngine {
       this.extension &&
       this.extension.paths &&
       this.extension.paths.ImageFolder;
-    if (!imageFolder) return null;
-    const fullPath = path.resolve(imageFolder, relativePath);
-    if (fs.existsSync(fullPath)) return fullPath;
+    const fullPath = this.resolveConfinedImagePath(imageFolder, relativePath);
+    if (fullPath && fs.existsSync(fullPath)) return fullPath;
     return null;
+  }
+
+  resolveConfinedImagePath(imageFolder, relativePath) {
+    if (!imageFolder || !relativePath || typeof relativePath !== 'string') {
+      return null;
+    }
+    const cleaned = relativePath.replace(/\\/g, '/').trim();
+    if (!cleaned || /[\u0000-\u001f\u007f]/.test(cleaned)) {
+      return null;
+    }
+    const segments = cleaned.split('/').filter((s) => s.length > 0 && s !== '.');
+    if (segments.length === 0 || segments.some((s) => s === '..')) {
+      return null;
+    }
+    const root = path.resolve(imageFolder);
+    const resolved = path.resolve(root, ...segments);
+    if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+      return null;
+    }
+    return resolved;
+  }
+
+  isAdminSession(session) {
+    return Boolean(
+      session &&
+        session.user &&
+        typeof session.user.role === 'number' &&
+        session.user.role >= 4
+    );
+  }
+
+  async getAllowedPersonNamesForSession(session) {
+    if (this.isAdminSession(session)) {
+      return null;
+    }
+    const gallery = this.extension && this.extension.gallery;
+    if (!gallery || typeof gallery.getPersons !== 'function') {
+      return null;
+    }
+    const allowed = new Set();
+    try {
+      const dbPersons = await gallery.getPersons(session);
+      if (Array.isArray(dbPersons)) {
+        for (const p of dbPersons) {
+          const name = p && typeof p.name === 'string' ? p.name.trim() : '';
+          if (name) allowed.add(name.toLowerCase());
+        }
+      }
+    } catch {
+      // Fail closed for non-Admin sessions if person projection lookup fails
+    }
+    return allowed;
   }
 
   async getFileFingerprint(relativePath) {
@@ -247,9 +298,10 @@ class FaceRecognitionEngine {
       this.extension &&
       this.extension.paths &&
       this.extension.paths.ImageFolder;
-    if (!imageFolder) return { mtimeMs: 0, fileSize: 0 };
+    const fullPath = this.resolveConfinedImagePath(imageFolder, relativePath);
+    if (!fullPath) return { mtimeMs: 0, fileSize: 0 };
     try {
-      const stat = await fsp.stat(path.resolve(imageFolder, relativePath));
+      const stat = await fsp.stat(fullPath);
       return {
         mtimeMs: stat.mtimeMs || 0,
         fileSize: stat.size || 0,
@@ -498,9 +550,7 @@ class FaceRecognitionEngine {
       this.extension.paths &&
       this.extension.paths.ImageFolder;
 
-    const fullOriginal = imageFolder
-      ? path.resolve(imageFolder, relativePath)
-      : null;
+    const fullOriginal = this.resolveConfinedImagePath(imageFolder, relativePath);
     const hasOriginal = Boolean(fullOriginal && fs.existsSync(fullOriginal));
     const thumbOrFallback = await this.resolveImagePathForInference(
       media,
@@ -734,6 +784,8 @@ class FaceRecognitionEngine {
       };
     }
 
+    const allowedLowerNames =
+      arguments.length >= 3 && arguments[2] instanceof Set ? arguments[2] : null;
     const stored = relativePath ? this.store.getFacesForPhoto(relativePath) : [];
     const suggestions = [];
     for (const entry of stored) {
@@ -743,7 +795,11 @@ class FaceRecognitionEngine {
       }
 
       const match = entry.embedding
-        ? this.store.matchEmbedding(entry.embedding, statusInfo.threshold)
+        ? this.store.matchEmbedding(
+            entry.embedding,
+            statusInfo.threshold,
+            allowedLowerNames
+          )
         : { suggestedName: null, confidence: 0, candidates: [] };
 
       suggestions.push({
@@ -765,6 +821,11 @@ class FaceRecognitionEngine {
       regions: confirmedRegions,
       suggestions,
     };
+  }
+
+  async getPhotoFacesForSession(session, media, resolvedXmp) {
+    const allowedLowerNames = await this.getAllowedPersonNamesForSession(session);
+    return this.getPhotoFaces(media, resolvedXmp, allowedLowerNames);
   }
 
   /**
@@ -825,8 +886,12 @@ class FaceRecognitionEngine {
     const maxItems = Math.max(1, Math.min(500, Number(limit) || 100));
     const map = new Map(); // lowerName -> { name, count }
 
+    const isAdmin = this.isAdminSession(session);
     const gallery = this.extension && this.extension.gallery;
-    if (gallery && typeof gallery.getPersons === 'function') {
+    const hasGalleryPersons = Boolean(
+      gallery && typeof gallery.getPersons === 'function'
+    );
+    if (hasGalleryPersons) {
       try {
         const dbPersons = await gallery.getPersons(session);
         if (Array.isArray(dbPersons)) {
@@ -841,7 +906,7 @@ class FaceRecognitionEngine {
           }
         }
       } catch {
-        // ignore and use learned people
+        // Non-Admin sessions fail closed rather than falling back to global store
       }
     }
 
@@ -852,7 +917,7 @@ class FaceRecognitionEngine {
         const existing = map.get(key);
         if (existing) {
           existing.count = Math.max(existing.count, learned.count);
-        } else {
+        } else if (isAdmin || !hasGalleryPersons) {
           map.set(key, { name: learned.name, count: learned.count });
         }
       }
@@ -883,7 +948,10 @@ class FaceRecognitionEngine {
     const gallery = this.extension && this.extension.gallery;
 
     if (!gallery || typeof gallery.getMediaList !== 'function') {
-      for (const p of unique) visible.set(p, null);
+      // Fail closed when a user session is present and gallery visibility API is missing
+      if (!session) {
+        for (const p of unique) visible.set(p, null);
+      }
       return visible;
     }
 
@@ -944,7 +1012,8 @@ class FaceRecognitionEngine {
         ? options.person.trim().toLowerCase()
         : null;
 
-    const rawPending = this.store.getAllPendingFaces(limit);
+    const fetchLimit = Math.min(10000, Math.max(limit * 2, 5000));
+    const rawPending = this.store.getAllPendingFaces(fetchLimit);
     const visibleMap = await this.getVisibleMediaMap(
       session,
       rawPending.map((e) => e.relativePath)
@@ -988,11 +1057,14 @@ class FaceRecognitionEngine {
     for (const kp of knownPeople) {
       confirmedCountByLower.set(kp.name.toLowerCase(), kp.count || 0);
     }
+    const allowedLowerNames = await this.getAllowedPersonNamesForSession(session);
 
     const personGroups = new Map(); // lowerName -> { name, confirmedCount, items: [] }
     const unknownEntries = [];
+    let collectedCount = 0;
 
     for (const entry of rawPending) {
+      if (collectedCount >= limit) break;
       if (!visibleMap.has(entry.relativePath)) continue;
       if (cfg.detectNewFacesOnTaggedPhotos) {
         const confirmedBoxes = getConfirmedBoxes(entry.relativePath);
@@ -1004,8 +1076,13 @@ class FaceRecognitionEngine {
       }
 
       const match = entry.embedding
-        ? this.store.matchEmbedding(entry.embedding, statusInfo.threshold)
+        ? this.store.matchEmbedding(
+            entry.embedding,
+            statusInfo.threshold,
+            allowedLowerNames
+          )
         : { suggestedName: null, confidence: 0, candidates: [] };
+      collectedCount += 1;
 
       const media = visibleMap.get(entry.relativePath);
       const isVideo = isVideoPathOrMedia(media, entry.relativePath);

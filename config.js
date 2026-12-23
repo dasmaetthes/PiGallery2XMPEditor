@@ -65,6 +65,7 @@ class XmpSidecarConfig {
     this.immediateDbSync = true;
     this.reloadGalleryAfterSave = true;
     this.tileOverlayButtonMode = TileOverlayButtonMode.Always;
+    this.tileStarOverlayMode = TileOverlayButtonMode.Always;
     this.minEditRole = MinEditRole.Admin;
     this.enableFaceRecognition = false;
     this.detectNewFacesOnTaggedPhotos = false;
@@ -146,6 +147,25 @@ decorateProp(
     },
     description:
       'Controls when the edit button appears on gallery media tiles: "always", "hover" (only on hover), or "never" (lightbox only). Reload the extension (↻) or restart PiGallery2 after changing this setting.',
+  },
+  String
+);
+
+decorateProp(
+  XmpSidecarConfig.prototype,
+  'tileStarOverlayMode',
+  {
+    type: 'string',
+    tags: {
+      name: 'Tile overlay star rating',
+      uiOptions: [
+        TileOverlayButtonMode.Always,
+        TileOverlayButtonMode.Hover,
+        TileOverlayButtonMode.Never,
+      ],
+    },
+    description:
+      'Controls when the star rating overlay (e.g. 3★) appears on rated gallery media tiles: "always", "hover" (only on hover), or "never". Reload the extension (↻) or restart PiGallery2 after changing this setting.',
   },
   String
 );

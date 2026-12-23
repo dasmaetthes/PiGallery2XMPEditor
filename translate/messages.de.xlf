@@ -335,6 +335,14 @@
         <source>Confirm all {count} as "{name}"</source>
         <target>Alle {count} als „{name}“ bestätigen</target>
       </trans-unit>
+      <trans-unit id="faceReview.confirmSelectedPerson" datatype="html">
+        <source>Confirm selected ({count}) as "{name}"</source>
+        <target>Ausgewählte ({count}) als „{name}“ bestätigen</target>
+      </trans-unit>
+      <trans-unit id="faceReview.rejectSelectedPerson" datatype="html">
+        <source>Reject selected ({count})</source>
+        <target>Ausgewählte verwerfen ({count})</target>
+      </trans-unit>
       <trans-unit id="faceReview.confirmOne" datatype="html">
         <source>✓ Confirm</source>
         <target>✓ Bestätigen</target>

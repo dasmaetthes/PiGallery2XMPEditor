@@ -114,7 +114,17 @@ function downloadWithRedirects(url, destPath, spec, signal, redirectDepth = 0) {
           res.headers.location
         ) {
           res.resume();
-          const nextUrl = new URL(res.headers.location, url).toString();
+          let nextUrl;
+          try {
+            nextUrl = new URL(res.headers.location, url).toString();
+          } catch {
+            reject(
+              new Error(
+                `Invalid redirect URL while downloading ${spec.filename}`
+              )
+            );
+            return;
+          }
           downloadWithRedirects(
             nextUrl,
             destPath,
@@ -143,6 +153,8 @@ function downloadWithRedirects(url, destPath, spec, signal, redirectDepth = 0) {
         const fail = (err) => {
           if (settled) return;
           settled = true;
+          if (signal) signal.removeEventListener('abort', onAbort);
+          req.destroy();
           res.destroy();
           out.destroy();
           reject(err);

@@ -147,6 +147,14 @@ class FaceWorkerProcess {
     this.childReady = false;
 
     let lastStderr = '';
+    if (child.stdout) {
+      child.stdout.on('data', (chunk) => {
+        const text = String(chunk).trim();
+        if (text && this.logger) {
+          this.logger.debug(`[face-worker stdout] ${text.slice(-400)}`);
+        }
+      });
+    }
     if (child.stderr) {
       child.stderr.on('data', (chunk) => {
         const text = String(chunk).trim();

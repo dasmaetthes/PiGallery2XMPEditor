@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('crypto');
 const { constants: fsConstants } = require('fs');
 const fs = require('fs/promises');
 const path = require('path');
@@ -38,6 +39,27 @@ const embeddedXmpCache = new Map();
 const DIR_REALPATH_CACHE_MAX = 256;
 const DIR_REALPATH_TTL_MS = 60 * 1000;
 const dirRealpathCache = new Map();
+const MAX_SIDECAR_BYTES = 10 * 1024 * 1024;
+const sidecarWriteLocks = new Map();
+
+async function withSidecarWriteLock(lockKey, fn) {
+  const prev = sidecarWriteLocks.get(lockKey) || Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => gate, () => gate);
+  sidecarWriteLocks.set(lockKey, tail);
+  await prev.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (sidecarWriteLocks.get(lockKey) === tail) {
+      sidecarWriteLocks.delete(lockKey);
+    }
+  }
+}
 
 async function getCachedDirRealpath(dirPath) {
   const now = Date.now();
@@ -226,14 +248,14 @@ async function resolveOriginalMediaLocation(
   } catch {
     throw createExtensionError(
       404,
-      `Original media not found at "${logicalReadPath}" (ImageFolder: "${imageRoot}").`
+      `Original media not found: "${cleanRel}".`
     );
   }
 
   if (!readStat.isFile()) {
     throw createExtensionError(
       400,
-      `Path does not point to a media file: ${logicalReadPath}`
+      `Path does not point to a media file: "${cleanRel}".`
     );
   }
 
@@ -431,6 +453,10 @@ function decodeSidecarBuffer(buf) {
 
 async function readSidecarFileSafe(filePath) {
   try {
+    const st = await fs.stat(filePath);
+    if (!st.isFile() || st.size > MAX_SIDECAR_BYTES) {
+      return null;
+    }
     const buf = await fs.readFile(filePath);
     return decodeSidecarBuffer(buf);
   } catch {
@@ -1032,7 +1058,15 @@ ${emptyParts.join('\n')}
 
   const items = [];
   for (const nonFace of preservedNonFaces) {
-    items.push(`            ${nonFace.trim()}`);
+    const trimmed = String(nonFace || '').trim();
+    if (
+      /^<rdf:li\b[^>]*>[\s\S]*<\/rdf:li>$/i.test(trimmed) &&
+      !/<\/(?:rdf:Bag|rdf:RDF|rdf:Description|x:xmpmeta|mwg-rs:RegionList|mwg-rs:Regions)\b|<\?xpacket/i.test(
+        trimmed
+      )
+    ) {
+      items.push(`            ${trimmed}`);
+    }
   }
   for (const face of normFaces) {
     items.push(`            <rdf:li rdf:parseType="Resource">
@@ -1445,49 +1479,45 @@ ${blocks.join('\n')}
 
 async function mapFilesystemWriteError(err, targetDir, targetPath) {
   const code = err && err.code;
+  const sidecarName = path.basename(targetPath || '');
   if (code === 'EROFS') {
     const mount = await inspectMountForPath(targetDir);
-    if (mount) {
-      if (!mount.vfsReadOnly && mount.superReadOnly) {
-        return createExtensionError(
-          403,
-          `Read-only underlying filesystem (EROFS) for "${targetDir}": Docker mount "${mount.mountPoint}" is rw, but the host/NAS filesystem (${mount.fsType}) is mounted ro (${mount.superOptions}). Check host mount, NFS/SMB share permissions, or read-only snapshot.`
-        );
-      }
+    if (mount && !mount.vfsReadOnly && mount.superReadOnly) {
       return createExtensionError(
         403,
-        `Read-only filesystem (EROFS) for "${targetDir}" [mount="${mount.mountPoint}", fs=${mount.fsType}, options=${mount.mountOptions}]. Recreate the container with :rw on this mount.`
+        `Read-only underlying storage (EROFS) while writing "${sidecarName}". Check host/NAS share permissions or read-only snapshot.`
       );
     }
     return createExtensionError(
       403,
-      `Read-only filesystem (EROFS) for "${targetDir}". Mount /app/data/images as :rw (and recreate the container).`
+      `Read-only filesystem (EROFS) while writing "${sidecarName}". Mount the image folder as read-write (:rw) and recreate the container.`
     );
   }
   if (code === 'EACCES' || code === 'EPERM') {
     return createExtensionError(
       403,
-      `Permission denied (${code}) writing to "${targetDir}". Check container UID/GID and NAS share permissions.`
+      `Permission denied (${code}) while writing "${sidecarName}". Check container UID/GID and share permissions.`
     );
   }
   if (code === 'ENOSPC' || code === 'EDQUOT') {
     return createExtensionError(
       507,
-      `Insufficient storage or quota exceeded for "${targetPath}" (${code}).`
+      `Insufficient storage or quota exceeded while writing "${sidecarName}" (${code}).`
     );
   }
   return createExtensionError(
     500,
-    `Failed to write sidecar "${targetPath}": ${String(err)}`
+    `Failed to write sidecar "${sidecarName}".`
   );
 }
 
 async function writeSidecarNasSafe(targetSidecarPath, xml) {
   const targetDir = path.dirname(targetSidecarPath);
   const targetBase = path.basename(targetSidecarPath);
+  const randSuffix = crypto.randomBytes(6).toString('hex');
   const tempPath = path.join(
     targetDir,
-    `.${targetBase}.pg2tmp.${process.pid}.${Date.now()}`
+    `.${targetBase}.pg2tmp.${process.pid}.${Date.now()}.${randSuffix}`
   );
 
   // Capture parent directory timestamps before creating/renaming the temp file
@@ -1495,14 +1525,13 @@ async function writeSidecarNasSafe(targetSidecarPath, xml) {
   // re-scanning the entire folder from disk/NAS because the folder mtime changed.
   const prevDirStat = await fs.stat(targetDir).catch(() => null);
 
-  let tempCreated = false;
+  let tempNeedsCleanup = true;
   try {
     await fs.writeFile(tempPath, xml, 'utf8');
-    tempCreated = true;
 
     try {
       await fs.rename(tempPath, targetSidecarPath);
-      tempCreated = false;
+      tempNeedsCleanup = false;
     } catch (renameErr) {
       const code = renameErr && renameErr.code;
       if (
@@ -1519,7 +1548,7 @@ async function writeSidecarNasSafe(targetSidecarPath, xml) {
         await fs.chmod(targetSidecarPath, 0o664).catch(() => undefined);
         try {
           await fs.rename(tempPath, targetSidecarPath);
-          tempCreated = false;
+          tempNeedsCleanup = false;
         } catch {
           await fs.writeFile(targetSidecarPath, xml, 'utf8');
         }
@@ -1531,7 +1560,7 @@ async function writeSidecarNasSafe(targetSidecarPath, xml) {
     if (err && err.isExtensionError) throw err;
     throw await mapFilesystemWriteError(err, targetDir, targetSidecarPath);
   } finally {
-    if (tempCreated) {
+    if (tempNeedsCleanup) {
       await fs.unlink(tempPath).catch(() => undefined);
     }
     if (prevDirStat) {
@@ -1554,76 +1583,81 @@ async function writePhotoSidecarXmp(
   faceRegions = undefined,
   imageDimensions = null
 ) {
-  const current =
-    preloadedCurrent ||
-    (await readPhotoXmp(
-      imageFolder,
-      relativeMediaPath,
+  const lockKey = `${path.resolve(String(imageFolder || ''))}::${normalizeRelativeMediaPath(
+    relativeMediaPath
+  ).toLowerCase()}`;
+  return withSidecarWriteLock(lockKey, async () => {
+    const current =
+      preloadedCurrent ||
+      (await readPhotoXmp(
+        imageFolder,
+        relativeMediaPath,
+        config,
+        extraEmbeddedKeywords,
+        extraEmbeddedRating,
+        imageDimensions
+      ));
+    const xml = buildXmpSidecarXml(
+      tags,
+      current,
       config,
-      extraEmbeddedKeywords,
-      extraEmbeddedRating,
+      rating,
+      faceRegions,
       imageDimensions
-    ));
-  const xml = buildXmpSidecarXml(
-    tags,
-    current,
-    config,
-    rating,
-    faceRegions,
-    imageDimensions
-  );
-  await writeSidecarNasSafe(current.sidecarPath, xml);
+    );
+    await writeSidecarNasSafe(current.sidecarPath, xml);
 
-  const delim = '|';
-  const nextSidecar = parseXmpXml(xml, delim);
-  const reconciled = reconcileTags({
-    embeddedTags: current.embeddedTags,
-    sidecar: nextSidecar,
-    strategy: config.conflictStrategy,
-    delimiter: delim,
+    const delim = '|';
+    const nextSidecar = parseXmpXml(xml, delim);
+    const reconciled = reconcileTags({
+      embeddedTags: current.embeddedTags,
+      sidecar: nextSidecar,
+      strategy: config.conflictStrategy,
+      delimiter: delim,
+    });
+    const nextActiveRating =
+      nextSidecar.rating !== undefined
+        ? nextSidecar.rating
+        : current.embeddedRating;
+    const sidecarOri = resolveSidecarFaceOrientation(
+      nextSidecar,
+      current.imageOrientation || 1,
+      imageDimensions
+    );
+    const nextSidecarDisplayFaces = dedupeFaceRegions(
+      (nextSidecar.faceRegions || []).map((r) =>
+        orientFaceRegionToDisplay(r, sidecarOri)
+      )
+    );
+    const nextActiveFaces =
+      faceRegions !== undefined
+        ? dedupeFaceRegions(faceRegions)
+        : nextSidecar.hasFaceRegionSection
+        ? nextSidecarDisplayFaces
+        : current.activeFaceRegions;
+    const hasEmbedded =
+      Boolean(current.embedded.rawXml) || current.embeddedTags.length > 0;
+
+    return {
+      relativePath: current.relativePath,
+      originalPath: current.originalPath,
+      sidecarPath: current.sidecarPath,
+      origin: hasEmbedded ? 'merged' : 'sidecar',
+      conflictStatus: reconciled.conflictStatus,
+      embedded: current.embedded,
+      sidecar: nextSidecar,
+      imageOrientation: current.imageOrientation || 1,
+      sidecarFaceOrientation: sidecarOri,
+      embeddedTags: current.embeddedTags,
+      suppressedEmbeddedTags: reconciled.suppressedEmbeddedTags,
+      activeTags: reconciled.activeTags,
+      activeRating: nextActiveRating,
+      embeddedRating: current.embeddedRating,
+      activeFaceRegions: nextActiveFaces,
+      embeddedFaceRegions: current.embeddedFaceRegions,
+      activeXml: xml,
+    };
   });
-  const nextActiveRating =
-    nextSidecar.rating !== undefined
-      ? nextSidecar.rating
-      : current.embeddedRating;
-  const sidecarOri = resolveSidecarFaceOrientation(
-    nextSidecar,
-    current.imageOrientation || 1,
-    imageDimensions
-  );
-  const nextSidecarDisplayFaces = dedupeFaceRegions(
-    (nextSidecar.faceRegions || []).map((r) =>
-      orientFaceRegionToDisplay(r, sidecarOri)
-    )
-  );
-  const nextActiveFaces =
-    faceRegions !== undefined
-      ? dedupeFaceRegions(faceRegions)
-      : nextSidecar.hasFaceRegionSection
-      ? nextSidecarDisplayFaces
-      : current.activeFaceRegions;
-  const hasEmbedded =
-    Boolean(current.embedded.rawXml) || current.embeddedTags.length > 0;
-
-  return {
-    relativePath: current.relativePath,
-    originalPath: current.originalPath,
-    sidecarPath: current.sidecarPath,
-    origin: hasEmbedded ? 'merged' : 'sidecar',
-    conflictStatus: reconciled.conflictStatus,
-    embedded: current.embedded,
-    sidecar: nextSidecar,
-    imageOrientation: current.imageOrientation || 1,
-    sidecarFaceOrientation: sidecarOri,
-    embeddedTags: current.embeddedTags,
-    suppressedEmbeddedTags: reconciled.suppressedEmbeddedTags,
-    activeTags: reconciled.activeTags,
-    activeRating: nextActiveRating,
-    embeddedRating: current.embeddedRating,
-    activeFaceRegions: nextActiveFaces,
-    embeddedFaceRegions: current.embeddedFaceRegions,
-    activeXml: xml,
-  };
 }
 
 module.exports = {
