@@ -327,6 +327,14 @@
         <source>{count} unassigned faces</source>
         <target>{count} Gesichter ohne Zuordnung</target>
       </trans-unit>
+      <trans-unit id="faceReview.reviewAllUnknownBtn" datatype="html">
+        <source>Review all ({count})</source>
+        <target>Alle prüfen ({count})</target>
+      </trans-unit>
+      <trans-unit id="faceReview.allUnknownTitle" datatype="html">
+        <source>All unknown faces</source>
+        <target>Alle unbekannten Gesichter</target>
+      </trans-unit>
       <trans-unit id="faceReview.backBtn" datatype="html">
         <source>← Overview</source>
         <target>← Übersicht</target>
@@ -342,6 +350,14 @@
       <trans-unit id="faceReview.rejectSelectedPerson" datatype="html">
         <source>Reject selected ({count})</source>
         <target>Ausgewählte verwerfen ({count})</target>
+      </trans-unit>
+      <trans-unit id="faceReview.otherPersonPlaceholder" datatype="html">
+        <source>Or assign selected to another person…</source>
+        <target>Oder Ausgewählte anderer Person zuweisen…</target>
+      </trans-unit>
+      <trans-unit id="faceReview.assignSelectedOther" datatype="html">
+        <source>Assign selected ({count})</source>
+        <target>Ausgewählte zuweisen ({count})</target>
       </trans-unit>
       <trans-unit id="faceReview.confirmOne" datatype="html">
         <source>✓ Confirm</source>
@@ -407,65 +423,25 @@
         <source>Select for batch action</source>
         <target>Für Sammelaktion auswählen</target>
       </trans-unit>
-      <trans-unit id="faceReview.batchModeBtn" datatype="html">
-        <source>Batch tagging</source>
-        <target>Stapel-Tagging</target>
-      </trans-unit>
-      <trans-unit id="faceReview.batchExitBtn" datatype="html">
-        <source>← Overview</source>
-        <target>← Übersicht</target>
-      </trans-unit>
-      <trans-unit id="faceReview.batchTitle" datatype="html">
-        <source>Batch face tagging</source>
-        <target>Gesichter im Stapel zuweisen</target>
-      </trans-unit>
-      <trans-unit id="faceReview.batchScopeUnknown" datatype="html">
-        <source>Unrecognized ({count})</source>
-        <target>Unbekannte ({count})</target>
-      </trans-unit>
-      <trans-unit id="faceReview.batchScopeAll" datatype="html">
-        <source>All pending ({count})</source>
-        <target>Alle offenen ({count})</target>
-      </trans-unit>
-      <trans-unit id="faceReview.batchMediaAll" datatype="html">
-        <source>All ({count})</source>
-        <target>Alle ({count})</target>
-      </trans-unit>
-      <trans-unit id="faceReview.batchMediaPhotos" datatype="html">
-        <source>Photos ({count})</source>
-        <target>Fotos ({count})</target>
-      </trans-unit>
-      <trans-unit id="faceReview.batchMediaVideos" datatype="html">
-        <source>Videos ({count})</source>
-        <target>Videos ({count})</target>
-      </trans-unit>
-      <trans-unit id="faceReview.batchGroupFaces" datatype="html">
-        <source>Faces grid</source>
-        <target>Gesichter-Raster</target>
-      </trans-unit>
-      <trans-unit id="faceReview.batchGroupFiles" datatype="html">
-        <source>By photo / video</source>
-        <target>Nach Foto / Video</target>
-      </trans-unit>
-      <trans-unit id="faceReview.batchFilterPlaceholder" datatype="html">
-        <source>Filter by filename or folder…</source>
-        <target>Nach Dateiname oder Ordner filtern…</target>
-      </trans-unit>
       <trans-unit id="faceReview.batchSelectAll" datatype="html">
         <source>Select all ({count})</source>
         <target>Alle auswählen ({count})</target>
+      </trans-unit>
+      <trans-unit id="faceReview.selectAllShort" datatype="html">
+        <source>Select all</source>
+        <target>Alles auswählen</target>
       </trans-unit>
       <trans-unit id="faceReview.batchClearSelection" datatype="html">
         <source>Clear</source>
         <target>Auswahl aufheben</target>
       </trans-unit>
-      <trans-unit id="faceReview.batchSelectionSummary" datatype="html">
-        <source>{faces} selected · {files} files</source>
-        <target>{faces} ausgewählt · {files} Dateien</target>
+      <trans-unit id="faceReview.selectedOfTotal" datatype="html">
+        <source>{selected} / {total} selected</source>
+        <target>{selected} / {total} ausgewählt</target>
       </trans-unit>
-      <trans-unit id="faceReview.batchQuickPickLabel" datatype="html">
-        <source>Quick pick:</source>
-        <target>Schnellauswahl:</target>
+      <trans-unit id="faceReview.assignConfirmShort" datatype="html">
+        <source>Assign &amp; confirm</source>
+        <target>Zuweisen &amp; bestätigen</target>
       </trans-unit>
       <trans-unit id="faceReview.batchAssignBtn" datatype="html">
         <source>Assign &amp; confirm ({count})</source>
@@ -475,45 +451,9 @@
         <source>Dismiss ({count})</source>
         <target>Verwerfen ({count})</target>
       </trans-unit>
-      <trans-unit id="faceReview.batchEmptyFilter" datatype="html">
-        <source>No pending faces match the current filter.</source>
-        <target>Keine offenen Gesichter für diesen Filter gefunden.</target>
-      </trans-unit>
-      <trans-unit id="faceReview.batchHint" datatype="html">
-        <source>Click faces (Shift+click for range) or select whole photos/videos, then assign a name.</source>
-        <target>Gesichter anklicken (Shift+Klick für Bereich) oder ganze Fotos/Videos wählen und eine Person zuweisen.</target>
-      </trans-unit>
       <trans-unit id="faceReview.videoTag" datatype="html">
         <source>Video</source>
         <target>Video</target>
-      </trans-unit>
-      <trans-unit id="faceReview.fileFaceCount.one" datatype="html">
-        <source>{count} face</source>
-        <target>{count} Gesicht</target>
-      </trans-unit>
-      <trans-unit id="faceReview.fileFaceCount.other" datatype="html">
-        <source>{count} faces</source>
-        <target>{count} Gesichter</target>
-      </trans-unit>
-      <trans-unit id="faceReview.batchAllFolders" datatype="html">
-        <source>All folders ({count})</source>
-        <target>Alle Ordner ({count})</target>
-      </trans-unit>
-      <trans-unit id="faceReview.batchRootFolder" datatype="html">
-        <source>Root folder</source>
-        <target>Hauptordner</target>
-      </trans-unit>
-      <trans-unit id="faceReview.batchFolderAria" datatype="html">
-        <source>Filter by folder</source>
-        <target>Nach Ordner filtern</target>
-      </trans-unit>
-      <trans-unit id="faceReview.batchMediaAria" datatype="html">
-        <source>Filter by media type</source>
-        <target>Nach Medientyp filtern</target>
-      </trans-unit>
-      <trans-unit id="faceReview.selectFileAria" datatype="html">
-        <source>Select all faces in {name}</source>
-        <target>Alle Gesichter in {name} auswählen</target>
       </trans-unit>
     </body>
   </file>

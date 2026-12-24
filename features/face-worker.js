@@ -15,9 +15,13 @@ const path = require('path');
 
 const YUNET_MAX_SIDE = 640;
 const YUNET_STRIDES = [8, 16, 32];
-const YUNET_SCORE_THRESHOLD = 0.6;
+const YUNET_SCORE_THRESHOLD = 0.8;
 const YUNET_NMS_THRESHOLD = 0.3;
 const YUNET_TOP_K = 200;
+const YUNET_MIN_BOX_PX = 16;
+const YUNET_MIN_NORM_SIZE = 0.022;
+const YUNET_MIN_ASPECT = 0.45;
+const YUNET_MAX_ASPECT = 2.0;
 
 // Official SFace / ArcFace 112x112 canonical 5-point facial landmarks:
 // [rightEye, leftEye, noseTip, rightMouthCorner, leftMouthCorner]
@@ -94,6 +98,84 @@ function nmsDetections(detections, nmsThreshold = YUNET_NMS_THRESHOLD) {
 }
 
 /**
+ * Rotation-invariant geometric sanity check for YuNet 5-point detections:
+ * rejects tiny background noise, extreme aspect slivers, and false positives
+ * whose predicted facial landmarks (eyes, nose, mouth corners) don't form a
+ * coherent face layout inside the bounding box.
+ */
+function isPlausibleFaceDetection(left, top, right, bottom, landmarks, imgW, imgH) {
+  const bw = right - left;
+  const bh = bottom - top;
+  if (!Number.isFinite(bw) || !Number.isFinite(bh) || bw < YUNET_MIN_BOX_PX || bh < YUNET_MIN_BOX_PX) {
+    return false;
+  }
+  const nw = bw / imgW;
+  const nh = bh / imgH;
+  if (nw < YUNET_MIN_NORM_SIZE || nh < YUNET_MIN_NORM_SIZE) {
+    return false;
+  }
+  const aspect = bw / bh;
+  if (aspect < YUNET_MIN_ASPECT || aspect > YUNET_MAX_ASPECT) {
+    return false;
+  }
+
+  if (!Array.isArray(landmarks) || landmarks.length < 5) {
+    return false;
+  }
+  const marginX = bw * 0.25;
+  const marginY = bh * 0.25;
+  for (let k = 0; k < 5; k++) {
+    const pt = landmarks[k];
+    if (!pt || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) {
+      return false;
+    }
+    if (
+      pt[0] < left - marginX ||
+      pt[0] > right + marginX ||
+      pt[1] < top - marginY ||
+      pt[1] > bottom + marginY
+    ) {
+      return false;
+    }
+  }
+
+  const [rightEye, leftEye, nose, rightMouth, leftMouth] = landmarks;
+  const minSide = Math.min(bw, bh);
+  const maxSide = Math.max(bw, bh);
+
+  const eyeDist = Math.hypot(leftEye[0] - rightEye[0], leftEye[1] - rightEye[1]);
+  if (eyeDist < minSide * 0.12 || eyeDist > maxSide * 0.95) {
+    return false;
+  }
+
+  const eyeMidX = (rightEye[0] + leftEye[0]) / 2;
+  const eyeMidY = (rightEye[1] + leftEye[1]) / 2;
+  const mouthMidX = (rightMouth[0] + leftMouth[0]) / 2;
+  const mouthMidY = (rightMouth[1] + leftMouth[1]) / 2;
+
+  const axisX = mouthMidX - eyeMidX;
+  const axisY = mouthMidY - eyeMidY;
+  const axisLen = Math.hypot(axisX, axisY);
+  if (axisLen < minSide * 0.12 || axisLen > maxSide * 1.1) {
+    return false;
+  }
+
+  // Project nose onto the eye-midpoint -> mouth-midpoint face axis (works at any roll angle)
+  const noseRelX = nose[0] - eyeMidX;
+  const noseRelY = nose[1] - eyeMidY;
+  const along = (noseRelX * axisX + noseRelY * axisY) / (axisLen * axisLen);
+  if (along < -0.15 || along > 1.15) {
+    return false;
+  }
+  const perp = Math.abs(noseRelX * axisY - noseRelY * axisX) / axisLen;
+  if (perp > maxSide * 0.65) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
  * Decode OpenCV Zoo YuNet outputs for strides 8, 16, 32 into pixel detections on
  * the resized (unpadded) image of dimensions (imgW, imgH).
  */
@@ -106,6 +188,9 @@ function decodeYuNetOutputs(
   scoreThreshold = YUNET_SCORE_THRESHOLD,
   nmsThreshold = YUNET_NMS_THRESHOLD
 ) {
+  const effectiveThreshold = Number.isFinite(Number(scoreThreshold))
+    ? clamp(Number(scoreThreshold), 0.5, 0.98)
+    : YUNET_SCORE_THRESHOLD;
   const raw = [];
   for (const stride of YUNET_STRIDES) {
     const clsTensor = outputs[`cls_${stride}`];
@@ -129,7 +214,7 @@ function decodeYuNetOutputs(
         const clsScore = clamp(clsData[idx], 0, 1);
         const objScore = clamp(objData[idx], 0, 1);
         const score = Math.sqrt(clsScore * objScore);
-        if (score < scoreThreshold) continue;
+        if (score < effectiveThreshold) continue;
 
         const bOff = idx * 4;
         const cx = (c + bboxData[bOff]) * stride;
@@ -137,7 +222,7 @@ function decodeYuNetOutputs(
         const w = Math.exp(bboxData[bOff + 2]) * stride;
         const h = Math.exp(bboxData[bOff + 3]) * stride;
 
-        if (!Number.isFinite(cx) || !Number.isFinite(cy) || w < 8 || h < 8) {
+        if (!Number.isFinite(cx) || !Number.isFinite(cy) || w < YUNET_MIN_BOX_PX || h < YUNET_MIN_BOX_PX) {
           continue;
         }
         // Ignore phantom boxes whose center falls in the right/bottom zero-padding
@@ -157,9 +242,11 @@ function decodeYuNetOutputs(
         const top = clamp(cy - h / 2, 0, imgH);
         const right = clamp(cx + w / 2, 0, imgW);
         const bottom = clamp(cy + h / 2, 0, imgH);
+        if (!isPlausibleFaceDetection(left, top, right, bottom, landmarks, imgW, imgH)) {
+          continue;
+        }
         const nw = (right - left) / imgW;
         const nh = (bottom - top) / imgH;
-        if (nw < 0.015 || nh < 0.015) continue;
 
         raw.push({
           x: (left + right) / 2 / imgW,
@@ -586,7 +673,7 @@ if (require.main === module) {
     return l2Normalize(vec);
   }
 
-  async function runYuNetOnRegion(rgb, fullW, ox, oy, tw, th) {
+  async function runYuNetOnRegion(rgb, fullW, ox, oy, tw, th, scoreThreshold) {
     const targetPadW = yunetInputDims.fixed ? yunetInputDims.width : null;
     const targetPadH = yunetInputDims.fixed ? yunetInputDims.height : null;
     const { data: bgrData, padW, padH } = rgbRegionToYuNetBgrTensor(
@@ -602,16 +689,16 @@ if (require.main === module) {
     const yunetInputName = yunetSession.inputNames[0];
     const yunetTensor = new ort.Tensor('float32', bgrData, [1, 3, padH, padW]);
     const yunetOut = await yunetSession.run({ [yunetInputName]: yunetTensor });
-    return decodeYuNetOutputs(yunetOut, padW, padH, tw, th);
+    return decodeYuNetOutputs(yunetOut, padW, padH, tw, th, scoreThreshold);
   }
 
-  async function detectFacesWithYuNet(rgb, width, height) {
+  async function detectFacesWithYuNet(rgb, width, height, scoreThreshold) {
     const fixedW = yunetInputDims.fixed ? yunetInputDims.width : null;
     const fixedH = yunetInputDims.fixed ? yunetInputDims.height : null;
 
     // Fast path: dynamic model OR image already fits inside fixed model input (e.g. <= 640x640)
     if (!fixedW || !fixedH || (width <= fixedW && height <= fixedH)) {
-      return runYuNetOnRegion(rgb, width, 0, 0, width, height);
+      return runYuNetOnRegion(rgb, width, 0, 0, width, height, scoreThreshold);
     }
 
     // Image is larger than fixed YuNet input (e.g. 1280px manual rescan on a 640x640 model):
@@ -636,7 +723,8 @@ if (require.main === module) {
       0,
       0,
       downInfo.width,
-      downInfo.height
+      downInfo.height,
+      scoreThreshold
     );
     const merged = fullDets.map((det) => ({
       ...det,
@@ -651,7 +739,7 @@ if (require.main === module) {
         const th = Math.min(fixedH, height - oy);
         for (const ox of xs) {
           const tw = Math.min(fixedW, width - ox);
-          const tileDets = await runYuNetOnRegion(rgb, width, ox, oy, tw, th);
+          const tileDets = await runYuNetOnRegion(rgb, width, ox, oy, tw, th, scoreThreshold);
           for (const det of tileDets) {
             merged.push({
               x: (ox + det.x * tw) / width,
@@ -675,7 +763,12 @@ if (require.main === module) {
       msg.imagePath,
       msg.maxSide
     );
-    const detections = await detectFacesWithYuNet(rgb, width, height);
+    const detections = await detectFacesWithYuNet(
+      rgb,
+      width,
+      height,
+      msg.scoreThreshold
+    );
     const faces = [];
 
     for (const det of detections) {
@@ -777,10 +870,14 @@ if (require.main === module) {
 module.exports = {
   YUNET_MAX_SIDE,
   YUNET_STRIDES,
+  YUNET_SCORE_THRESHOLD,
+  YUNET_MIN_BOX_PX,
+  YUNET_MIN_NORM_SIZE,
   SFACE_REF_LANDMARKS,
   l2Normalize,
   boxIoU,
   nmsDetections,
+  isPlausibleFaceDetection,
   decodeYuNetOutputs,
   estimateSimilarityTransform2D,
   warpFaceToSFaceTensor,

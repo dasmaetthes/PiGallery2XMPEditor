@@ -5,7 +5,7 @@ const fsp = fs.promises;
 const path = require('path');
 const { FaceModelManager } = require('./face-models');
 const { FaceWorkerProcess } = require('./face-process');
-const { FaceStore, clusterUnknownFaces } = require('./face-store');
+const { FaceStore, clusterUnknownFaces, isOverlappingFaceBox } = require('./face-store');
 const { isAlpineLinux } = require('./face-worker');
 const { readPhotoXmp } = require('./xmp-sidecar');
 const { dedupeFaceRegions, faceBoxIoU } = require('./xmp-parser');
@@ -79,6 +79,29 @@ function clampThreshold(value) {
   return Math.max(0.2, Math.min(0.95, num));
 }
 
+function clampDetectionThreshold(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0.8;
+  return Math.max(0.5, Math.min(0.98, num));
+}
+
+function isPlausiblePendingFace(entry, minDetScore = 0.8) {
+  if (!entry) return false;
+  if (Number.isFinite(entry.detScore) && entry.detScore < minDetScore) {
+    return false;
+  }
+  const w = Number(entry.w);
+  const h = Number(entry.h);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w < 0.022 || h < 0.022) {
+    return false;
+  }
+  const normAspect = w / h;
+  if (normAspect < 0.25 || normAspect > 4.0) {
+    return false;
+  }
+  return true;
+}
+
 function clampThreads(value) {
   const num = Math.round(Number(value));
   if (!Number.isFinite(num)) return 2;
@@ -133,6 +156,7 @@ class FaceRecognitionEngine {
     return {
       enableFaceRecognition: Boolean(extCfg.enableFaceRecognition),
       detectNewFacesOnTaggedPhotos: Boolean(extCfg.detectNewFacesOnTaggedPhotos),
+      faceDetectionThreshold: clampDetectionThreshold(extCfg.faceDetectionThreshold),
       faceMatchThreshold: clampThreshold(extCfg.faceMatchThreshold),
       faceThreads: clampThreads(extCfg.faceThreads),
       sidecarNaming: extCfg.sidecarNaming || 'append',
@@ -147,6 +171,7 @@ class FaceRecognitionEngine {
         enabled: false,
         status: 'disabled',
         problem: null,
+        detectionThreshold: cfg.faceDetectionThreshold,
         threshold: cfg.faceMatchThreshold,
         threads: cfg.faceThreads,
         stats: null,
@@ -159,6 +184,7 @@ class FaceRecognitionEngine {
         status: 'unsupported',
         problem:
           'Face recognition requires a glibc/Debian-based PiGallery2 image (Alpine Linux / musl is not supported by onnxruntime-node).',
+        detectionThreshold: cfg.faceDetectionThreshold,
         threshold: cfg.faceMatchThreshold,
         threads: cfg.faceThreads,
         stats: null,
@@ -192,6 +218,7 @@ class FaceRecognitionEngine {
       enabled: true,
       status,
       problem,
+      detectionThreshold: cfg.faceDetectionThreshold,
       threshold: cfg.faceMatchThreshold,
       threads: cfg.faceThreads,
       stats,
@@ -467,7 +494,8 @@ class FaceRecognitionEngine {
       sfacePath,
       cfg.faceThreads,
       inferenceImagePath,
-      extraBoxes
+      extraBoxes,
+      { scoreThreshold: cfg.faceDetectionThreshold }
     );
 
     const detectedFaces = Array.isArray(analysis && analysis.faces)
@@ -608,7 +636,10 @@ class FaceRecognitionEngine {
           cfg.faceThreads,
           attempt.imagePath,
           extraBoxes,
-          { maxSide: attempt.maxSide }
+          {
+            maxSide: attempt.maxSide,
+            scoreThreshold: cfg.faceDetectionThreshold,
+          }
         );
         break;
       } catch (err) {
@@ -787,9 +818,16 @@ class FaceRecognitionEngine {
     const allowedLowerNames =
       arguments.length >= 3 && arguments[2] instanceof Set ? arguments[2] : null;
     const stored = relativePath ? this.store.getFacesForPhoto(relativePath) : [];
+    const dismissedRegions = stored.filter((e) => e.status === 'dismissed');
     const suggestions = [];
     for (const entry of stored) {
       if (entry.status !== 'pending') continue;
+      if (!isPlausiblePendingFace(entry, statusInfo.detectionThreshold)) {
+        continue;
+      }
+      if (dismissedRegions.some((d) => isOverlappingFaceBox(entry, d))) {
+        continue;
+      }
       if (confirmedRegions.some((c) => isOverlappingConfirmedBox(entry, c))) {
         continue;
       }
@@ -837,11 +875,58 @@ class FaceRecognitionEngine {
     const cfg = this.getConfig();
     if (!cfg.enableFaceRecognition) return;
 
-    const { missingEmbeddingBoxes } = this.store.applyUserEdits(
+    const { missingEmbeddingBoxes, dismissedCount } = this.store.applyUserEdits(
       relativePath,
       confirmedRegions,
       dismissedFaceIds
     );
+
+    // Fallback: if any dismissed or confirmed face ID was stored under a slightly
+    // different path normalization for the same photo, update it under its stored key too.
+    const targetNorm = String(relativePath || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+    const altPathsToUpdate = new Map();
+    if (
+      Array.isArray(dismissedFaceIds) &&
+      dismissedFaceIds.length > 0 &&
+      dismissedCount < dismissedFaceIds.length
+    ) {
+      for (const dimId of dismissedFaceIds) {
+        const found = this.store.getFaceByIdAnyPath(dimId);
+        if (!found || found.status === 'dismissed') continue;
+        const foundNorm = String(found.relativePath || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+        if (foundNorm === targetNorm && found.relativePath !== relativePath) {
+          let bucket = altPathsToUpdate.get(found.relativePath);
+          if (!bucket) {
+            bucket = { confirms: [], dismissIds: [] };
+            altPathsToUpdate.set(found.relativePath, bucket);
+          }
+          bucket.dismissIds.push(dimId);
+        }
+      }
+    }
+    if (Array.isArray(confirmedRegions) && confirmedRegions.length > 0) {
+      for (const region of confirmedRegions) {
+        if (!region || !region.id) continue;
+        const found = this.store.getFaceByIdAnyPath(region.id);
+        if (!found || found.status === 'confirmed') continue;
+        const foundNorm = String(found.relativePath || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+        if (foundNorm === targetNorm && found.relativePath !== relativePath) {
+          let bucket = altPathsToUpdate.get(found.relativePath);
+          if (!bucket) {
+            bucket = { confirms: [], dismissIds: [] };
+            altPathsToUpdate.set(found.relativePath, bucket);
+          }
+          bucket.confirms.push(region);
+        }
+      }
+    }
+    for (const [altPath, bucket] of altPathsToUpdate.entries()) {
+      this.store.applyUserEdits(
+        altPath,
+        bucket.confirms.length > 0 ? bucket.confirms : confirmedRegions,
+        bucket.dismissIds
+      );
+    }
 
     const { yunetPath, sfacePath } = this.models.getPaths();
     const modelsAvailable =
@@ -981,7 +1066,13 @@ class FaceRecognitionEngine {
   }
 
   getStoredFaceById(relativePath, id) {
-    return this.store.getFaceById(relativePath, id);
+    const direct = this.store.getFaceById(relativePath, id);
+    if (direct) return direct;
+    const any = this.store.getFaceByIdAnyPath(id);
+    if (!any) return null;
+    const targetNorm = String(relativePath || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+    const foundNorm = String(any.relativePath || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+    return foundNorm === targetNorm ? any : null;
   }
 
   /**
@@ -1006,50 +1097,23 @@ class FaceRecognitionEngine {
       };
     }
 
-    const limit = Math.max(1, Math.min(5000, Number(options.limit) || 2000));
+    const unknownLimit = Math.max(1, Math.min(5000, Number(options.limit) || 2000));
     const personFilter =
       typeof options.person === 'string' && options.person.trim()
         ? options.person.trim().toLowerCase()
         : null;
 
-    const fetchLimit = Math.min(10000, Math.max(limit * 2, 5000));
-    const rawPending = this.store.getAllPendingFaces(fetchLimit);
-    const visibleMap = await this.getVisibleMediaMap(
-      session,
-      rawPending.map((e) => e.relativePath)
-    );
-    const confirmedPhotoCache = new Map();
-    const photoAlreadyHasFaces = (relPath) => {
-      if (confirmedPhotoCache.has(relPath)) return confirmedPhotoCache.get(relPath);
-      const media = visibleMap.get(relPath);
-      const hasDbFaces = Boolean(
-        media &&
-          media.metadata &&
-          Array.isArray(media.metadata.faces) &&
-          media.metadata.faces.length > 0
-      );
-      const hasStoreConfirmed =
-        !hasDbFaces &&
-        this.store
-          .getFacesForPhoto(relPath)
-          .some((f) => f.status === 'confirmed');
-      const result = hasDbFaces || hasStoreConfirmed;
-      confirmedPhotoCache.set(relPath, result);
-      return result;
-    };
-
+    // Fetch ALL pending faces (up to 50k) so known people always show every
+    // matching photo in a single pass instead of trickling in 2000-face waves.
+    const rawPending = this.store.getAllPendingFaces(50000);
     const cfg = this.getConfig();
-    const confirmedBoxesCache = new Map();
-    const getConfirmedBoxes = (relPath) => {
-      if (confirmedBoxesCache.has(relPath)) return confirmedBoxesCache.get(relPath);
-      const media = visibleMap.get(relPath);
-      const dbBoxes = extractMediaFaceRegions(media);
-      const storeBoxes = this.store
-        .getFacesForPhoto(relPath)
-        .filter((f) => f.status === 'confirmed');
-      const all = [...dbBoxes, ...storeBoxes];
-      confirmedBoxesCache.set(relPath, all);
-      return all;
+
+    const storeFacesCache = new Map();
+    const getStoreFaces = (relPath) => {
+      if (storeFacesCache.has(relPath)) return storeFacesCache.get(relPath);
+      const list = this.store.getFacesForPhoto(relPath);
+      storeFacesCache.set(relPath, list);
+      return list;
     };
 
     const knownPeople = await this.listPeople(session, '', 300);
@@ -1059,19 +1123,29 @@ class FaceRecognitionEngine {
     }
     const allowedLowerNames = await this.getAllowedPersonNamesForSession(session);
 
-    const personGroups = new Map(); // lowerName -> { name, confirmedCount, items: [] }
-    const unknownEntries = [];
-    let collectedCount = 0;
+    // Phase 1 (pure in-memory): filter store-dismissed/confirmed entries and match
+    // embeddings so we only query gallery visibility for surviving candidates.
+    const matchedCandidates = [];
+    const unknownCandidates = [];
+    const unknownCandidateCap = personFilter
+      ? 0
+      : Math.min(5000, Math.max(unknownLimit * 2, 2500));
 
     for (const entry of rawPending) {
-      if (collectedCount >= limit) break;
-      if (!visibleMap.has(entry.relativePath)) continue;
+      if (!isPlausiblePendingFace(entry, cfg.faceDetectionThreshold)) {
+        continue;
+      }
+      const storeFaces = getStoreFaces(entry.relativePath);
+      const dismissedBoxes = storeFaces.filter((f) => f.status === 'dismissed');
+      if (dismissedBoxes.some((d) => isOverlappingFaceBox(entry, d))) {
+        continue;
+      }
+      const storeConfirmed = storeFaces.filter((f) => f.status === 'confirmed');
       if (cfg.detectNewFacesOnTaggedPhotos) {
-        const confirmedBoxes = getConfirmedBoxes(entry.relativePath);
-        if (confirmedBoxes.some((c) => isOverlappingConfirmedBox(entry, c))) {
+        if (storeConfirmed.some((c) => isOverlappingConfirmedBox(entry, c))) {
           continue;
         }
-      } else if (photoAlreadyHasFaces(entry.relativePath)) {
+      } else if (storeConfirmed.length > 0) {
         continue;
       }
 
@@ -1082,12 +1156,76 @@ class FaceRecognitionEngine {
             allowedLowerNames
           )
         : { suggestedName: null, confidence: 0, candidates: [] };
-      collectedCount += 1;
 
+      if (match.suggestedName) {
+        if (personFilter && match.suggestedName.toLowerCase() !== personFilter) {
+          continue;
+        }
+        matchedCandidates.push({ entry, match });
+      } else if (unknownCandidates.length < unknownCandidateCap) {
+        unknownCandidates.push({ entry, match });
+      }
+    }
+
+    const candidatePaths = [];
+    for (const item of matchedCandidates) candidatePaths.push(item.entry.relativePath);
+    for (const item of unknownCandidates) candidatePaths.push(item.entry.relativePath);
+    const visibleMap = await this.getVisibleMediaMap(session, candidatePaths);
+
+    const dbConfirmedCache = new Map();
+    const dbPhotoHasFaces = (relPath) => {
+      if (dbConfirmedCache.has(relPath)) return dbConfirmedCache.get(relPath);
+      const media = visibleMap.get(relPath);
+      const hasDbFaces = Boolean(
+        media &&
+          media.metadata &&
+          Array.isArray(media.metadata.faces) &&
+          media.metadata.faces.length > 0
+      );
+      dbConfirmedCache.set(relPath, hasDbFaces);
+      return hasDbFaces;
+    };
+
+    const dbBoxesCache = new Map();
+    const getDbConfirmedBoxes = (relPath) => {
+      if (dbBoxesCache.has(relPath)) return dbBoxesCache.get(relPath);
+      const media = visibleMap.get(relPath);
+      const boxes = extractMediaFaceRegions(media);
+      dbBoxesCache.set(relPath, boxes);
+      return boxes;
+    };
+
+    const isEntryAllowedByDb = (entry) => {
+      if (!visibleMap.has(entry.relativePath)) return false;
+      if (cfg.detectNewFacesOnTaggedPhotos) {
+        const dbBoxes = getDbConfirmedBoxes(entry.relativePath);
+        if (dbBoxes.some((c) => isOverlappingConfirmedBox(entry, c))) {
+          return false;
+        }
+      } else if (dbPhotoHasFaces(entry.relativePath)) {
+        return false;
+      }
+      return true;
+    };
+
+    const personGroups = new Map(); // lowerName -> { name, confirmedCount, items: [] }
+    const unknownEntries = [];
+
+    for (const { entry, match } of matchedCandidates) {
+      if (!isEntryAllowedByDb(entry)) continue;
       const media = visibleMap.get(entry.relativePath);
       const isVideo = isVideoPathOrMedia(media, entry.relativePath);
-
-      const baseItem = {
+      const key = match.suggestedName.toLowerCase();
+      let group = personGroups.get(key);
+      if (!group) {
+        group = {
+          name: match.suggestedName,
+          confirmedCount: confirmedCountByLower.get(key) || 0,
+          items: [],
+        };
+        personGroups.set(key, group);
+      }
+      group.items.push({
         id: entry.id,
         relativePath: entry.relativePath,
         mediaType: isVideo ? 'video' : 'photo',
@@ -1099,31 +1237,30 @@ class FaceRecognitionEngine {
         confidence: match.confidence,
         candidates: match.candidates,
         updatedAt: entry.updatedAt || 0,
-      };
+        suggestedName: match.suggestedName,
+      });
+    }
 
-      if (match.suggestedName) {
-        const key = match.suggestedName.toLowerCase();
-        if (personFilter && key !== personFilter) continue;
-        let group = personGroups.get(key);
-        if (!group) {
-          group = {
-            name: match.suggestedName,
-            confirmedCount: confirmedCountByLower.get(key) || 0,
-            items: [],
-          };
-          personGroups.set(key, group);
-        }
-        group.items.push({
-          ...baseItem,
-          suggestedName: match.suggestedName,
-        });
-      } else if (!personFilter) {
-        unknownEntries.push({
-          ...baseItem,
-          suggestedName: null,
-          embedding: entry.embedding,
-        });
-      }
+    for (const { entry, match } of unknownCandidates) {
+      if (unknownEntries.length >= unknownLimit) break;
+      if (!isEntryAllowedByDb(entry)) continue;
+      const media = visibleMap.get(entry.relativePath);
+      const isVideo = isVideoPathOrMedia(media, entry.relativePath);
+      unknownEntries.push({
+        id: entry.id,
+        relativePath: entry.relativePath,
+        mediaType: isVideo ? 'video' : 'photo',
+        x: entry.x,
+        y: entry.y,
+        w: entry.w,
+        h: entry.h,
+        detScore: Math.round((entry.detScore || 0) * 1000) / 1000,
+        confidence: match.confidence,
+        candidates: match.candidates,
+        updatedAt: entry.updatedAt || 0,
+        suggestedName: null,
+        embedding: entry.embedding,
+      });
     }
 
     const people = Array.from(personGroups.values())

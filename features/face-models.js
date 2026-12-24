@@ -5,6 +5,7 @@ const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
 const https = require('https');
+const { version: EXTENSION_VERSION } = require('../package.json');
 
 const MODELS_DIR = path.join(__dirname, '..', 'data', 'models');
 
@@ -99,7 +100,7 @@ function downloadWithRedirects(url, destPath, spec, signal, redirectDepth = 0) {
       url,
       {
         headers: {
-          'User-Agent': 'PiGallery2XMPEditor/1.4 (+https://github.com/bpatrik/pigallery2)',
+          'User-Agent': `PiGallery2XMPEditor/${EXTENSION_VERSION} (+https://github.com/bpatrik/pigallery2)`,
         },
         timeout: 45000,
       },

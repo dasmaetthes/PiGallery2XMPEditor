@@ -76,6 +76,28 @@ function roundBox(val) {
   return Math.round(Number(val) * 1e6) / 1e6;
 }
 
+function isOverlappingFaceBox(a, b) {
+  if (!a || !b) return false;
+  if (faceBoxIoU(a, b) >= 0.3) return true;
+  const ax1 = a.x - a.w / 2;
+  const ax2 = a.x + a.w / 2;
+  const ay1 = a.y - a.h / 2;
+  const ay2 = a.y + a.h / 2;
+  const bx1 = b.x - b.w / 2;
+  const bx2 = b.x + b.w / 2;
+  const by1 = b.y - b.h / 2;
+  const by2 = b.y + b.h / 2;
+  const aCenterInB = a.x >= bx1 && a.x <= bx2 && a.y >= by1 && a.y <= by2;
+  const bCenterInA = b.x >= ax1 && b.x <= ax2 && b.y >= ay1 && b.y <= ay2;
+  if (aCenterInB && bCenterInA) {
+    const areaA = Math.max(1e-6, a.w * a.h);
+    const areaB = Math.max(1e-6, b.w * b.h);
+    const ratio = areaA / areaB;
+    return ratio >= 0.25 && ratio <= 4;
+  }
+  return false;
+}
+
 class FaceStore {
   constructor(options = {}) {
     this.logger = options.logger || null;
@@ -197,6 +219,11 @@ class FaceStore {
             `SELECT id, relative_path, source, status, person_name, x, y, w, h, det_score, embedding, updated_at
              FROM face_entries
              WHERE relative_path = ? AND id = ?`
+          ),
+          getFaceByIdOnly: this.db.prepare(
+            `SELECT id, relative_path, source, status, person_name, x, y, w, h, det_score, embedding, updated_at
+             FROM face_entries
+             WHERE id = ?`
           ),
           countScanned: this.db.prepare(
             'SELECT COUNT(*) AS cnt FROM scanned_photos'
@@ -480,9 +507,10 @@ class FaceStore {
     const merged = [];
     for (const entry of newEntries) {
       if (entry.status === 'pending') {
-        const wasDismissed = dismissed.find(
-          (d) => !usedIds.has(d.id) && faceBoxIoU(d, entry) >= 0.45
-        );
+        const wasDismissed =
+          dismissed.find(
+            (d) => !usedIds.has(d.id) && isOverlappingFaceBox(d, entry)
+          ) || dismissed.find((d) => isOverlappingFaceBox(d, entry));
         if (wasDismissed) {
           merged.push({
             ...entry,
@@ -587,10 +615,22 @@ class FaceStore {
       }
     }
 
+    // Collect boxes being newly dismissed so any overlapping duplicate pending
+    // detections on the exact same face are dismissed together and cannot pop up
+    // under another person later.
+    const newlyDismissedBoxes = [];
+    let dismissedCount = 0;
+    for (const e of existing) {
+      if (!consumedIds.has(e.id) && dismissSet.has(e.id)) {
+        newlyDismissedBoxes.push(e);
+      }
+    }
+
     // Retain remaining pending/dismissed entries (applying newly dismissed IDs)
     for (const e of existing) {
       if (consumedIds.has(e.id)) continue;
       if (dismissSet.has(e.id)) {
+        dismissedCount += 1;
         next.push({
           ...e,
           status: 'dismissed',
@@ -600,9 +640,21 @@ class FaceStore {
       } else if (e.status === 'dismissed') {
         next.push(e);
       } else if (e.status === 'pending') {
+        const overlapsDismissed = newlyDismissedBoxes.some((d) =>
+          isOverlappingFaceBox(e, d)
+        );
+        if (overlapsDismissed) {
+          next.push({
+            ...e,
+            status: 'dismissed',
+            personName: null,
+            updatedAt: now,
+          });
+          continue;
+        }
         // Only keep pending boxes that don't overlap a confirmed box
-        const overlapsConfirmed = confirmedRegions.some(
-          (c) => faceBoxIoU(e, c) >= 0.4
+        const overlapsConfirmed = confirmedRegions.some((c) =>
+          isOverlappingFaceBox(e, c)
         );
         if (!overlapsConfirmed) {
           next.push(e);
@@ -612,7 +664,7 @@ class FaceStore {
     }
 
     this.saveFacesForPhoto(relativePath, next);
-    return { entries: next, missingEmbeddingBoxes };
+    return { entries: next, missingEmbeddingBoxes, dismissedCount };
   }
 
   updateFaceEmbeddings(relativePath, idToEmbedding) {
@@ -694,21 +746,51 @@ class FaceStore {
       const centroid = normalizeEmbedding(sum);
       if (!centroid) continue;
 
-      // Pick up to MAX_EXEMPLARS_PER_PERSON evenly distributed exemplars
+      // Filter out blurry/extreme outlier embeddings before picking exemplars so
+      // confirming many faces strengthens the prototype instead of drifting.
+      let exemplarPool = g.embeddings;
+      let finalCentroid = centroid;
+      if (count >= 4) {
+        const scored = g.embeddings.map((emb) => ({
+          emb,
+          sim: cosineDot(emb, centroid),
+        }));
+        scored.sort((a, b) => b.sim - a.sim);
+        const coherent = scored.filter((item) => item.sim >= 0.45);
+        const chosen =
+          coherent.length >= 3
+            ? coherent
+            : scored.slice(0, Math.max(3, Math.ceil(count * 0.75)));
+        exemplarPool = chosen.map((item) => item.emb);
+        if (exemplarPool.length < count) {
+          const cleanSum = new Float32Array(EMBEDDING_DIM);
+          for (const emb of exemplarPool) {
+            for (let i = 0; i < EMBEDDING_DIM; i++) {
+              cleanSum[i] += emb[i];
+            }
+          }
+          const refined = normalizeEmbedding(cleanSum);
+          if (refined) {
+            finalCentroid = refined;
+          }
+        }
+      }
+
+      // Pick up to MAX_EXEMPLARS_PER_PERSON deterministic exemplars from the coherent pool
       const exemplars = [];
-      if (count <= MAX_EXEMPLARS_PER_PERSON) {
-        exemplars.push(...g.embeddings);
+      if (exemplarPool.length <= MAX_EXEMPLARS_PER_PERSON) {
+        exemplars.push(...exemplarPool);
       } else {
-        const step = count / MAX_EXEMPLARS_PER_PERSON;
+        const step = exemplarPool.length / MAX_EXEMPLARS_PER_PERSON;
         for (let i = 0; i < MAX_EXEMPLARS_PER_PERSON; i++) {
-          exemplars.push(g.embeddings[Math.floor(i * step)]);
+          exemplars.push(exemplarPool[Math.floor(i * step)]);
         }
       }
 
       this.prototypes.set(key, {
         name: g.name,
         count,
-        centroid,
+        centroid: finalCentroid,
         exemplars,
       });
     }
@@ -748,8 +830,14 @@ class FaceStore {
         const sim = cosineDot(emb, ex);
         if (sim > bestEx) bestEx = sim;
       }
-      // Blend centroid stability with exemplar pose tolerance
-      const score = Math.max(centroidSim, bestEx * 0.96);
+      // Blend centroid stability with exemplar pose tolerance.
+      // When a person has >= 3 confirmed samples, anchor exemplar score to the
+      // centroid so a single blurry/profile exemplar cannot pull in unrelated faces.
+      const exemplarBlend =
+        proto.count >= 3
+          ? Math.min(bestEx * 0.94, centroidSim * 0.55 + bestEx * 0.45)
+          : bestEx * 0.95;
+      const score = Math.max(centroidSim, exemplarBlend);
       if (score > 0.2) {
         candidates.push({
           name: proto.name,
@@ -784,9 +872,9 @@ class FaceStore {
       .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
   }
 
-  getAllPendingFaces(limit = 5000) {
+  getAllPendingFaces(limit = 50000) {
     this.init();
-    const clampedLimit = Math.max(1, Math.min(10000, Math.floor(Number(limit) || 5000)));
+    const clampedLimit = Math.max(1, Math.min(100000, Math.floor(Number(limit) || 50000)));
     if (this.mode === 'sqlite') {
       const rows = this.stmts.getAllPending.all(clampedLimit);
       return rows.map((r) => ({
@@ -843,6 +931,34 @@ class FaceStore {
       : [];
     const found = list.find((f) => f.id === id);
     return found ? { ...found } : null;
+  }
+
+  getFaceByIdAnyPath(id) {
+    this.init();
+    if (!id) return null;
+    if (this.mode === 'sqlite') {
+      const r = this.stmts.getFaceByIdOnly.get(id);
+      if (!r) return null;
+      return {
+        id: r.id,
+        relativePath: r.relative_path,
+        source: r.source,
+        status: r.status,
+        personName: r.person_name || null,
+        x: r.x,
+        y: r.y,
+        w: r.w,
+        h: r.h,
+        detScore: r.det_score,
+        embedding: bufferToEmbedding(r.embedding),
+        updatedAt: r.updated_at,
+      };
+    }
+    for (const list of Object.values(this.jsonState.faces)) {
+      const found = list.find((f) => f.id === id);
+      if (found) return { ...found };
+    }
+    return null;
   }
 
   getStats() {
@@ -971,6 +1087,7 @@ module.exports = {
   EMBEDDING_DIM,
   normalizeEmbedding,
   cosineDot,
+  isOverlappingFaceBox,
   clusterUnknownFaces,
   FaceStore,
 };

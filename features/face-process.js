@@ -254,6 +254,9 @@ class FaceWorkerProcess {
     if (options && Number.isFinite(Number(options.maxSide))) {
       payload.maxSide = Number(options.maxSide);
     }
+    if (options && Number.isFinite(Number(options.scoreThreshold))) {
+      payload.scoreThreshold = Number(options.scoreThreshold);
+    }
     return this.runTask(yunetPath, sfacePath, threads, payload);
   }
 

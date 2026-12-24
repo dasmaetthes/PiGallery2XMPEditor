@@ -1,6 +1,6 @@
 {
   "name": "PiGallery2XMPEditor",
-  "version": "1.0.0-beta.1",
+  "version": "1.0.0",
   "description": "PiGallery2 v4.0 Extension: Lightroom/digiKam/MWG-compliant XMP sidecar tags, star ratings & face regions, opt-in local ONNX face recognition for Raspberry Pi 4+, Android REST API, Docker/NAS-safe atomic writes, and immediate PiGallery2 DB sync.",
   "main": "server.js",
   "engines": {

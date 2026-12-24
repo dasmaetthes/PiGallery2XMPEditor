@@ -69,6 +69,7 @@ class XmpSidecarConfig {
     this.minEditRole = MinEditRole.Admin;
     this.enableFaceRecognition = false;
     this.detectNewFacesOnTaggedPhotos = false;
+    this.faceDetectionThreshold = 0.8;
     this.faceMatchThreshold = 0.4;
     this.faceThreads = 2;
   }
@@ -204,6 +205,20 @@ decorateProp(
       'When enabled, the "Scan and Learn Faces" job and "Face Review" page also detect and show remaining untagged faces on photos that already have one or more confirmed face regions.',
   },
   Boolean
+);
+
+decorateProp(
+  XmpSidecarConfig.prototype,
+  'faceDetectionThreshold',
+  {
+    type: 'float',
+    min: 0.5,
+    max: 0.98,
+    tags: { name: 'Face detection confidence' },
+    description:
+      'Minimum detector confidence (0.50–0.98, default 0.80) required to accept a region as a real face. Increase (e.g. 0.85) to suppress non-face false positives on background objects; lower to detect smaller or angled faces. Takes effect immediately on pending review items and new scans.',
+  },
+  Number
 );
 
 decorateProp(
