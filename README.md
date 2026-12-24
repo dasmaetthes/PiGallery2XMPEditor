@@ -1,6 +1,17 @@
 # PiGallery2XMPEditor
+A PiGallery2 extension for editing metadata and optional local face recognition extension for PiGallery2. You can already install it directly through PiGallery2’s official extension installation method.
 
-A PiGallery2 v4.0 extension for editing tags and star ratings on photos and videos—plus MWG-RS face regions on photos—directly in the gallery using non-destructive `.xmp` sidecar files, with optional local face detection & recognition (optimized for Raspberry Pi 4+) and a full REST API for mobile clients such as `pigallery2_android`. Original media files are never modified, changes sync immediately to the PiGallery2 database, and written sidecars stay compatible with Lightroom, digiKam, Darktable, and PiGallery2 while preserving existing XMP data.
+### What it does:
+**Non-destructive XMP editing:** 
+Edit tags, star ratings, and face regions directly in PiGallery2. Original files are never modified—changes are written to .xmp sidecars (compatible with Lightroom, digiKam, and Darktable) and synced immediately to the PiGallery2 database.
+
+**Optional local face recognition:** 
+Uses lightweight ONNX models (YuNet + SFace) in an isolated low-priority worker tuned for Raspberry Pi 4 (requires a Debian/glibc-based PiGallery2 Docker image) to learn from your existing tagged faces and detect new ones.
+
+**Batch Face Review UI:** 
+Includes a dedicated Face Review page to review suggested matches by person or grouped unknown faces—confirm, reassign, or dismiss in batches with a confirm-first workflow (nothing is ever written to .xmp automatically).
+
+Feel free to install it, test it out, review the code, and share any feedback, bug reports, or ideas!
 
 ## Installation
 
