@@ -15,9 +15,18 @@ Feel free to install it, test it out, review the code, and share any feedback, b
 
 ## Installation
 
+### Option 1: Official PiGallery2 Extension Manager (Recommended)
+
+1. In PiGallery2, open **Settings → Extensions**.
+2. Install **PiGallery2XMPEditor** through PiGallery2's built-in extension manager and enable it.
+
+### Option 2: Manual Installation (`main.zip`)
+
 1. Extract `main.zip` into your PiGallery2 `config/extensions/` folder (this creates `extensions/PiGallery2XMPEditor/`).
 2. In PiGallery2, go to **Settings → Extensions**, click **↻**, and enable **PiGallery2XMPEditor**.
-3. For Docker/NAS, ensure that `/app/data/images` is writable (`:rw`) (recreate the container after making changes to volumes).
+
+> **Important (Docker / NAS — required for all installation methods):**
+> PiGallery2's default Docker examples mount the images folder as read-only (`:ro`). To save `.xmp` sidecar files, change your images volume mount from `:ro` to `:rw` (e.g., `/path/to/images:/app/data/images:rw`) and recreate the container so the change takes effect.
 
 ## Optional Local Face Recognition
 
