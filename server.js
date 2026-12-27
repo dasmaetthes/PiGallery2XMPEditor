@@ -28,7 +28,13 @@ const init = async (extension) => {
     `Initializing PiGallery2XMPEditor v${EXTENSION_VERSION}...`
   );
 
-  await diagnoseImageMount(extension);
+  try {
+    await diagnoseImageMount(extension);
+  } catch (err) {
+    extension.Logger.warn(
+      `Image mount diagnostic failed (continuing startup): ${(err && err.message) || err}`
+    );
+  }
   faceEngine = new FaceRecognitionEngine(extension);
   faceEngine.registerJob();
 

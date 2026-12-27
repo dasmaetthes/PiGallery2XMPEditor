@@ -3,9 +3,11 @@
 const path = require('path');
 const {
   createExtensionError,
+  normalizeRelativeMediaPath,
   readPhotoXmp,
   writePhotoSidecarXmp,
 } = require('./xmp-sidecar');
+const { isOverlappingFaceBox } = require('./face-store');
 const {
   dedupeFaceRegions,
   getTagLeaf,
@@ -332,15 +334,15 @@ function sanitizeFaceReviewDecisions(raw) {
     if (!id || id.length > MAX_FACE_ID_LENGTH) {
       throw createExtensionError(400, 'Each decision requires a valid "id".');
     }
-    const relPath =
-      typeof item.relativePath === 'string'
-        ? item.relativePath.replace(/\\/g, '/').trim().replace(/^\/+/, '')
-        : '';
-    if (
-      !relPath ||
-      /[\u0000-\u001f\u007f]/.test(relPath) ||
-      relPath.split('/').includes('..')
-    ) {
+    let relPath = '';
+    if (typeof item.relativePath === 'string') {
+      try {
+        relPath = normalizeRelativeMediaPath(item.relativePath);
+      } catch {
+        relPath = '';
+      }
+    }
+    if (!relPath || /[\u0000-\u001f\u007f]/.test(relPath)) {
       throw createExtensionError(400, 'Invalid "relativePath" in decision.');
     }
 
@@ -519,10 +521,40 @@ async function collectGalleryTaxonomy(extension, session, query = {}) {
   };
 }
 
-async function persistMetadataAndSyncDb({
+const photoWriteLocks = new Map();
+
+async function withPhotoLock(mediaPath, fn) {
+  const key = String(mediaPath || '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .replace(/^\.\/+/, '')
+    .toLowerCase();
+  if (!key) {
+    return fn();
+  }
+  const prev = photoWriteLocks.get(key) || Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.catch(() => {}).then(() => gate);
+  photoWriteLocks.set(key, tail);
+  try {
+    await prev.catch(() => {});
+    return await fn();
+  } finally {
+    release();
+    if (photoWriteLocks.get(key) === tail) {
+      photoWriteLocks.delete(key);
+    }
+  }
+}
+
+async function persistMetadataAndSyncDbUnlocked({
   extension,
   faceEngine,
   media,
+  mediaPath,
   repository,
   session,
   tags,
@@ -532,98 +564,110 @@ async function persistMetadataAndSyncDb({
   rating,
   faces = undefined,
   dismissFaceIds = [],
+  preloadedCurrent = null,
 }) {
-  if (!media || !media.name) {
-    throw createExtensionError(400, 'Invalid media item.');
-  }
-
   const isPhoto = isPhotoMedia(media);
   const effectiveFaces = faces;
   const effectiveDismissFaceIds = dismissFaceIds;
 
   const config = extension.config.getConfig();
   const delim = '|';
-  const mediaPath = getRelativeMediaPath(media);
   const normalizedRating = normalizeStarRating(rating);
 
   const existingKeywords = extractMediaKeywords(media, delim);
   const existingRating = extractMediaRating(media);
 
   const dims = getMediaDimensions(media);
-  let preloadedCurrent = null;
+  let resolvedCurrent = preloadedCurrent;
   let targetTags = tags;
   if (targetTags === undefined) {
-    preloadedCurrent = await readPhotoXmp(
+    if (!resolvedCurrent) {
+      resolvedCurrent = await readPhotoXmp(
+        extension.paths.ImageFolder,
+        mediaPath,
+        config,
+        existingKeywords,
+        existingRating,
+        dims
+      );
+    }
+      const faceTagsToAdd =
+        !isPhoto && Array.isArray(effectiveFaces)
+          ? effectiveFaces.map((f) => f && f.name).filter(Boolean)
+          : [];
+      const combinedAddTags = [...addTags, ...faceTagsToAdd];
+      targetTags = applyIncrementalTagChanges(
+        resolvedCurrent.activeTags,
+        combinedAddTags,
+        removeTags,
+        delim
+      );
+      if (faceTagsToAdd.length > 0) {
+        recordRecentTags(faceTagsToAdd, delim, session);
+      }
+    }
+
+    recordRecentTags(newlyAdded, delim, session);
+    const updated = await writePhotoSidecarXmp(
       extension.paths.ImageFolder,
       mediaPath,
+      targetTags,
       config,
       existingKeywords,
+      normalizedRating,
       existingRating,
+      resolvedCurrent,
+      effectiveFaces !== undefined ? dedupeFaceRegions(effectiveFaces) : undefined,
       dims
     );
-    const faceTagsToAdd =
-      !isPhoto && Array.isArray(effectiveFaces)
-        ? effectiveFaces.map((f) => f && f.name).filter(Boolean)
-        : [];
-    const combinedAddTags = [...addTags, ...faceTagsToAdd];
-    targetTags = applyIncrementalTagChanges(
-      preloadedCurrent.activeTags,
-      combinedAddTags,
-      removeTags,
-      delim
-    );
-    if (faceTagsToAdd.length > 0) {
-      recordRecentTags(faceTagsToAdd, delim, session);
+
+    rememberHierarchicalTags(updated.activeTags, delim, session);
+
+    let dbSynced = false;
+    if (config.immediateDbSync) {
+      await syncMediaMetadataToDb(
+        extension,
+        repository,
+        media,
+        updated.activeTags,
+        normalizedRating !== undefined ? normalizedRating : updated.activeRating,
+        isPhoto && effectiveFaces !== undefined ? updated.activeFaceRegions : undefined
+      );
+      dbSynced = true;
     }
+
+    if (session) {
+      updateTaxonomyCacheOnSave(session, delim, existingKeywords, updated.activeTags);
+    }
+
+    if (
+      faceEngine &&
+      (effectiveFaces !== undefined ||
+        (Array.isArray(effectiveDismissFaceIds) && effectiveDismissFaceIds.length > 0))
+    ) {
+      faceEngine.onFacesSaved(
+        media,
+        mediaPath,
+        effectiveFaces !== undefined ? effectiveFaces : updated.activeFaceRegions,
+        effectiveDismissFaceIds
+      );
+    }
+
+    return { updated, dbSynced };
+}
+
+async function persistMetadataAndSyncDb(params) {
+  const { media } = params || {};
+  if (!media || !media.name) {
+    throw createExtensionError(400, 'Invalid media item.');
   }
-
-  recordRecentTags(newlyAdded, delim, session);
-  const updated = await writePhotoSidecarXmp(
-    extension.paths.ImageFolder,
-    mediaPath,
-    targetTags,
-    config,
-    existingKeywords,
-    normalizedRating,
-    existingRating,
-    preloadedCurrent,
-    effectiveFaces !== undefined ? dedupeFaceRegions(effectiveFaces) : undefined,
-    dims
-  );
-
-  rememberHierarchicalTags(updated.activeTags, delim, session);
-
-  let dbSynced = false;
-  if (config.immediateDbSync) {
-    await syncMediaMetadataToDb(
-      extension,
-      repository,
-      media,
-      updated.activeTags,
-      normalizedRating !== undefined ? normalizedRating : updated.activeRating,
-      isPhoto && effectiveFaces !== undefined ? updated.activeFaceRegions : undefined
-    );
-    dbSynced = true;
-  }
-
-  if (session) {
-    updateTaxonomyCacheOnSave(session, delim, existingKeywords, updated.activeTags);
-  }
-
-  if (
-    faceEngine &&
-    (effectiveFaces !== undefined ||
-      (Array.isArray(effectiveDismissFaceIds) && effectiveDismissFaceIds.length > 0))
-  ) {
-    faceEngine.onFacesSaved(
-      media,
+  const mediaPath = getRelativeMediaPath(media);
+  return withPhotoLock(mediaPath, () =>
+    persistMetadataAndSyncDbUnlocked({
+      ...params,
       mediaPath,
-      effectiveFaces !== undefined ? effectiveFaces : updated.activeFaceRegions,
-      effectiveDismissFaceIds
-    );
-  }
-
-  return { updated, dbSynced };
+    })
+  );
 }
 
 function resolveMinEditRole(raw) {
@@ -696,6 +740,7 @@ const registerTagActions = (extension, options = {}) => {
           faces: '/xmp/faces/*mediaPath',
           facesReview: '/xmp/faces-review',
           facesReviewDecide: '/xmp/faces-review/decide',
+          facesReviewRestoreDismissed: '/xmp/faces-review/restore-dismissed',
           people: '/xmp/people',
           taxonomy: '/xmp/taxonomy',
           batch: '/xmp/batch',
@@ -933,10 +978,17 @@ const registerTagActions = (extension, options = {}) => {
           media,
           resolved
         );
+        const filteredSuggestions =
+          Array.isArray(confirmedRegions) && confirmedRegions.length > 0 && Array.isArray(faces.suggestions)
+            ? faces.suggestions.filter(
+                (s) => !confirmedRegions.some((c) => isOverlappingFaceBox(s, c))
+              )
+            : faces.suggestions;
         return {
           rescanned: true,
           originalPath: mediaPath,
           ...faces,
+          suggestions: filteredSuggestions,
         };
       } catch (err) {
         if (err && err.isExtensionError) throw err;
@@ -977,31 +1029,33 @@ const registerTagActions = (extension, options = {}) => {
       const config = cfg();
       const delim = '|';
       const mediaPath = getRelativeMediaPath(media);
-      const resolved = await readPhotoXmp(
-        extension.paths.ImageFolder,
-        mediaPath,
-        config,
-        extractMediaKeywords(media, delim),
-        extractMediaRating(media),
-        getMediaDimensions(media)
-      );
-      if (faceEngine) {
-        faceEngine.onFacesSaved(
-          media,
+      return withPhotoLock(mediaPath, async () => {
+        const resolved = await readPhotoXmp(
+          extension.paths.ImageFolder,
           mediaPath,
-          faceEngine.collectConfirmedRegions(media, resolved),
-          dismissFaceIds
+          config,
+          extractMediaKeywords(media, delim),
+          extractMediaRating(media),
+          getMediaDimensions(media)
         );
-      }
-      const nextFaces = faceEngine
-        ? await faceEngine.getPhotoFacesForSession(session, media, resolved)
-        : { enabled: false, status: 'disabled', problem: null, regions: [], suggestions: [] };
-      return {
-        saved: true,
-        dbSynced: false,
-        originalPath: mediaPath,
-        ...nextFaces,
-      };
+        if (faceEngine) {
+          faceEngine.onFacesSaved(
+            media,
+            mediaPath,
+            faceEngine.collectConfirmedRegions(media, resolved),
+            dismissFaceIds
+          );
+        }
+        const nextFaces = faceEngine
+          ? await faceEngine.getPhotoFacesForSession(session, media, resolved)
+          : { enabled: false, status: 'disabled', problem: null, regions: [], suggestions: [] };
+        return {
+          saved: true,
+          dbSynced: false,
+          originalPath: mediaPath,
+          ...nextFaces,
+        };
+      });
     }
 
     const { updated, dbSynced } = await persistMetadataAndSyncDb({
@@ -1305,6 +1359,7 @@ const registerTagActions = (extension, options = {}) => {
           totalPending: 0,
           totalMatchedPending: 0,
           totalUnknownPending: 0,
+          loadedUnknownPending: 0,
           people: [],
           unknownClusters: [],
           unknownSingles: [],
@@ -1316,7 +1371,7 @@ const registerTagActions = (extension, options = {}) => {
           ? query.person.trim().slice(0, MAX_PERSON_NAME_LENGTH)
           : undefined;
       const limit =
-        query && query.limit !== undefined ? Number(query.limit) : 2000;
+        query && query.limit !== undefined ? Number(query.limit) : 500;
       const overview = await faceEngine.getPendingReviewOverview(session, {
         person,
         limit,
@@ -1383,56 +1438,22 @@ const registerTagActions = (extension, options = {}) => {
         }
 
         try {
-          const resolved = await readPhotoXmp(
-            extension.paths.ImageFolder,
-            relPath,
-            config,
-            extractMediaKeywords(media, delim),
-            extractMediaRating(media),
-            getMediaDimensions(media)
-          );
-          const existingRegions = faceEngine.collectConfirmedRegions(
-            media,
-            resolved
-          );
-
-          if (group.confirms.length === 0) {
-            // Dismiss-only: mark dismissed in store without touching XMP sidecar
-            faceEngine.onFacesSaved(
-              media,
+          await withPhotoLock(relPath, async () => {
+            const resolved = await readPhotoXmp(
+              extension.paths.ImageFolder,
               relPath,
-              existingRegions,
-              group.dismissIds
+              config,
+              extractMediaKeywords(media, delim),
+              extractMediaRating(media),
+              getMediaDimensions(media)
             );
-            dismissedCount += group.dismissIds.length;
-            results.push({
-              relativePath: relPath,
-              ok: true,
-              confirmed: 0,
-              dismissed: group.dismissIds.length,
-            });
-            continue;
-          }
+            const existingRegions = faceEngine.collectConfirmedRegions(
+              media,
+              resolved
+            );
 
-          const additions = [];
-          for (const c of group.confirms) {
-            const stored = faceEngine.getStoredFaceById(relPath, c.id);
-            if (!stored) {
-              failedCount += 1;
-              continue;
-            }
-            additions.push({
-              id: stored.id,
-              name: c.name,
-              x: stored.x,
-              y: stored.y,
-              w: stored.w,
-              h: stored.h,
-            });
-          }
-
-          if (additions.length === 0) {
-            if (group.dismissIds.length > 0) {
+            if (group.confirms.length === 0) {
+              // Dismiss-only: mark dismissed in store without touching XMP sidecar
               faceEngine.onFacesSaved(
                 media,
                 relPath,
@@ -1440,36 +1461,74 @@ const registerTagActions = (extension, options = {}) => {
                 group.dismissIds
               );
               dismissedCount += group.dismissIds.length;
+              results.push({
+                relativePath: relPath,
+                ok: true,
+                confirmed: 0,
+                dismissed: group.dismissIds.length,
+              });
+              return;
             }
+
+            const additions = [];
+            for (const c of group.confirms) {
+              const stored = faceEngine.getStoredFaceById(relPath, c.id);
+              if (!stored) {
+                failedCount += 1;
+                continue;
+              }
+              additions.push({
+                id: stored.id,
+                name: c.name,
+                x: stored.x,
+                y: stored.y,
+                w: stored.w,
+                h: stored.h,
+              });
+            }
+
+            if (additions.length === 0) {
+              if (group.dismissIds.length > 0) {
+                faceEngine.onFacesSaved(
+                  media,
+                  relPath,
+                  existingRegions,
+                  group.dismissIds
+                );
+                dismissedCount += group.dismissIds.length;
+              }
+              results.push({
+                relativePath: relPath,
+                ok: group.dismissIds.length > 0,
+                confirmed: 0,
+                dismissed: group.dismissIds.length,
+              });
+              return;
+            }
+
+            const mergedRegions = [...existingRegions, ...additions];
+            await persistMetadataAndSyncDbUnlocked({
+              extension,
+              faceEngine,
+              media,
+              mediaPath: relPath,
+              repository,
+              session,
+              tags: undefined,
+              rating: undefined,
+              faces: mergedRegions,
+              dismissFaceIds: group.dismissIds,
+              preloadedCurrent: resolved,
+            });
+
+            confirmedCount += additions.length;
+            dismissedCount += group.dismissIds.length;
             results.push({
               relativePath: relPath,
-              ok: group.dismissIds.length > 0,
-              confirmed: 0,
+              ok: true,
+              confirmed: additions.length,
               dismissed: group.dismissIds.length,
             });
-            continue;
-          }
-
-          const mergedRegions = [...existingRegions, ...additions];
-          await persistMetadataAndSyncDb({
-            extension,
-            faceEngine,
-            media,
-            repository,
-            session,
-            tags: undefined,
-            rating: undefined,
-            faces: mergedRegions,
-            dismissFaceIds: group.dismissIds,
-          });
-
-          confirmedCount += additions.length;
-          dismissedCount += group.dismissIds.length;
-          results.push({
-            relativePath: relPath,
-            ok: true,
-            confirmed: additions.length,
-            dismissed: group.dismissIds.length,
           });
         } catch (err) {
           failedCount += group.confirms.length + group.dismissIds.length;
@@ -1490,6 +1549,48 @@ const registerTagActions = (extension, options = {}) => {
         failed: failedCount,
         results,
       };
+    }
+  );
+
+  // Restore previously dismissed faces back to pending review ('matched' or 'all')
+  extension.RESTApi.post.jsonResponse(
+    ['/xmp/faces-review/restore-dismissed'],
+    minRole,
+    async ({ session, user, body }) => {
+      enforceCurrentMinRole(user, session);
+      if (!faceEngine) {
+        throw createExtensionError(400, 'Face recognition engine is unavailable.');
+      }
+      const obj =
+        body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+      const mode = obj.mode === 'all' ? 'all' : 'matched';
+      return faceEngine.restoreDismissedFaces(session, mode);
+    }
+  );
+
+  // Safely prune face-store entries whose photos no longer exist on disk
+  extension.RESTApi.post.jsonResponse(
+    ['/xmp/faces-review/cleanup'],
+    minRole,
+    async ({ session, user }) => {
+      enforceCurrentMinRole(user, session);
+      if (!faceEngine) {
+        throw createExtensionError(400, 'Face recognition engine is unavailable.');
+      }
+      return faceEngine.pruneOrphanedEntries();
+    }
+  );
+
+  // Reset a transient worker error so recognition can resume immediately
+  extension.RESTApi.post.jsonResponse(
+    ['/xmp/faces-review/reset-worker'],
+    minRole,
+    async ({ session, user }) => {
+      enforceCurrentMinRole(user, session);
+      if (!faceEngine) {
+        throw createExtensionError(400, 'Face recognition engine is unavailable.');
+      }
+      return faceEngine.resetWorkerError();
     }
   );
 
@@ -1654,4 +1755,5 @@ module.exports = {
   sanitizeFaceRegions,
   sanitizeDismissFaceIds,
   sanitizeFaceReviewDecisions,
+  withPhotoLock,
 };

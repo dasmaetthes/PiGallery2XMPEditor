@@ -75,7 +75,7 @@ function getRelativePathFromMedia(media) {
 
 function clampThreshold(value) {
   const num = Number(value);
-  if (!Number.isFinite(num)) return 0.4;
+  if (!Number.isFinite(num)) return 0.54;
   return Math.max(0.2, Math.min(0.95, num));
 }
 
@@ -130,6 +130,36 @@ function isOverlappingConfirmedBox(a, b) {
   return false;
 }
 
+const EMPTY_ARRAY = Object.freeze([]);
+const OVERVIEW_CACHE_TTL_MS = 60 * 1000;
+const OVERVIEW_CACHE_MAX = 8;
+const VISIBILITY_CACHE_TTL_MS = 60 * 1000;
+const VISIBILITY_CACHE_MAX_SESSIONS = 4;
+const VISIBILITY_CACHE_MAX_PATHS = 25000;
+
+async function runWithConcurrency(items, concurrency, workerFn) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const limit = Math.max(1, Math.min(Number(concurrency) || 1, items.length));
+  const results = new Array(items.length);
+  let nextIndex = 0;
+
+  const runner = async () => {
+    while (true) {
+      const idx = nextIndex;
+      nextIndex += 1;
+      if (idx >= items.length) break;
+      results[idx] = await workerFn(items[idx], idx);
+    }
+  };
+
+  const workers = [];
+  for (let i = 0; i < limit; i++) {
+    workers.push(runner());
+  }
+  await Promise.all(workers);
+  return results;
+}
+
 class FaceRecognitionEngine {
   constructor(extension, options = {}) {
     this.extension = extension;
@@ -144,6 +174,34 @@ class FaceRecognitionEngine {
     this.jobRunning = false;
     this.lastJobError = null;
     this.alpineUnsupported = isAlpineLinux();
+    this.overviewCache = new Map();
+    this.visibilityCache = new Map();
+  }
+
+  getSessionCacheKey(session) {
+    if (!session) return 'anon';
+    const user = session.user || {};
+    const uid = user.id !== undefined && user.id !== null ? String(user.id) : String(user.name || 'user');
+    const role = user.role !== undefined && user.role !== null ? String(user.role) : '';
+    let proj = '';
+    if (typeof session.projectionKey === 'string') {
+      proj = session.projectionKey;
+    } else if (session.projectionQuery) {
+      try {
+        proj = JSON.stringify(session.projectionQuery);
+      } catch {
+        proj = 'proj';
+      }
+    }
+    return `${uid}|${role}|${proj}`;
+  }
+
+  invalidateCachedPath(relativePath) {
+    if (!relativePath) return;
+    for (const sessionMap of this.visibilityCache.values()) {
+      sessionMap.delete(relativePath);
+    }
+    this.overviewCache.clear();
   }
 
   getConfig() {
@@ -171,6 +229,7 @@ class FaceRecognitionEngine {
         enabled: false,
         status: 'disabled',
         problem: null,
+        workerRecoverable: false,
         detectionThreshold: cfg.faceDetectionThreshold,
         threshold: cfg.faceMatchThreshold,
         threads: cfg.faceThreads,
@@ -184,6 +243,7 @@ class FaceRecognitionEngine {
         status: 'unsupported',
         problem:
           'Face recognition requires a glibc/Debian-based PiGallery2 image (Alpine Linux / musl is not supported by onnxruntime-node).',
+        workerRecoverable: false,
         detectionThreshold: cfg.faceDetectionThreshold,
         threshold: cfg.faceMatchThreshold,
         threads: cfg.faceThreads,
@@ -194,10 +254,12 @@ class FaceRecognitionEngine {
     const workerStatus = this.worker.getStatus();
     let status = this.models.status;
     let problem = this.models.lastError || this.lastJobError || null;
+    let workerRecoverable = false;
 
     if (workerStatus.state === 'error') {
       status = 'error';
       problem = workerStatus.error;
+      workerRecoverable = Boolean(workerStatus.recoverable);
     } else if (this.jobRunning) {
       status = 'scanning';
     } else if (status === 'idle') {
@@ -218,6 +280,7 @@ class FaceRecognitionEngine {
       enabled: true,
       status,
       problem,
+      workerRecoverable,
       detectionThreshold: cfg.faceDetectionThreshold,
       threshold: cfg.faceMatchThreshold,
       threads: cfg.faceThreads,
@@ -473,7 +536,7 @@ class FaceRecognitionEngine {
           w: region.w,
           h: region.h,
           detScore: 1.0,
-          embedding: found ? found.embedding : null,
+          embedding: found && found.aligned !== false ? found.embedding : null,
         };
       });
       this.store.storeScanResults(relativePath, storeEntries);
@@ -516,7 +579,7 @@ class FaceRecognitionEngine {
         w: region.w,
         h: region.h,
         detScore: 1.0,
-        embedding: found ? found.embedding : null,
+        embedding: found && found.aligned !== false ? found.embedding : null,
       };
     });
 
@@ -572,6 +635,8 @@ class FaceRecognitionEngine {
       );
     }
 
+    this.worker.resetCircuitBreaker();
+    this.lastJobError = null;
     const { yunetPath, sfacePath } = await this.models.ensureModels();
     const imageFolder =
       this.extension &&
@@ -691,7 +756,7 @@ class FaceRecognitionEngine {
         w: region.w,
         h: region.h,
         detScore: 1.0,
-        embedding: found ? found.embedding : null,
+        embedding: found && found.aligned !== false ? found.embedding : null,
       };
     });
 
@@ -739,50 +804,61 @@ class FaceRecognitionEngine {
       !this.extension.jobs ||
       typeof this.extension.jobs.addMediaJob !== 'function'
     ) {
+      const jobKeys =
+        this.extension && this.extension.jobs && typeof this.extension.jobs === 'object'
+          ? Object.keys(this.extension.jobs).join(', ')
+          : 'none';
       this.logger.warn(
-        'PiGallery2 extension.jobs.addMediaJob is unavailable; face recognition job not registered.'
+        `PiGallery2 extension.jobs.addMediaJob is unavailable (jobs keys: ${jobKeys}); face recognition job not registered.`
       );
       return;
     }
 
-    this.extension.jobs.addMediaJob({
-      name: 'Scan and Learn Faces',
-      description:
-        'Learns people from existing XMP/DB face regions and detects unlabeled faces as suggestions (never writes XMP automatically). Requires "enableFaceRecognition" in extension settings.',
-      filter: async (batch) => {
-        const cfg = this.getConfig();
-        if (!cfg.enableFaceRecognition || this.alpineUnsupported) {
-          return [];
-        }
-        if (!Array.isArray(batch)) return [];
-        const requireFullScan = Boolean(cfg.detectNewFacesOnTaggedPhotos);
-        const todo = [];
-        for (const media of batch) {
-          const rel = getRelativePathFromMedia(media);
-          if (!rel || !isSupportedPhotoPath(rel)) continue;
-          const { mtimeMs, fileSize } = await this.getFileFingerprint(rel);
-          if (!this.store.isPhotoScanned(rel, mtimeMs, fileSize, requireFullScan)) {
-            todo.push(media);
+    try {
+      this.extension.jobs.addMediaJob({
+        name: 'Scan and Learn Faces',
+        description:
+          'Learns people from existing XMP/DB face regions and detects unlabeled faces as suggestions (never writes XMP automatically). Requires "enableFaceRecognition" in extension settings.',
+        filter: async (batch) => {
+          const cfg = this.getConfig();
+          if (!cfg.enableFaceRecognition || this.alpineUnsupported) {
+            return [];
           }
-        }
-        return todo;
-      },
-      process: async (media) => {
-        this.jobRunning = true;
-        this.lastJobError = null;
-        try {
-          await this.processMediaInJob(media);
-        } catch (err) {
-          this.lastJobError = (err && err.message) || String(err);
-          this.logger.warn(
-            `Face job failed on ${media && media.name}: ${this.lastJobError}`
-          );
-          throw err;
-        } finally {
-          this.jobRunning = false;
-        }
-      },
-    });
+          if (!Array.isArray(batch) || batch.length === 0) return [];
+          const requireFullScan = Boolean(cfg.detectNewFacesOnTaggedPhotos);
+          const checks = await runWithConcurrency(batch, 16, async (media) => {
+            const rel = getRelativePathFromMedia(media);
+            if (!rel || !isSupportedPhotoPath(rel)) return null;
+            const { mtimeMs, fileSize } = await this.getFileFingerprint(rel);
+            if (!this.store.isPhotoScanned(rel, mtimeMs, fileSize, requireFullScan)) {
+              return media;
+            }
+            return null;
+          });
+          return checks.filter(Boolean);
+        },
+        process: async (media) => {
+          this.jobRunning = true;
+          this.lastJobError = null;
+          try {
+            await this.processMediaInJob(media);
+          } catch (err) {
+            this.lastJobError = (err && err.message) || String(err);
+            this.logger.warn(
+              `Face job failed on ${media && media.name}: ${this.lastJobError}`
+            );
+            throw err;
+          } finally {
+            this.jobRunning = false;
+          }
+        },
+      });
+      this.logger.info('Registered MediaJob "Scan and Learn Faces".');
+    } catch (err) {
+      this.logger.warn(
+        `Failed to register MediaJob "Scan and Learn Faces": ${(err && err.message) || err}`
+      );
+    }
   }
 
   /**
@@ -926,7 +1002,9 @@ class FaceRecognitionEngine {
         bucket.confirms.length > 0 ? bucket.confirms : confirmedRegions,
         bucket.dismissIds
       );
+      this.invalidateCachedPath(altPath);
     }
+    this.invalidateCachedPath(relativePath);
 
     const { yunetPath, sfacePath } = this.models.getPaths();
     const modelsAvailable =
@@ -950,7 +1028,12 @@ class FaceRecognitionEngine {
         })
         .then((res) => {
           if (res && Array.isArray(res.results) && res.results.length > 0) {
-            this.store.updateFaceEmbeddings(relativePath, res.results);
+            const alignedResults = res.results.filter(
+              (r) => r && r.aligned !== false && r.embedding
+            );
+            if (alignedResults.length > 0) {
+              this.store.updateFaceEmbeddings(relativePath, alignedResults);
+            }
           }
         })
         .catch((err) => {
@@ -1030,6 +1113,7 @@ class FaceRecognitionEngine {
   async getVisibleMediaMap(session, relativePaths) {
     const unique = Array.from(new Set(relativePaths.filter(Boolean)));
     const visible = new Map();
+    if (unique.length === 0) return visible;
     const gallery = this.extension && this.extension.gallery;
 
     if (!gallery || typeof gallery.getMediaList !== 'function') {
@@ -1040,6 +1124,66 @@ class FaceRecognitionEngine {
       return visible;
     }
 
+    const now = Date.now();
+    const sessionKey = this.getSessionCacheKey(session);
+    let sessionCache = this.visibilityCache.get(sessionKey);
+    if (!sessionCache) {
+      if (this.visibilityCache.size >= VISIBILITY_CACHE_MAX_SESSIONS) {
+        const oldestKey = this.visibilityCache.keys().next().value;
+        this.visibilityCache.delete(oldestKey);
+      }
+      sessionCache = new Map();
+      this.visibilityCache.set(sessionKey, sessionCache);
+    }
+
+    const uncached = [];
+    for (const rel of unique) {
+      const hit = sessionCache.get(rel);
+      if (hit && now - hit.ts < VISIBILITY_CACHE_TTL_MS) {
+        if (hit.present) visible.set(rel, hit.media);
+      } else {
+        uncached.push(rel);
+      }
+    }
+
+    if (uncached.length === 0) {
+      return visible;
+    }
+
+    // Pre-filter paths that are definitively missing on disk (ENOENT/ENOTDIR)
+    // when ImageFolder is mounted so deleted files never cause getMediaList
+    // to throw and fall back to slow binary-split queries.
+    const imageFolder =
+      this.extension &&
+      this.extension.paths &&
+      this.extension.paths.ImageFolder;
+    let toQuery = uncached;
+    if (imageFolder && fs.existsSync(imageFolder)) {
+      const existence = await runWithConcurrency(uncached, 24, async (rel) => {
+        const fullPath = this.resolveConfinedImagePath(imageFolder, rel);
+        if (!fullPath) return { rel, missing: true };
+        try {
+          await fsp.access(fullPath);
+          return { rel, missing: false };
+        } catch (err) {
+          if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+            return { rel, missing: true };
+          }
+          // Transient / permission errors: let gallery.getMediaList decide
+          return { rel, missing: false };
+        }
+      });
+      toQuery = [];
+      for (const item of existence) {
+        if (item.missing) {
+          sessionCache.set(item.rel, { present: false, media: null, ts: now });
+        } else {
+          toQuery.push(item.rel);
+        }
+      }
+    }
+
+    const resolvedNow = new Map();
     const resolveBatch = async (batch) => {
       if (batch.length === 0) return;
       try {
@@ -1047,7 +1191,10 @@ class FaceRecognitionEngine {
         if (Array.isArray(list)) {
           for (const m of list) {
             const rel = getRelativePathFromMedia(m);
-            if (rel) visible.set(rel, m);
+            if (rel) {
+              visible.set(rel, m);
+              resolvedNow.set(rel, m);
+            }
           }
         }
       } catch {
@@ -1059,9 +1206,27 @@ class FaceRecognitionEngine {
     };
 
     const CHUNK_SIZE = 100;
-    for (let i = 0; i < unique.length; i += CHUNK_SIZE) {
-      await resolveBatch(unique.slice(i, i + CHUNK_SIZE));
+    for (let i = 0; i < toQuery.length; i += CHUNK_SIZE) {
+      await resolveBatch(toQuery.slice(i, i + CHUNK_SIZE));
     }
+
+    const cacheTs = Date.now();
+    for (const rel of toQuery) {
+      if (sessionCache.size >= VISIBILITY_CACHE_MAX_PATHS) {
+        const oldestPath = sessionCache.keys().next().value;
+        sessionCache.delete(oldestPath);
+      }
+      if (resolvedNow.has(rel)) {
+        sessionCache.set(rel, {
+          present: true,
+          media: resolvedNow.get(rel),
+          ts: cacheTs,
+        });
+      } else {
+        sessionCache.set(rel, { present: false, media: null, ts: cacheTs });
+      }
+    }
+
     return visible;
   }
 
@@ -1090,6 +1255,7 @@ class FaceRecognitionEngine {
         totalPending: 0,
         totalMatchedPending: 0,
         totalUnknownPending: 0,
+        loadedUnknownPending: 0,
         people: [],
         unknownClusters: [],
         unknownSingles: [],
@@ -1097,24 +1263,27 @@ class FaceRecognitionEngine {
       };
     }
 
-    const unknownLimit = Math.max(1, Math.min(5000, Number(options.limit) || 2000));
+    const unknownLimit = Math.max(1, Math.min(5000, Number(options.limit) || 500));
     const personFilter =
       typeof options.person === 'string' && options.person.trim()
         ? options.person.trim().toLowerCase()
         : null;
-
-    // Fetch ALL pending faces (up to 50k) so known people always show every
-    // matching photo in a single pass instead of trickling in 2000-face waves.
-    const rawPending = this.store.getAllPendingFaces(50000);
     const cfg = this.getConfig();
 
-    const storeFacesCache = new Map();
-    const getStoreFaces = (relPath) => {
-      if (storeFacesCache.has(relPath)) return storeFacesCache.get(relPath);
-      const list = this.store.getFacesForPhoto(relPath);
-      storeFacesCache.set(relPath, list);
-      return list;
-    };
+    const cacheKey = `${this.getSessionCacheKey(session)}|r=${this.store.getDataRevision()}|p=${personFilter || ''}|l=${unknownLimit}|dt=${cfg.faceDetectionThreshold}|mt=${cfg.faceMatchThreshold}|dn=${cfg.detectNewFacesOnTaggedPhotos ? 1 : 0}`;
+    const cachedOverview = this.overviewCache.get(cacheKey);
+    if (cachedOverview && Date.now() - cachedOverview.ts < OVERVIEW_CACHE_TTL_MS) {
+      return {
+        ...cachedOverview.data,
+        ...statusInfo,
+      };
+    }
+
+    // Fetch ALL pending faces (up to 50k) so known people always show every
+    // matching photo in a single pass instead of trickling in waves.
+    const rawPending = this.store.getAllPendingFaces(50000);
+    // Single SQLite query for all confirmed & dismissed boxes (eliminates N+1 per-photo queries)
+    const statusBoxMap = this.store.getStatusBoxMaps();
 
     const knownPeople = await this.listPeople(session, '', 300);
     const confirmedCountByLower = new Map();
@@ -1129,20 +1298,27 @@ class FaceRecognitionEngine {
     const unknownCandidates = [];
     const unknownCandidateCap = personFilter
       ? 0
-      : Math.min(5000, Math.max(unknownLimit * 2, 2500));
+      : Math.min(5000, Math.max(unknownLimit * 2, 1200));
+    let totalUnknownPhase1 = 0;
 
     for (const entry of rawPending) {
       if (!isPlausiblePendingFace(entry, cfg.faceDetectionThreshold)) {
         continue;
       }
-      const storeFaces = getStoreFaces(entry.relativePath);
-      const dismissedBoxes = storeFaces.filter((f) => f.status === 'dismissed');
-      if (dismissedBoxes.some((d) => isOverlappingFaceBox(entry, d))) {
+      const boxes = statusBoxMap.get(entry.relativePath);
+      const dismissedBoxes = boxes ? boxes.dismissed : EMPTY_ARRAY;
+      if (
+        dismissedBoxes.length > 0 &&
+        dismissedBoxes.some((d) => isOverlappingFaceBox(entry, d))
+      ) {
         continue;
       }
-      const storeConfirmed = storeFaces.filter((f) => f.status === 'confirmed');
+      const storeConfirmed = boxes ? boxes.confirmed : EMPTY_ARRAY;
       if (cfg.detectNewFacesOnTaggedPhotos) {
-        if (storeConfirmed.some((c) => isOverlappingConfirmedBox(entry, c))) {
+        if (
+          storeConfirmed.length > 0 &&
+          storeConfirmed.some((c) => isOverlappingConfirmedBox(entry, c))
+        ) {
           continue;
         }
       } else if (storeConfirmed.length > 0) {
@@ -1162,8 +1338,11 @@ class FaceRecognitionEngine {
           continue;
         }
         matchedCandidates.push({ entry, match });
-      } else if (unknownCandidates.length < unknownCandidateCap) {
-        unknownCandidates.push({ entry, match });
+      } else if (!personFilter) {
+        totalUnknownPhase1 += 1;
+        if (unknownCandidates.length < unknownCandidateCap) {
+          unknownCandidates.push({ entry, match });
+        }
       }
     }
 
@@ -1241,8 +1420,10 @@ class FaceRecognitionEngine {
       });
     }
 
+    let checkedUnknownCandidates = 0;
     for (const { entry, match } of unknownCandidates) {
       if (unknownEntries.length >= unknownLimit) break;
+      checkedUnknownCandidates += 1;
       if (!isEntryAllowedByDb(entry)) continue;
       const media = visibleMap.get(entry.relativePath);
       const isVideo = isVideoPathOrMedia(media, entry.relativePath);
@@ -1284,7 +1465,7 @@ class FaceRecognitionEngine {
           b.pendingCount - a.pendingCount || a.name.localeCompare(b.name)
       );
 
-    const clusterThreshold = Math.max(0.45, statusInfo.threshold);
+    const clusterThreshold = Math.max(0.56, statusInfo.threshold + 0.02);
     const rawClusters = clusterUnknownFaces(unknownEntries, clusterThreshold);
     const stripEmb = (item) => {
       const { embedding, ...rest } = item;
@@ -1306,21 +1487,289 @@ class FaceRecognitionEngine {
     }
 
     const totalMatchedPending = people.reduce((acc, p) => acc + p.pendingCount, 0);
-    const totalUnknownPending = unknownEntries.length;
+    const loadedUnknownPending = unknownEntries.length;
+    const uncheckedUnknownPhase1 = personFilter
+      ? 0
+      : Math.max(0, totalUnknownPhase1 - checkedUnknownCandidates);
+    const totalUnknownPending = loadedUnknownPending + uncheckedUnknownPhase1;
 
-    return {
+    const overviewPayload = {
       ...statusInfo,
       totalPending: totalMatchedPending + totalUnknownPending,
       totalMatchedPending,
       totalUnknownPending,
+      loadedUnknownPending,
       people,
       unknownClusters,
       unknownSingles,
       knownPeople,
     };
+
+    if (this.overviewCache.size >= OVERVIEW_CACHE_MAX) {
+      const oldestKey = this.overviewCache.keys().next().value;
+      this.overviewCache.delete(oldestKey);
+    }
+    this.overviewCache.set(cacheKey, { ts: Date.now(), data: overviewPayload });
+    return overviewPayload;
+  }
+
+  /**
+   * Restore previously dismissed faces back to pending review:
+   * - mode === 'matched' (default): only restores dismissed faces that now match
+   *   a known person (respecting session visibility, detection threshold, and
+   *   match threshold) so non-faces and strangers remain dismissed.
+   * - mode === 'all': restores all plausible dismissed faces on visible photos
+   *   that do not overlap already-confirmed faces.
+   */
+  async restoreDismissedFaces(session, mode = 'matched') {
+    const cleanMode = mode === 'all' ? 'all' : 'matched';
+    const statusInfo = this.getStatus();
+    if (!statusInfo.enabled) {
+      throw Object.assign(
+        new Error('Face recognition is disabled in extension settings.'),
+        { status: 400, isExtensionError: true }
+      );
+    }
+
+    const cfg = this.getConfig();
+    const rawDismissed = this.store.getAllDismissedFaces(50000);
+    if (rawDismissed.length === 0) {
+      return {
+        mode: cleanMode,
+        checked: 0,
+        restored: 0,
+        remainingDismissed: 0,
+      };
+    }
+
+    const allowedLowerNames = await this.getAllowedPersonNamesForSession(session);
+    const statusBoxMap = this.store.getStatusBoxMaps();
+
+    const candidates = [];
+    for (const entry of rawDismissed) {
+      if (!isPlausiblePendingFace(entry, cfg.faceDetectionThreshold)) {
+        continue;
+      }
+      const boxes = statusBoxMap.get(entry.relativePath);
+      const storeConfirmed = boxes ? boxes.confirmed : EMPTY_ARRAY;
+      if (cfg.detectNewFacesOnTaggedPhotos) {
+        if (
+          storeConfirmed.length > 0 &&
+          storeConfirmed.some((c) => isOverlappingConfirmedBox(entry, c))
+        ) {
+          continue;
+        }
+      } else if (storeConfirmed.length > 0) {
+        continue;
+      }
+
+      if (cleanMode === 'matched') {
+        if (!entry.embedding) continue;
+        const match = this.store.matchEmbedding(
+          entry.embedding,
+          statusInfo.threshold,
+          allowedLowerNames
+        );
+        if (!match.suggestedName) continue;
+        candidates.push({ entry, score: match.confidence || 0 });
+      } else {
+        candidates.push({ entry, score: entry.detScore || 0 });
+      }
+    }
+
+    if (candidates.length === 0) {
+      const nextStats = this.store.getStats();
+      return {
+        mode: cleanMode,
+        checked: rawDismissed.length,
+        restored: 0,
+        remainingDismissed: nextStats ? nextStats.dismissedFaces : rawDismissed.length,
+      };
+    }
+
+    // Prefer higher-confidence / higher-detScore entry when overlapping duplicates exist
+    candidates.sort((a, b) => b.score - a.score || (b.entry.updatedAt || 0) - (a.entry.updatedAt || 0));
+
+    const visibleMap = await this.getVisibleMediaMap(
+      session,
+      candidates.map((c) => c.entry.relativePath)
+    );
+
+    const dbConfirmedCache = new Map();
+    const dbPhotoHasFaces = (relPath) => {
+      if (dbConfirmedCache.has(relPath)) return dbConfirmedCache.get(relPath);
+      const media = visibleMap.get(relPath);
+      const hasDbFaces = Boolean(
+        media &&
+          media.metadata &&
+          Array.isArray(media.metadata.faces) &&
+          media.metadata.faces.length > 0
+      );
+      dbConfirmedCache.set(relPath, hasDbFaces);
+      return hasDbFaces;
+    };
+
+    const dbBoxesCache = new Map();
+    const getDbConfirmedBoxes = (relPath) => {
+      if (dbBoxesCache.has(relPath)) return dbBoxesCache.get(relPath);
+      const media = visibleMap.get(relPath);
+      const boxes = extractMediaFaceRegions(media);
+      dbBoxesCache.set(relPath, boxes);
+      return boxes;
+    };
+
+    const selectedByPath = new Map();
+    const toRestore = [];
+    for (const { entry } of candidates) {
+      if (!visibleMap.has(entry.relativePath)) continue;
+      if (cfg.detectNewFacesOnTaggedPhotos) {
+        const dbBoxes = getDbConfirmedBoxes(entry.relativePath);
+        if (dbBoxes.some((c) => isOverlappingConfirmedBox(entry, c))) {
+          continue;
+        }
+      } else if (dbPhotoHasFaces(entry.relativePath)) {
+        continue;
+      }
+
+      // Skip overlapping duplicate dismissed detections on the same face
+      let kept = selectedByPath.get(entry.relativePath);
+      if (!kept) {
+        kept = [];
+        selectedByPath.set(entry.relativePath, kept);
+      }
+      if (kept.some((prev) => isOverlappingFaceBox(entry, prev))) {
+        continue;
+      }
+      kept.push(entry);
+      toRestore.push({ id: entry.id, relativePath: entry.relativePath });
+    }
+
+    const restored = this.store.restoreDismissedFacesByIds(toRestore);
+    this.overviewCache.clear();
+    const nextStats = this.store.getStats();
+    return {
+      mode: cleanMode,
+      checked: rawDismissed.length,
+      restored,
+      remainingDismissed: nextStats ? nextStats.dismissedFaces : 0,
+    };
+  }
+
+  /**
+   * Safely remove face-store records for photos that have been deleted or moved
+   * on disk. Guards against unmounted/empty ImageFolder mounts and only deletes
+   * paths returning explicit ENOENT/ENOTDIR from fs.promises.access().
+   */
+  async pruneOrphanedEntries() {
+    const statusInfo = this.getStatus();
+    if (!statusInfo.enabled) {
+      throw Object.assign(
+        new Error('Face recognition is disabled in extension settings.'),
+        { status: 400, isExtensionError: true }
+      );
+    }
+
+    const imageFolder =
+      this.extension &&
+      this.extension.paths &&
+      this.extension.paths.ImageFolder;
+    if (!imageFolder) {
+      throw Object.assign(
+        new Error('Image folder path is unavailable; cleanup aborted.'),
+        { status: 503, isExtensionError: true }
+      );
+    }
+
+    let rootStat = null;
+    try {
+      rootStat = await fsp.stat(imageFolder);
+    } catch {
+      rootStat = null;
+    }
+    if (!rootStat || !rootStat.isDirectory()) {
+      throw Object.assign(
+        new Error('Image folder is not accessible or mounted; cleanup aborted.'),
+        { status: 503, isExtensionError: true }
+      );
+    }
+
+    const trackedPaths = this.store.getAllTrackedPaths();
+    if (trackedPaths.length === 0) {
+      return {
+        checkedPaths: 0,
+        removedPaths: 0,
+        removedFaces: 0,
+        stats: this.store.getStats(),
+      };
+    }
+
+    // Extra NAS/USB safety guard: refuse to wipe entries if the root photo folder
+    // is completely empty while tracked photos exist (classic unmounted volume sign).
+    let rootEntries = [];
+    try {
+      rootEntries = await fsp.readdir(imageFolder);
+    } catch {
+      throw Object.assign(
+        new Error('Could not read image folder contents; cleanup aborted.'),
+        { status: 503, isExtensionError: true }
+      );
+    }
+    if (rootEntries.length === 0) {
+      throw Object.assign(
+        new Error(
+          'Image folder appears empty or unmounted; cleanup aborted to protect existing face data.'
+        ),
+        { status: 503, isExtensionError: true }
+      );
+    }
+
+    const checks = await runWithConcurrency(trackedPaths, 24, async (relPath) => {
+      const fullPath = this.resolveConfinedImagePath(imageFolder, relPath);
+      if (!fullPath) return { relPath, missing: true };
+      try {
+        await fsp.access(fullPath);
+        return { relPath, missing: false };
+      } catch (err) {
+        if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+          return { relPath, missing: true };
+        }
+        // Keep entries on EACCES/EIO/EBUSY so transient storage glitches never lose data
+        return { relPath, missing: false };
+      }
+    });
+
+    const missingPaths = [];
+    for (const item of checks) {
+      if (item && item.missing) {
+        missingPaths.push(item.relPath);
+      }
+    }
+
+    const { removedPaths, removedFaces } = this.store.prunePaths(missingPaths);
+    this.overviewCache.clear();
+    this.visibilityCache.clear();
+    return {
+      checkedPaths: trackedPaths.length,
+      removedPaths,
+      removedFaces,
+      stats: this.store.getStats(),
+    };
+  }
+
+  /**
+   * Explicitly clear a transient worker circuit-breaker error and allow new
+   * recognition tasks to restart cleanly.
+   */
+  resetWorkerError() {
+    this.worker.resetCircuitBreaker();
+    this.lastJobError = null;
+    this.overviewCache.clear();
+    return this.getStatus();
   }
 
   async stop() {
+    this.overviewCache.clear();
+    this.visibilityCache.clear();
     this.models.stop();
     await this.worker.stop();
     this.store.close();

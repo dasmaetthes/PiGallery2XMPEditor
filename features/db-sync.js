@@ -113,8 +113,8 @@ function updateTaxonomyCacheOnSave(
   const cached = taxonomyCache.get(key);
   if (!cached) return;
 
-  const oldSet = new Set(Array.isArray(oldKeywords) ? oldKeywords : []);
-  const newSet = new Set(Array.isArray(newKeywords) ? newKeywords : []);
+  const oldSet = new Set(toFlatKeywords(Array.isArray(oldKeywords) ? oldKeywords : [], delimiter));
+  const newSet = new Set(toFlatKeywords(Array.isArray(newKeywords) ? newKeywords : [], delimiter));
 
   for (const tag of oldSet) {
     if (!newSet.has(tag)) {

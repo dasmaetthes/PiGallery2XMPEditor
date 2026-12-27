@@ -47,6 +47,7 @@ const DEFAULT_MESSAGES = {
     'editor.faceSuggestedBadge': 'Suggestion · {pct}%',
     'editor.faceUnknownBadge': 'Unknown face',
     'editor.faceNewBadge': 'New face',
+    'editor.faceAdjustHint': 'Drag box to move or handles to resize',
     'editor.confirmSuggestionBtn': '✓ Confirm: {name}',
     'editor.personPlaceholder': 'Type or pick a person…',
     'editor.applyFaceBtn': 'Apply',
@@ -193,6 +194,49 @@ function clientFaceBoxIoU(a, b) {
         return 0;
     const union = a.w * a.h + b.w * b.h - inter;
     return union > 0 ? inter / union : 0;
+}
+const FACE_RESIZE_HANDLES = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
+export function computeAdjustedFaceBox(originBox, mode, dxNorm, dyNorm, minSide = 0.015) {
+    const left = clamp01(originBox.x - originBox.w / 2);
+    const top = clamp01(originBox.y - originBox.h / 2);
+    const right = clamp01(originBox.x + originBox.w / 2);
+    const bottom = clamp01(originBox.y + originBox.h / 2);
+    const origW = Math.max(0.001, right - left);
+    const origH = Math.max(0.001, bottom - top);
+    const minW = Math.min(Math.max(0.004, minSide), origW);
+    const minH = Math.min(Math.max(0.004, minSide), origH);
+    let nextLeft = left;
+    let nextTop = top;
+    let nextRight = right;
+    let nextBottom = bottom;
+    if (mode === 'move') {
+        nextLeft = Math.max(0, Math.min(1 - origW, left + dxNorm));
+        nextTop = Math.max(0, Math.min(1 - origH, top + dyNorm));
+        nextRight = nextLeft + origW;
+        nextBottom = nextTop + origH;
+    }
+    else {
+        if (mode.includes('w')) {
+            nextLeft = Math.max(0, Math.min(right - minW, left + dxNorm));
+        }
+        if (mode.includes('e')) {
+            nextRight = Math.min(1, Math.max(left + minW, right + dxNorm));
+        }
+        if (mode.includes('n')) {
+            nextTop = Math.max(0, Math.min(bottom - minH, top + dyNorm));
+        }
+        if (mode.includes('s')) {
+            nextBottom = Math.min(1, Math.max(top + minH, bottom + dyNorm));
+        }
+    }
+    const nextW = Math.max(0.001, nextRight - nextLeft);
+    const nextH = Math.max(0.001, nextBottom - nextTop);
+    return {
+        x: Math.round((nextLeft + nextW / 2) * 1e6) / 1e6,
+        y: Math.round((nextTop + nextH / 2) * 1e6) / 1e6,
+        w: Math.round(nextW * 1e6) / 1e6,
+        h: Math.round(nextH * 1e6) / 1e6,
+    };
 }
 const CLIENT_VIDEO_EXTENSIONS = [
     '.mp4',
@@ -514,8 +558,13 @@ const STYLES = `
   pointer-events: auto;
 }
 
+.face-overlay.drawing .face-box {
+  pointer-events: none;
+}
+
 .face-box {
   position: absolute;
+  box-sizing: border-box;
   pointer-events: auto;
   background: transparent;
   border: 2px solid var(--pg-primary);
@@ -529,6 +578,15 @@ const STYLES = `
 
 .face-box:hover {
   background: rgba(13, 110, 253, 0.14);
+}
+
+.face-box.editable {
+  cursor: move;
+  touch-action: none;
+}
+
+.face-box.is-adjusting {
+  transition: none;
 }
 
 .face-box.unsaved {
@@ -565,6 +623,38 @@ const STYLES = `
 .face-box.unsaved.selected {
   box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px var(--bs-success, #198754);
 }
+
+.face-handle {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2px solid var(--pg-primary);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
+  transform: translate(-50%, -50%) scale(calc(1 / var(--pg-zoom, 1)));
+  touch-action: none;
+  z-index: 4;
+}
+
+.face-handle::after {
+  content: '';
+  position: absolute;
+  inset: -7px;
+}
+
+.face-box.unsaved .face-handle {
+  border-color: var(--bs-success, #198754);
+}
+
+.face-handle-nw { left: 0%; top: 0%; cursor: nwse-resize; }
+.face-handle-n  { left: 50%; top: 0%; cursor: ns-resize; }
+.face-handle-ne { left: 100%; top: 0%; cursor: nesw-resize; }
+.face-handle-e  { left: 100%; top: 50%; cursor: ew-resize; }
+.face-handle-se { left: 100%; top: 100%; cursor: nwse-resize; }
+.face-handle-s  { left: 50%; top: 100%; cursor: ns-resize; }
+.face-handle-sw { left: 0%; top: 100%; cursor: nesw-resize; }
+.face-handle-w  { left: 0%; top: 50%; cursor: ew-resize; }
 
 .face-box-label {
   position: absolute;
@@ -746,6 +836,11 @@ const STYLES = `
 .face-status-badge {
   font-size: 0.72rem;
   font-weight: 600;
+  color: var(--pg-muted);
+}
+
+.face-adjust-hint {
+  font-size: 0.72rem;
   color: var(--pg-muted);
 }
 
@@ -1235,6 +1330,7 @@ const TEMPLATE = `
           <span class="face-status-badge" id="face-status-badge"></span>
           <button type="button" class="btn-tertiary btn-sm" id="face-close-btn"></button>
         </div>
+        <div class="face-adjust-hint" id="face-adjust-hint" hidden></div>
         <div class="face-quick-confirm" id="face-quick-confirm" hidden></div>
         <div class="autocomplete-wrap">
           <input type="text" class="form-control" id="face-name-input" autocomplete="off" />
@@ -1350,6 +1446,9 @@ export default class PiGallery2XMPEditorElement {
     activePointers = new Map();
     panSession = null;
     pinchSession = null;
+    boxEditSession = null;
+    boundBoxEditMoveHandler = null;
+    boundBoxEditEndHandler = null;
     suppressNextClick = false;
     faceNameQuery = '';
     faceHighlightIdx = -1;
@@ -1693,6 +1792,8 @@ export default class PiGallery2XMPEditorElement {
     isFaceUnsaved(face) {
         if (!face || !face.name)
             return false;
+        if (face._unsavedNew)
+            return true;
         const lowerName = String(face.name).trim().toLowerCase();
         return !this.savedConfirmedFaces.some((saved) => {
             if (String(saved.name || '').trim().toLowerCase() !== lowerName) {
@@ -1703,6 +1804,16 @@ export default class PiGallery2XMPEditorElement {
             }
             return clientFaceBoxIoU(face, saved) >= 0.65;
         });
+    }
+    isFaceBoxEditable(key, item) {
+        if (!item)
+            return false;
+        if (key === 'draft')
+            return true;
+        if (typeof key === 'string' && key.startsWith('c:')) {
+            return Boolean(item._unsavedNew);
+        }
+        return false;
     }
     hasUnsavedChanges() {
         if (this.tags.length !== this.savedTags.length ||
@@ -1832,6 +1943,7 @@ export default class PiGallery2XMPEditorElement {
             window.removeEventListener('pointercancel', this.boundWindowPointerEndHandler, true);
             this.boundWindowPointerEndHandler = null;
         }
+        this.cancelActiveBoxEdit(false);
         this.activePointers.clear();
         this.panSession = null;
         this.pinchSession = null;
@@ -2175,6 +2287,121 @@ export default class PiGallery2XMPEditorElement {
             this.drawPreviewEl = null;
         }
     }
+    applyBoxElementRect(boxEl, box) {
+        if (!boxEl || !box)
+            return;
+        boxEl.style.left = `${clamp01(box.x - box.w / 2) * 100}%`;
+        boxEl.style.top = `${clamp01(box.y - box.h / 2) * 100}%`;
+        boxEl.style.width = `${clamp01(box.w) * 100}%`;
+        boxEl.style.height = `${clamp01(box.h) * 100}%`;
+    }
+    cancelActiveBoxEdit(restoreOrigin = false) {
+        const session = this.boxEditSession;
+        if (this.boundBoxEditMoveHandler) {
+            window.removeEventListener('pointermove', this.boundBoxEditMoveHandler, true);
+            this.boundBoxEditMoveHandler = null;
+        }
+        if (this.boundBoxEditEndHandler) {
+            window.removeEventListener('pointerup', this.boundBoxEditEndHandler, true);
+            window.removeEventListener('pointercancel', this.boundBoxEditEndHandler, true);
+            this.boundBoxEditEndHandler = null;
+        }
+        this.boxEditSession = null;
+        if (!session)
+            return;
+        if (session.boxEl) {
+            session.boxEl.classList.remove('is-adjusting');
+        }
+        if (restoreOrigin && session.targetBox && session.originBox) {
+            session.targetBox.x = session.originBox.x;
+            session.targetBox.y = session.originBox.y;
+            session.targetBox.w = session.originBox.w;
+            session.targetBox.h = session.originBox.h;
+            this.applyBoxElementRect(session.boxEl, session.targetBox);
+        }
+    }
+    startFaceBoxEdit(e, boxEl, targetBox, key, mode) {
+        if (this.drawingMode || this.saving || e.button === 1 || e.button === 2 || e.altKey || this.activePointers.size >= 2) {
+            return;
+        }
+        const overlay = this.q('#face-overlay');
+        if (!overlay)
+            return;
+        const rect = overlay.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0)
+            return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.cancelActiveBoxEdit(false);
+        const originBox = {
+            x: targetBox.x,
+            y: targetBox.y,
+            w: targetBox.w,
+            h: targetBox.h,
+        };
+        const minSide = Math.max(0.008, 0.025 / Math.max(1, this.previewZoom));
+        const session = {
+            pointerId: e.pointerId,
+            boxEl,
+            targetBox,
+            key,
+            mode,
+            originBox,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            overlayWidth: rect.width,
+            overlayHeight: rect.height,
+            minSide,
+            moved: false,
+        };
+        this.boxEditSession = session;
+        boxEl.classList.add('is-adjusting');
+        this.boundBoxEditMoveHandler = (ev) => {
+            if (!this.boxEditSession || ev.pointerId !== session.pointerId)
+                return;
+            if (this.activePointers.size >= 2 || this.pinchSession) {
+                this.cancelActiveBoxEdit(true);
+                return;
+            }
+            const dxPx = ev.clientX - session.startClientX;
+            const dyPx = ev.clientY - session.startClientY;
+            if (!session.moved && Math.hypot(dxPx, dyPx) > 2) {
+                session.moved = true;
+            }
+            if (!session.moved)
+                return;
+            ev.preventDefault();
+            const next = computeAdjustedFaceBox(
+                session.originBox,
+                session.mode,
+                dxPx / session.overlayWidth,
+                dyPx / session.overlayHeight,
+                session.minSide
+            );
+            session.targetBox.x = next.x;
+            session.targetBox.y = next.y;
+            session.targetBox.w = next.w;
+            session.targetBox.h = next.h;
+            this.applyBoxElementRect(session.boxEl, session.targetBox);
+        };
+        this.boundBoxEditEndHandler = (ev) => {
+            if (!this.boxEditSession || ev.pointerId !== session.pointerId)
+                return;
+            const wasMoved = session.moved;
+            const isCancel = ev.type === 'pointercancel';
+            this.cancelActiveBoxEdit(isCancel);
+            if (!isCancel && wasMoved) {
+                this.suppressNextClick = true;
+                if (session.key.startsWith('c:')) {
+                    this.userEditedFaces = true;
+                    this.clearSaveError();
+                }
+            }
+        };
+        window.addEventListener('pointermove', this.boundBoxEditMoveHandler, true);
+        window.addEventListener('pointerup', this.boundBoxEditEndHandler, true);
+        window.addEventListener('pointercancel', this.boundBoxEditEndHandler, true);
+    }
     bindPreviewZoomHandlers() {
         const stage = this.q('#photo-stage');
         const zoomControls = this.q('#zoom-controls');
@@ -2239,6 +2466,7 @@ export default class PiGallery2XMPEditorElement {
             if (this.activePointers.size === 2) {
                 // Two-finger pinch-to-zoom + pan (works even in drawingMode)
                 this.cancelActiveDrawPreview();
+                this.cancelActiveBoxEdit(true);
                 this.panSession = null;
                 const pts = Array.from(this.activePointers.values());
                 const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
@@ -2253,9 +2481,14 @@ export default class PiGallery2XMPEditorElement {
                 stage.setPointerCapture?.(e.pointerId);
                 return;
             }
+            const onEditableFace =
+                !this.drawingMode &&
+                target instanceof Element &&
+                Boolean(target.closest('.face-handle, .face-box.editable'));
             const wantsPan =
                 this.previewZoom > 1.001 &&
-                (!this.drawingMode || e.button === 1 || e.altKey);
+                (!this.drawingMode || e.button === 1 || e.altKey) &&
+                (!onEditableFace || e.button === 1 || e.altKey);
             if (wantsPan && this.activePointers.size === 1) {
                 if (e.button === 1 || e.altKey) {
                     e.preventDefault();
@@ -2514,6 +2747,7 @@ export default class PiGallery2XMPEditorElement {
                     w: selected.item.w,
                     h: selected.item.h,
                     status: 'confirmed',
+                    _unsavedNew: true,
                 },
             ];
             this.draftNewBox = null;
@@ -2702,6 +2936,13 @@ export default class PiGallery2XMPEditorElement {
                 }
                 this.savedTags = [...this.tags];
                 this.savedRating = this.rating;
+                this.confirmedFaces = this.confirmedFaces.map((f) => {
+                    if (!f._unsavedNew)
+                        return f;
+                    const next = { ...f };
+                    delete next._unsavedNew;
+                    return next;
+                });
                 this.savedConfirmedFaces = this.confirmedFaces.map((f) => ({ ...f }));
                 this.dismissedFaceIds = [];
                 this.draftNewBox = null;
@@ -2763,6 +3004,13 @@ export default class PiGallery2XMPEditorElement {
                     return;
                 this.savedTags = [...this.tags];
                 this.savedRating = this.rating;
+                this.confirmedFaces = this.confirmedFaces.map((f) => {
+                    if (!f._unsavedNew)
+                        return f;
+                    const next = { ...f };
+                    delete next._unsavedNew;
+                    return next;
+                });
                 this.savedConfirmedFaces = this.confirmedFaces.map((f) => ({ ...f }));
                 this.dismissedFaceIds = [];
                 this.draftNewBox = null;
@@ -2828,6 +3076,7 @@ export default class PiGallery2XMPEditorElement {
             this.faceProblem = res.problem || null;
             if (!this.userEditedFaces && Array.isArray(res.regions)) {
                 this.confirmedFaces = res.regions.map((r) => ({ ...r }));
+                this.savedConfirmedFaces = this.confirmedFaces.map((r) => ({ ...r }));
             }
             const dismissedSet = new Set(this.dismissedFaceIds);
             const rawSuggestions = Array.isArray(res.suggestions) ? res.suggestions : [];
@@ -2940,38 +3189,77 @@ export default class PiGallery2XMPEditorElement {
         overlay.classList.toggle('drawing', this.drawingMode);
         const showOverlay = this.showFaceBoxes || this.drawingMode;
         overlay.hidden = !showOverlay;
+        this.cancelActiveBoxEdit(false);
         overlay.replaceChildren();
         if (showOverlay) {
-            const makeBoxEl = (box, cls, labelText, key) => {
-                const btn = el('button', `face-box ${cls}${this.selectedFaceKey === key ? ' selected' : ''}`);
-                btn.type = 'button';
-                btn.style.left = `${clamp01(box.x - box.w / 2) * 100}%`;
-                btn.style.top = `${clamp01(box.y - box.h / 2) * 100}%`;
-                btn.style.width = `${clamp01(box.w) * 100}%`;
-                btn.style.height = `${clamp01(box.h) * 100}%`;
-                btn.setAttribute('aria-label', labelText);
+            const makeBoxEl = (box, cls, labelText, key, editable = false) => {
+                const isSelected = this.selectedFaceKey === key;
+                const boxEl = el(
+                    'div',
+                    `face-box ${cls}${editable ? ' editable' : ''}${isSelected ? ' selected' : ''}`
+                );
+                boxEl.setAttribute('role', 'button');
+                boxEl.tabIndex = 0;
+                this.applyBoxElementRect(boxEl, box);
+                boxEl.setAttribute('aria-label', labelText);
                 const lbl = el('span', 'face-box-label', labelText);
-                btn.appendChild(lbl);
-                btn.addEventListener('click', (e) => {
+                boxEl.appendChild(lbl);
+                if (editable) {
+                    boxEl.addEventListener('pointerdown', (e) => {
+                        if (e.target instanceof Element && e.target.closest('.face-handle'))
+                            return;
+                        this.startFaceBoxEdit(e, boxEl, box, key, 'move');
+                    });
+                    if (isSelected) {
+                        for (const dir of FACE_RESIZE_HANDLES) {
+                            const handle = el('span', `face-handle face-handle-${dir}`);
+                            handle.dataset.dir = dir;
+                            handle.addEventListener('pointerdown', (e) => {
+                                this.startFaceBoxEdit(e, boxEl, box, key, dir);
+                            });
+                            boxEl.appendChild(handle);
+                        }
+                    }
+                }
+                boxEl.addEventListener('click', (e) => {
                     if (this.drawingMode)
                         return;
                     e.stopPropagation();
+                    if (e.target instanceof Element && e.target.closest('.face-handle')) {
+                        return;
+                    }
+                    if (this.selectedFaceKey === key) {
+                        return;
+                    }
                     this.selectFace(key);
                 });
-                return btn;
+                boxEl.addEventListener('keydown', (e) => {
+                    if (this.drawingMode)
+                        return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        this.selectFace(key);
+                    }
+                });
+                return boxEl;
             };
             this.confirmedFaces.forEach((face, idx) => {
+                const key = `c:${idx}`;
                 const isUnsaved = this.isFaceUnsaved(face);
-                overlay.appendChild(makeBoxEl(face, isUnsaved ? 'confirmed unsaved' : 'confirmed', face.name, `c:${idx}`));
+                const isEditable = this.isFaceBoxEditable(key, face);
+                overlay.appendChild(
+                    makeBoxEl(face, isUnsaved ? 'confirmed unsaved' : 'confirmed', face.name, key, isEditable)
+                );
             });
             for (const s of this.faceSuggestions) {
                 const isSuggested = Boolean(s.suggestedName);
                 const pct = Math.round((s.confidence || 0) * 100);
                 const label = isSuggested ? `${s.suggestedName} · ${pct}%` : '?';
-                overlay.appendChild(makeBoxEl(s, isSuggested ? 'suggested' : 'unknown', label, `s:${s.id}`));
+                overlay.appendChild(makeBoxEl(s, isSuggested ? 'suggested' : 'unknown', label, `s:${s.id}`, false));
             }
             if (this.draftNewBox) {
-                overlay.appendChild(makeBoxEl(this.draftNewBox, 'unknown', '?', 'draft'));
+                overlay.appendChild(makeBoxEl(this.draftNewBox, 'unknown', '?', 'draft', true));
             }
         }
         // Compact face chips list under toolbar (easy selection even with overlapping boxes)
@@ -3009,6 +3297,7 @@ export default class PiGallery2XMPEditorElement {
         }
         editorCard.hidden = false;
         const badge = this.q('#face-status-badge');
+        const adjustHint = this.q('#face-adjust-hint');
         const quickRow = this.q('#face-quick-confirm');
         const removeBtn = this.q('#face-remove-btn');
         const applyBtn = this.q('#face-apply-btn');
@@ -3017,6 +3306,11 @@ export default class PiGallery2XMPEditorElement {
         closeBtn.textContent = this.tr('editor.closeFaceBtn');
         applyBtn.textContent = this.tr('editor.applyFaceBtn');
         nameInput.placeholder = this.tr('editor.personPlaceholder');
+        const selectedEditable = this.isFaceBoxEditable(this.selectedFaceKey, selected.item);
+        if (adjustHint) {
+            adjustHint.hidden = !selectedEditable;
+            adjustHint.textContent = this.tr('editor.faceAdjustHint');
+        }
         quickRow.replaceChildren();
         quickRow.hidden = true;
         if (selected.type === 'confirmed') {

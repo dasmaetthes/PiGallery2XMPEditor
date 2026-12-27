@@ -7,6 +7,16 @@ const WORKER_SCRIPT = path.join(__dirname, 'face-worker.js');
 const DEFAULT_IDLE_SHUTDOWN_MS = 60 * 1000;
 const TASK_TIMEOUT_MS = 90 * 1000;
 const MAX_CONSECUTIVE_CRASHES = 3;
+const TRANSIENT_COOLDOWN_MS = 5 * 60 * 1000;
+
+function isFatalWorkerErrorMessage(msg) {
+  const text = String(msg || '');
+  return (
+    text.includes('Alpine Linux') ||
+    text.includes('onnxruntime-node') ||
+    text.includes('sharp image decoder unavailable')
+  );
+}
 
 /**
  * Manages the isolated ONNX worker child process (exact pattern from
@@ -28,18 +38,28 @@ class FaceWorkerProcess {
     this.queue = Promise.resolve();
     this.idleTimer = null;
     this.crashCount = 0;
-    this.permanentError = null;
+    this.fatalError = null;
+    this.transientError = null;
+    this.transientBreakerUntil = 0;
     this.stopped = false;
   }
 
   getStatus() {
-    if (this.permanentError) {
-      return { state: 'error', error: this.permanentError };
+    if (this.fatalError) {
+      return { state: 'error', error: this.fatalError, recoverable: false };
+    }
+    if (this.transientError) {
+      if (Date.now() < this.transientBreakerUntil) {
+        return { state: 'error', error: this.transientError, recoverable: true };
+      }
+      this.transientError = null;
+      this.transientBreakerUntil = 0;
+      this.crashCount = 0;
     }
     if (this.child && this.childReady) {
-      return { state: 'running', error: null };
+      return { state: 'running', error: null, recoverable: false };
     }
-    return { state: 'idle', error: null };
+    return { state: 'idle', error: null, recoverable: false };
   }
 
   clearIdleTimer() {
@@ -117,8 +137,16 @@ class FaceWorkerProcess {
     if (this.stopped) {
       throw new Error('Face worker has been shut down');
     }
-    if (this.permanentError) {
-      throw new Error(this.permanentError);
+    if (this.fatalError) {
+      throw new Error(this.fatalError);
+    }
+    if (this.transientError) {
+      if (Date.now() < this.transientBreakerUntil) {
+        throw new Error(this.transientError);
+      }
+      this.transientError = null;
+      this.transientBreakerUntil = 0;
+      this.crashCount = 0;
     }
 
     const modelKey = `${yunetPath}|${sfacePath}`;
@@ -216,12 +244,11 @@ class FaceWorkerProcess {
       this.killChild('init failed');
       this.crashCount++;
       const msg = (err && err.message) || String(err);
-      if (
-        msg.includes('Alpine Linux') ||
-        msg.includes('onnxruntime-node') ||
-        this.crashCount >= MAX_CONSECUTIVE_CRASHES
-      ) {
-        this.permanentError = msg;
+      if (isFatalWorkerErrorMessage(msg)) {
+        this.fatalError = msg;
+      } else if (this.crashCount >= MAX_CONSECUTIVE_CRASHES) {
+        this.transientError = msg;
+        this.transientBreakerUntil = Date.now() + TRANSIENT_COOLDOWN_MS;
       }
       throw err;
     }
@@ -234,7 +261,23 @@ class FaceWorkerProcess {
         await this.ensureStarted(yunetPath, sfacePath, threads);
         const result = await this.sendRequest(requestPayload);
         this.crashCount = 0;
+        this.transientError = null;
+        this.transientBreakerUntil = 0;
         return result;
+      } catch (err) {
+        const msg = (err && err.message) || String(err);
+        if (
+          !this.stopped &&
+          !this.fatalError &&
+          (msg.includes('exited unexpectedly') || msg.includes('timed out'))
+        ) {
+          this.crashCount += 1;
+          if (this.crashCount >= MAX_CONSECUTIVE_CRASHES) {
+            this.transientError = msg;
+            this.transientBreakerUntil = Date.now() + TRANSIENT_COOLDOWN_MS;
+          }
+        }
+        throw err;
       } finally {
         this.scheduleIdleShutdown();
       }
@@ -270,7 +313,8 @@ class FaceWorkerProcess {
 
   resetCircuitBreaker() {
     this.crashCount = 0;
-    this.permanentError = null;
+    this.transientError = null;
+    this.transientBreakerUntil = 0;
   }
 
   async stop() {

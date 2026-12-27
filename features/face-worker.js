@@ -144,7 +144,7 @@ function isPlausibleFaceDetection(left, top, right, bottom, landmarks, imgW, img
   const maxSide = Math.max(bw, bh);
 
   const eyeDist = Math.hypot(leftEye[0] - rightEye[0], leftEye[1] - rightEye[1]);
-  if (eyeDist < minSide * 0.12 || eyeDist > maxSide * 0.95) {
+  if (eyeDist < minSide * 0.08 || eyeDist > maxSide * 0.95) {
     return false;
   }
 
@@ -168,7 +168,7 @@ function isPlausibleFaceDetection(left, top, right, bottom, landmarks, imgW, img
     return false;
   }
   const perp = Math.abs(noseRelX * axisY - noseRelY * axisX) / axisLen;
-  if (perp > maxSide * 0.65) {
+  if (perp > maxSide * 0.72) {
     return false;
   }
 
@@ -443,6 +443,36 @@ function cropBoxToSFaceTensor(rgbBuffer, imgW, imgH, normBox) {
 }
 
 /**
+ * Horizontally mirror a 3x112x112 CHW SFace tensor so left- and right-facing
+ * 3/4 profiles produce mirror-invariant embeddings via flip-TTA averaging.
+ */
+function flipSFaceTensorHorizontal(tensorData, size = 112) {
+  const plane = size * size;
+  const flipped = new Float32Array(3 * plane);
+  for (let c = 0; c < 3; c++) {
+    const chOff = c * plane;
+    for (let v = 0; v < size; v++) {
+      const rowOff = chOff + v * size;
+      for (let u = 0; u < size; u++) {
+        flipped[rowOff + (size - 1 - u)] = tensorData[rowOff + u];
+      }
+    }
+  }
+  return flipped;
+}
+
+function mergeNormalizedEmbeddings(embA, embB) {
+  if (!embA || !embB || embA.length !== embB.length) {
+    return embA ? l2Normalize(embA) : embB ? l2Normalize(embB) : [];
+  }
+  const sum = new Float32Array(embA.length);
+  for (let i = 0; i < embA.length; i++) {
+    sum[i] = embA[i] + embB[i];
+  }
+  return l2Normalize(sum);
+}
+
+/**
  * Convert an RGB uint8 sub-region (ox, oy, tw, th) of an image (fullW x fullH x 3)
  * into YuNet's BGR CHW Float32Array (values 0..255), zero-padded on the right/bottom
  * to (targetPadW, targetPadH) when the model has fixed input dimensions (e.g. 640x640)
@@ -630,13 +660,14 @@ if (require.main === module) {
     sfaceSession = await ort.InferenceSession.create(msg.sfacePath, sessionOpts);
   }
 
+  const MAX_INPUT_PIXELS = 268402689; // ~268 MP ceiling: allows high-res panoramas while blocking decompression bombs
+
   async function decodeImageRgb(imagePath, maxSide = YUNET_MAX_SIDE) {
     const targetSide = clamp(
       Math.round(Number(maxSide) || YUNET_MAX_SIDE),
       320,
       1600
     );
-    const MAX_INPUT_PIXELS = 268402689; // ~268 MP ceiling: allows high-res panoramas while blocking decompression bombs
     const { data, info } = await sharp(imagePath, {
       failOn: 'none',
       limitInputPixels: MAX_INPUT_PIXELS,
@@ -664,13 +695,17 @@ if (require.main === module) {
     };
   }
 
-  async function runSFace(sfaceTensorData) {
+  async function runSFaceSingle(sfaceTensorData) {
     const inputName = sfaceSession.inputNames[0];
     const outputName = sfaceSession.outputNames[0];
     const tensor = new ort.Tensor('float32', sfaceTensorData, [1, 3, 112, 112]);
     const out = await sfaceSession.run({ [inputName]: tensor });
     const vec = out[outputName].data;
     return l2Normalize(vec);
+  }
+
+  async function runSFace(sfaceTensorData) {
+    return runSFaceSingle(sfaceTensorData);
   }
 
   async function runYuNetOnRegion(rgb, fullW, ox, oy, tw, th, scoreThreshold) {
@@ -772,10 +807,8 @@ if (require.main === module) {
     const faces = [];
 
     for (const det of detections) {
-      let sfaceInput = warpFaceToSFaceTensor(rgb, width, height, det.landmarks);
-      if (!sfaceInput) {
-        sfaceInput = cropBoxToSFaceTensor(rgb, width, height, det);
-      }
+      const sfaceInput = warpFaceToSFaceTensor(rgb, width, height, det.landmarks);
+      if (!sfaceInput) continue;
       const embedding = await runSFace(sfaceInput);
       faces.push({
         x: det.x,
@@ -784,6 +817,7 @@ if (require.main === module) {
         h: det.h,
         score: det.score,
         embedding,
+        aligned: true,
       });
     }
 
@@ -797,15 +831,34 @@ if (require.main === module) {
           id: box.id,
           matchedFaceIndex: faces.indexOf(matched),
           embedding: matched.embedding,
+          aligned: true,
         });
       } else {
-        const cropTensor = cropBoxToSFaceTensor(rgb, width, height, box);
-        const embedding = await runSFace(cropTensor);
-        extraEmbeddings.push({
-          id: box.id,
-          matchedFaceIndex: -1,
-          embedding,
-        });
+        const alignedTensor = await tryLocalCropAlignment(
+          msg.imagePath,
+          rgb,
+          width,
+          height,
+          box
+        );
+        if (alignedTensor) {
+          const embedding = await runSFace(alignedTensor);
+          extraEmbeddings.push({
+            id: box.id,
+            matchedFaceIndex: -1,
+            embedding,
+            aligned: true,
+          });
+        } else {
+          // Never pollute person prototypes with unaligned crops when YuNet
+          // could not locate facial landmarks (e.g. back of head / occluded).
+          extraEmbeddings.push({
+            id: box.id,
+            matchedFaceIndex: -1,
+            embedding: null,
+            aligned: false,
+          });
+        }
       }
     }
 
@@ -817,14 +870,140 @@ if (require.main === module) {
     };
   }
 
+  async function tryLocalCropAlignment(imagePath, rgb, width, height, box) {
+    try {
+      const boxW = Math.max(0.01, Number(box.w) || 0.1);
+      const boxH = Math.max(0.01, Number(box.h) || 0.1);
+      const padScale = 2.2;
+      const cropHalfW = Math.min(0.5, (boxW * padScale) / 2);
+      const cropHalfH = Math.min(0.5, (boxH * padScale) / 2);
+      const nx1 = clamp(box.x - cropHalfW, 0, 1);
+      const ny1 = clamp(box.y - cropHalfH, 0, 1);
+      const nx2 = clamp(box.x + cropHalfW, 0, 1);
+      const ny2 = clamp(box.y + cropHalfH, 0, 1);
+      const nw = nx2 - nx1;
+      const nh = ny2 - ny1;
+      if (nw < 0.02 || nh < 0.02) return null;
+
+      // Target box coordinates expressed inside the local crop [0..1]
+      const localTargetBox = {
+        x: clamp((box.x - nx1) / nw, 0, 1),
+        y: clamp((box.y - ny1) / nh, 0, 1),
+        w: clamp(boxW / nw, 0.01, 1),
+        h: clamp(boxH / nh, 0.01, 1),
+      };
+
+      // Decode a crisp 320px local crop (from higher-res source when small in 640px image)
+      let cropRgb = null;
+      let cropW = 0;
+      let cropH = 0;
+      const decodedSmall = boxW * width < 56 || boxH * height < 56;
+      if (decodedSmall && imagePath) {
+        const meta = await sharp(imagePath, {
+          failOn: 'none',
+          limitInputPixels: MAX_INPUT_PIXELS,
+        }).metadata();
+        const rotated = meta && (meta.orientation === 5 || meta.orientation === 6 || meta.orientation === 7 || meta.orientation === 8);
+        const origW = rotated ? meta.height : meta.width;
+        const origH = rotated ? meta.width : meta.height;
+        if (origW >= 4 && origH >= 4 && (origW > width + 32 || origH > height + 32)) {
+          const left = clamp(Math.floor(nx1 * origW), 0, origW - 2);
+          const top = clamp(Math.floor(ny1 * origH), 0, origH - 2);
+          const extractW = clamp(Math.round(nw * origW), 2, origW - left);
+          const extractH = clamp(Math.round(nh * origH), 2, origH - top);
+          const res = await sharp(imagePath, {
+            failOn: 'none',
+            limitInputPixels: MAX_INPUT_PIXELS,
+          })
+            .rotate()
+            .extract({ left, top, width: extractW, height: extractH })
+            .resize({ width: 320, height: 320, fit: 'inside', withoutEnlargement: false })
+            .removeAlpha()
+            .toColorspace('srgb')
+            .raw()
+            .toBuffer({ resolveWithObject: true });
+          cropRgb = res.data;
+          cropW = res.info.width;
+          cropH = res.info.height;
+        }
+      }
+
+      if (!cropRgb && width >= 4 && height >= 4) {
+        const left = clamp(Math.floor(nx1 * width), 0, width - 2);
+        const top = clamp(Math.floor(ny1 * height), 0, height - 2);
+        const extractW = clamp(Math.round(nw * width), 2, width - left);
+        const extractH = clamp(Math.round(nh * height), 2, height - top);
+        const res = await sharp(rgb, { raw: { width, height, channels: 3 } })
+          .extract({ left, top, width: extractW, height: extractH })
+          .resize({ width: 320, height: 320, fit: 'inside', withoutEnlargement: false })
+          .raw()
+          .toBuffer({ resolveWithObject: true });
+        cropRgb = res.data;
+        cropW = res.info.width;
+        cropH = res.info.height;
+      }
+
+      if (!cropRgb || cropW < 32 || cropH < 32) return null;
+      const localDets = await runYuNetOnRegion(cropRgb, cropW, 0, 0, cropW, cropH, 0.5);
+      let bestLocal = null;
+      let bestScore = 0.3;
+      for (const det of localDets) {
+        const dx = Math.abs(det.x - localTargetBox.x);
+        const dy = Math.abs(det.y - localTargetBox.y);
+        if (dx > localTargetBox.w * 0.65 || dy > localTargetBox.h * 0.65) {
+          continue;
+        }
+        const iou = boxIoU(det, localTargetBox);
+        if (iou >= bestScore) {
+          bestScore = iou;
+          bestLocal = det;
+        }
+      }
+      if (!bestLocal || !bestLocal.landmarks) return null;
+      return warpFaceToSFaceTensor(cropRgb, cropW, cropH, bestLocal.landmarks);
+    } catch {
+      return null;
+    }
+  }
+
   async function handleEmbedBoxes(msg) {
     const { rgb, width, height } = await decodeImageRgb(msg.imagePath);
     const boxes = Array.isArray(msg.boxes) ? msg.boxes : [];
+    if (boxes.length === 0) return { results: [] };
+
+    // Run YuNet once on the decoded image so existing XMP/DB and manually drawn
+    // boxes get proper 5-point landmark alignment matching newly scanned faces.
+    let detections = [];
+    try {
+      detections = await detectFacesWithYuNet(rgb, width, height, 0.6);
+    } catch {
+      detections = [];
+    }
+
     const results = [];
     for (const box of boxes) {
-      const cropTensor = cropBoxToSFaceTensor(rgb, width, height, box);
-      const embedding = await runSFace(cropTensor);
-      results.push({ id: box.id, embedding });
+      let bestDet = null;
+      let bestIoU = 0.3;
+      for (const det of detections) {
+        const iou = boxIoU(det, box);
+        if (iou >= bestIoU) {
+          bestIoU = iou;
+          bestDet = det;
+        }
+      }
+      let sfaceInput =
+        bestDet && bestDet.landmarks
+          ? warpFaceToSFaceTensor(rgb, width, height, bestDet.landmarks)
+          : null;
+      if (!sfaceInput) {
+        sfaceInput = await tryLocalCropAlignment(msg.imagePath, rgb, width, height, box);
+      }
+      if (!sfaceInput) {
+        results.push({ id: box.id, embedding: null, aligned: false });
+        continue;
+      }
+      const embedding = await runSFace(sfaceInput);
+      results.push({ id: box.id, embedding, aligned: true });
     }
     return { results };
   }
@@ -882,6 +1061,8 @@ module.exports = {
   estimateSimilarityTransform2D,
   warpFaceToSFaceTensor,
   cropBoxToSFaceTensor,
+  flipSFaceTensorHorizontal,
+  mergeNormalizedEmbeddings,
   rgbToYuNetBgrTensor,
   rgbRegionToYuNetBgrTensor,
   resolveYuNetInputDims,

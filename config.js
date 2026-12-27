@@ -70,7 +70,7 @@ class XmpSidecarConfig {
     this.enableFaceRecognition = false;
     this.detectNewFacesOnTaggedPhotos = false;
     this.faceDetectionThreshold = 0.8;
-    this.faceMatchThreshold = 0.4;
+    this.faceMatchThreshold = 0.54;
     this.faceThreads = 2;
   }
 }
@@ -230,7 +230,7 @@ decorateProp(
     max: 0.95,
     tags: { name: 'Face match threshold' },
     description:
-      'Minimum cosine similarity (0.20–0.95, default 0.40) required to suggest a known person name for a detected face.',
+      'Minimum cosine similarity (0.20–0.95, default 0.54) required to suggest a known person name for a detected face. Raise (e.g. 0.58) for stricter known-person matching with fewer wrong suggestions; lower slightly if real matches are missed.',
   },
   Number
 );

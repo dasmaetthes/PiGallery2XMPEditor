@@ -11,6 +11,11 @@ const DEFAULT_DB_PATH = path.join(DATA_DIR, 'faces.db');
 const DEFAULT_JSON_PATH = path.join(DATA_DIR, 'faces.json');
 const EMBEDDING_DIM = 128;
 const MAX_EXEMPLARS_PER_PERSON = 16;
+const MAX_SUB_PROTOTYPES_PER_PERSON = 3;
+const SUB_PROTOTYPE_CLUSTER_SIM = 0.62;
+const SUB_PROTOTYPE_MIN_SAMPLES = 3;
+const SUB_PROTOTYPE_MAX_EXEMPLARS = 6;
+const SUB_PROTOTYPE_MIN_PRIMARY_SIM = 0.38;
 
 function loadBetterSqlite3() {
   const candidates = [
@@ -61,11 +66,171 @@ function bufferToEmbedding(buf) {
 }
 
 function cosineDot(a, b) {
-  let sum = 0;
-  for (let i = 0; i < EMBEDDING_DIM; i++) {
-    sum += a[i] * b[i];
+  let sum0 = 0;
+  let sum1 = 0;
+  let sum2 = 0;
+  let sum3 = 0;
+  for (let i = 0; i < EMBEDDING_DIM; i += 4) {
+    sum0 += a[i] * b[i];
+    sum1 += a[i + 1] * b[i + 1];
+    sum2 += a[i + 2] * b[i + 2];
+    sum3 += a[i + 3] * b[i + 3];
   }
-  return sum;
+  return sum0 + sum1 + sum2 + sum3;
+}
+
+function selectDiverseExemplars(selectionSource, maxCount, centroid = null) {
+  const items = selectionSource.map((entry) => {
+    if (entry && entry.emb) return entry;
+    return {
+      emb: entry,
+      sim: centroid ? cosineDot(entry, centroid) : 0.75,
+    };
+  });
+  const exemplars = [];
+  if (items.length <= maxCount) {
+    for (const item of items) exemplars.push(item.emb);
+    return exemplars;
+  }
+  exemplars.push(items[0].emb);
+  const used = new Set([0]);
+  while (exemplars.length < maxCount) {
+    let bestIdx = -1;
+    let bestUtility = -Infinity;
+    for (let i = 1; i < items.length; i++) {
+      if (used.has(i)) continue;
+      const cand = items[i];
+      let maxSimToChosen = -1;
+      for (const ex of exemplars) {
+        const s = cosineDot(cand.emb, ex);
+        if (s > maxSimToChosen) maxSimToChosen = s;
+      }
+      // Prefer distinct poses while favoring candidates closer to the coherent
+      // centroid so fringe outliers cannot crowd exemplars.
+      const dupPenalty = maxSimToChosen > 0.93 ? 0.3 : 0;
+      const utility = cand.sim * 0.45 - maxSimToChosen * 0.55 - dupPenalty;
+      if (utility > bestUtility) {
+        bestUtility = utility;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) break;
+    used.add(bestIdx);
+    exemplars.push(items[bestIdx].emb);
+  }
+  return exemplars;
+}
+
+function computeSeedCentroid(embeddings) {
+  const sum = new Float32Array(EMBEDDING_DIM);
+  for (const emb of embeddings) {
+    for (let i = 0; i < EMBEDDING_DIM; i++) {
+      sum[i] += emb[i];
+    }
+  }
+  const meanCentroid = normalizeEmbedding(sum);
+  if (!meanCentroid || embeddings.length < 4) {
+    return meanCentroid;
+  }
+
+  const strongCount = embeddings.reduce(
+    (acc, e) => acc + (cosineDot(e, meanCentroid) >= 0.54 ? 1 : 0),
+    0
+  );
+  if (strongCount >= Math.max(3, Math.ceil(embeddings.length * 0.5))) {
+    return meanCentroid;
+  }
+
+  // If minority outliers skewed the naive average, locate the densest local
+  // cluster center across candidates and refine the seed centroid from its inliers.
+  const candCount = Math.min(embeddings.length, 48);
+  const step = Math.max(1, Math.floor(embeddings.length / candCount));
+  let bestNeighbors = null;
+  let bestDensity = -1;
+  for (let i = 0; i < embeddings.length; i += step) {
+    const anchor = embeddings[i];
+    const neighbors = [];
+    let density = 0;
+    for (let j = 0; j < embeddings.length; j++) {
+      const s = cosineDot(anchor, embeddings[j]);
+      if (s >= 0.54) {
+        neighbors.push(embeddings[j]);
+        density += s;
+      }
+    }
+    if (
+      neighbors.length > (bestNeighbors ? bestNeighbors.length : 0) ||
+      (bestNeighbors &&
+        neighbors.length === bestNeighbors.length &&
+        density > bestDensity)
+    ) {
+      bestNeighbors = neighbors;
+      bestDensity = density;
+    }
+  }
+
+  if (bestNeighbors && bestNeighbors.length >= 2) {
+    const denseSum = new Float32Array(EMBEDDING_DIM);
+    for (const emb of bestNeighbors) {
+      for (let i = 0; i < EMBEDDING_DIM; i++) {
+        denseSum[i] += emb[i];
+      }
+    }
+    return normalizeEmbedding(denseSum) || meanCentroid;
+  }
+  return meanCentroid;
+}
+
+function scoreEmbeddingAgainstProfile(emb, centroid, exemplars, isSubPrototype = false) {
+  const centroidSim = cosineDot(emb, centroid);
+  let ex1 = -1;
+  let ex2 = -1;
+  let ex3 = -1;
+  for (const ex of exemplars) {
+    const sim = cosineDot(emb, ex);
+    if (sim > ex1) {
+      ex3 = ex2;
+      ex2 = ex1;
+      ex1 = sim;
+    } else if (sim > ex2) {
+      ex3 = ex2;
+      ex2 = sim;
+    } else if (sim > ex3) {
+      ex3 = sim;
+    }
+  }
+
+  const exCount = exemplars.length;
+  if (isSubPrototype) {
+    if (exCount < SUB_PROTOTYPE_MIN_SAMPLES) {
+      return Math.min(centroidSim, 0.35);
+    }
+    const top3Mean = (ex1 + ex2 + ex3) / 3;
+    if (centroidSim < 0.5 || top3Mean < 0.5) {
+      return Math.min(centroidSim, top3Mean);
+    }
+    const consensus = centroidSim * 0.55 + top3Mean * 0.45;
+    return Math.min(consensus, centroidSim + 0.02, ex2 + 0.04, ex1 * 0.93);
+  }
+
+  if (exCount >= 3) {
+    if (centroidSim < 0.42) {
+      return centroidSim;
+    }
+    const top3Mean = (ex1 + ex2 + ex3) / 3;
+    const consensus = centroidSim * 0.55 + top3Mean * 0.45;
+    return Math.min(consensus, centroidSim + 0.04, ex1 * 0.93, ex2 + 0.06);
+  }
+
+  if (exCount === 2) {
+    const top2Mean = (ex1 + ex2) / 2;
+    if (centroidSim < 0.42 || ex2 < 0.34) {
+      return Math.min(centroidSim, top2Mean + 0.04);
+    }
+    return Math.min(centroidSim * 0.6 + top2Mean * 0.4, centroidSim + 0.03, ex1 * 0.94);
+  }
+
+  return centroidSim;
 }
 
 function generateFaceId() {
@@ -119,10 +284,19 @@ class FaceStore {
     this.jsonDirty = false;
 
     // In-memory person prototype cache for < 1ms matching
-    // Map<lowerName, { name, count, centroid: Float32Array, exemplars: Float32Array[] }>
+    // Map<lowerName, { name, count, centroid, exemplars, subPrototypes }>
     this.prototypes = new Map();
     this.prototypesDirty = true;
+    this.dataRevision = 1;
     this.initialized = false;
+  }
+
+  getDataRevision() {
+    return this.dataRevision;
+  }
+
+  bumpRevision() {
+    this.dataRevision += 1;
   }
 
   init() {
@@ -159,6 +333,8 @@ class FaceStore {
           );
           CREATE INDEX IF NOT EXISTS idx_face_entries_path ON face_entries(relative_path);
           CREATE INDEX IF NOT EXISTS idx_face_entries_status ON face_entries(status);
+          CREATE INDEX IF NOT EXISTS idx_face_entries_status_updated ON face_entries(status, updated_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_face_entries_status_person ON face_entries(status, person_name);
         `);
 
         const scannedCols = this.db.pragma('table_info(scanned_photos)');
@@ -215,6 +391,16 @@ class FaceStore {
              ORDER BY updated_at DESC
              LIMIT ?`
           ),
+          getAllDismissed: this.db.prepare(
+            `SELECT id, relative_path, source, status, person_name, x, y, w, h, det_score, embedding, updated_at
+             FROM face_entries
+             WHERE status = 'dismissed'
+             ORDER BY updated_at DESC
+             LIMIT ?`
+          ),
+          deleteFaceByPathAndId: this.db.prepare(
+            'DELETE FROM face_entries WHERE id = ? AND relative_path = ?'
+          ),
           getFaceByPathAndId: this.db.prepare(
             `SELECT id, relative_path, source, status, person_name, x, y, w, h, det_score, embedding, updated_at
              FROM face_entries
@@ -230,6 +416,19 @@ class FaceStore {
           ),
           countByStatus: this.db.prepare(
             'SELECT status, COUNT(*) AS cnt FROM face_entries GROUP BY status'
+          ),
+          getStatusBoxes: this.db.prepare(
+            `SELECT relative_path, status, x, y, w, h
+             FROM face_entries
+             WHERE status IN ('confirmed', 'dismissed')`
+          ),
+          getAllTrackedPaths: this.db.prepare(
+            `SELECT relative_path FROM scanned_photos
+             UNION
+             SELECT DISTINCT relative_path FROM face_entries`
+          ),
+          deleteScannedByPath: this.db.prepare(
+            'DELETE FROM scanned_photos WHERE relative_path = ?'
           ),
         };
         this.mode = 'sqlite';
@@ -478,6 +677,7 @@ class FaceStore {
       this.scheduleJsonFlush();
     }
     this.prototypesDirty = true;
+    this.bumpRevision();
     return cleanEntries;
   }
 
@@ -589,6 +789,11 @@ class FaceStore {
       const id = matched ? matched.id : generateFaceId();
       if (matched) consumedIds.add(matched.id);
 
+      const boxMovedSignificantly =
+        matched && faceBoxIoU(matched, region) < 0.72;
+      const preservedEmbedding =
+        matched && !boxMovedSignificantly ? matched.embedding : null;
+
       const entry = {
         id,
         relativePath,
@@ -600,7 +805,7 @@ class FaceStore {
         w: region.w,
         h: region.h,
         detScore: matched ? matched.detScore : 1.0,
-        embedding: matched ? matched.embedding : null,
+        embedding: preservedEmbedding,
         updatedAt: now,
       };
       next.push(entry);
@@ -699,6 +904,7 @@ class FaceStore {
       this.scheduleJsonFlush();
     }
     this.prototypesDirty = true;
+    this.bumpRevision();
   }
 
   rebuildPrototypes() {
@@ -737,31 +943,37 @@ class FaceStore {
     for (const [key, g] of groups.entries()) {
       const count = g.embeddings.length;
       if (count === 0) continue;
-      const sum = new Float32Array(EMBEDDING_DIM);
-      for (const emb of g.embeddings) {
-        for (let i = 0; i < EMBEDDING_DIM; i++) {
-          sum[i] += emb[i];
-        }
-      }
-      const centroid = normalizeEmbedding(sum);
+      const centroid = computeSeedCentroid(g.embeddings);
       if (!centroid) continue;
 
-      // Filter out blurry/extreme outlier embeddings before picking exemplars so
-      // confirming many faces strengthens the prototype instead of drifting.
+      // Filter out blurry/unaligned/outlier embeddings before building the final
+      // centroid and selecting exemplars so confirming many photos sharpens
+      // the person profile instead of widening it into false matches.
+      // Confirmed samples that diverge moderately from the primary centroid (e.g.
+      // genuine 3/4 side profiles, glasses) are mini-clustered: only when >= 3
+      // samples form a tight cluster AND stay linked to the primary centroid do
+      // they become a secondary pose sub-prototype.
       let exemplarPool = g.embeddings;
       let finalCentroid = centroid;
+      let leftoverEmbeddings = [];
       if (count >= 4) {
         const scored = g.embeddings.map((emb) => ({
           emb,
           sim: cosineDot(emb, centroid),
         }));
         scored.sort((a, b) => b.sim - a.sim);
-        const coherent = scored.filter((item) => item.sim >= 0.45);
-        const chosen =
-          coherent.length >= 3
-            ? coherent
-            : scored.slice(0, Math.max(3, Math.ceil(count * 0.75)));
+        let chosen = scored.filter((item) => item.sim >= 0.54);
+        if (chosen.length < 3) {
+          chosen = scored.filter((item) => item.sim >= 0.48);
+        }
+        if (chosen.length < 3) {
+          chosen = scored.filter((item) => item.sim >= 0.38).slice(0, Math.min(3, count));
+        }
+        if (chosen.length === 0) {
+          chosen = [scored[0]];
+        }
         exemplarPool = chosen.map((item) => item.emb);
+        leftoverEmbeddings = scored.slice(chosen.length).map((item) => item.emb);
         if (exemplarPool.length < count) {
           const cleanSum = new Float32Array(EMBEDDING_DIM);
           for (const emb of exemplarPool) {
@@ -776,14 +988,68 @@ class FaceStore {
         }
       }
 
-      // Pick up to MAX_EXEMPLARS_PER_PERSON deterministic exemplars from the coherent pool
-      const exemplars = [];
-      if (exemplarPool.length <= MAX_EXEMPLARS_PER_PERSON) {
-        exemplars.push(...exemplarPool);
-      } else {
-        const step = exemplarPool.length / MAX_EXEMPLARS_PER_PERSON;
-        for (let i = 0; i < MAX_EXEMPLARS_PER_PERSON; i++) {
-          exemplars.push(exemplarPool[Math.floor(i * step)]);
+      // Re-rank the coherent pool against finalCentroid and pick up to
+      // MAX_EXEMPLARS_PER_PERSON diverse, high-quality exemplars.
+      const rankedPool = exemplarPool
+        .map((emb) => ({ emb, sim: cosineDot(emb, finalCentroid) }))
+        .sort((a, b) => b.sim - a.sim);
+      const tightPool = rankedPool.filter((item) => item.sim >= 0.56);
+      const selectionSource = tightPool.length >= 3 ? tightPool : rankedPool;
+
+      const exemplars = selectDiverseExemplars(
+        selectionSource,
+        MAX_EXEMPLARS_PER_PERSON,
+        finalCentroid
+      );
+
+      // Build tight, anchored secondary pose sub-prototypes (e.g. side profiles)
+      const subPrototypes = [];
+      if (leftoverEmbeddings.length >= SUB_PROTOTYPE_MIN_SAMPLES) {
+        const subClusters = [];
+        for (const emb of leftoverEmbeddings) {
+          let best = null;
+          let bestSim = SUB_PROTOTYPE_CLUSTER_SIM;
+          for (const cl of subClusters) {
+            const s = cosineDot(emb, cl.centroid);
+            if (s >= bestSim) {
+              bestSim = s;
+              best = cl;
+            }
+          }
+          if (best) {
+            best.items.push(emb);
+            for (let i = 0; i < EMBEDDING_DIM; i++) {
+              best.sum[i] += emb[i];
+            }
+            best.centroid = normalizeEmbedding(best.sum) || best.centroid;
+          } else {
+            subClusters.push({
+              sum: new Float32Array(emb),
+              centroid: new Float32Array(emb),
+              items: [emb],
+            });
+          }
+        }
+        subClusters.sort((a, b) => b.items.length - a.items.length);
+        for (const cl of subClusters) {
+          if (subPrototypes.length >= MAX_SUB_PROTOTYPES_PER_PERSON) break;
+          if (cl.items.length < SUB_PROTOTYPE_MIN_SAMPLES) continue;
+          const simToPrimary = cosineDot(cl.centroid, finalCentroid);
+          if (simToPrimary < SUB_PROTOTYPE_MIN_PRIMARY_SIM) continue;
+          const rankedSub = cl.items
+            .map((emb) => ({ emb, sim: cosineDot(emb, cl.centroid) }))
+            .filter((item) => item.sim >= SUB_PROTOTYPE_CLUSTER_SIM - 0.04)
+            .sort((a, b) => b.sim - a.sim);
+          if (rankedSub.length < SUB_PROTOTYPE_MIN_SAMPLES) continue;
+          subPrototypes.push({
+            count: rankedSub.length,
+            centroid: cl.centroid,
+            exemplars: selectDiverseExemplars(
+              rankedSub,
+              SUB_PROTOTYPE_MAX_EXEMPLARS,
+              cl.centroid
+            ),
+          });
         }
       }
 
@@ -792,6 +1058,7 @@ class FaceStore {
         count,
         centroid: finalCentroid,
         exemplars,
+        subPrototypes,
       });
     }
 
@@ -806,12 +1073,15 @@ class FaceStore {
 
   /**
    * Match a 128D normalized face embedding against learned person prototypes.
+   * Uses strict primary centroid + top-3 exemplar consensus AND anchored
+   * secondary pose sub-prototypes (e.g. side profiles), plus a #1-vs-#2
+   * ambiguity margin so uncertain faces remain unknown instead of being misassigned.
    * When allowedLowerNames (Set<string>) is provided, only prototypes in that
    * set are considered so non-Admin sessions never receive person names from
    * hidden folders.
    * Returns { suggestedName, confidence, candidates: [{ name, confidence }] }.
    */
-  matchEmbedding(embedding, threshold = 0.4, allowedLowerNames = null) {
+  matchEmbedding(embedding, threshold = 0.54, allowedLowerNames = null) {
     this.ensurePrototypes();
     const emb = embedding instanceof Float32Array ? embedding : normalizeEmbedding(embedding);
     if (!emb || this.prototypes.size === 0) {
@@ -824,23 +1094,39 @@ class FaceStore {
       if (filterByAllowed && !allowedLowerNames.has(lowerName)) {
         continue;
       }
-      const centroidSim = cosineDot(emb, proto.centroid);
-      let bestEx = -1;
-      for (const ex of proto.exemplars) {
-        const sim = cosineDot(emb, ex);
-        if (sim > bestEx) bestEx = sim;
+      const primaryCentroidSim = cosineDot(emb, proto.centroid);
+      let score = scoreEmbeddingAgainstProfile(
+        emb,
+        proto.centroid,
+        proto.exemplars,
+        false
+      );
+      if (
+        primaryCentroidSim >= 0.34 &&
+        Array.isArray(proto.subPrototypes) &&
+        proto.subPrototypes.length > 0
+      ) {
+        for (const sub of proto.subPrototypes) {
+          const rawSubScore = scoreEmbeddingAgainstProfile(
+            emb,
+            sub.centroid,
+            sub.exemplars,
+            true
+          );
+          const boundedSub = Math.min(
+            rawSubScore,
+            rawSubScore * 0.88 + primaryCentroidSim * 0.12 + 0.03
+          );
+          if (boundedSub > score) {
+            score = boundedSub;
+          }
+        }
       }
-      // Blend centroid stability with exemplar pose tolerance.
-      // When a person has >= 3 confirmed samples, anchor exemplar score to the
-      // centroid so a single blurry/profile exemplar cannot pull in unrelated faces.
-      const exemplarBlend =
-        proto.count >= 3
-          ? Math.min(bestEx * 0.94, centroidSim * 0.55 + bestEx * 0.45)
-          : bestEx * 0.95;
-      const score = Math.max(centroidSim, exemplarBlend);
-      if (score > 0.2) {
+
+      if (score > 0.25) {
         candidates.push({
           name: proto.name,
+          protoCount: proto.count,
           confidence: Math.round(Math.max(0, Math.min(1, score)) * 1000) / 1000,
         });
       }
@@ -848,20 +1134,34 @@ class FaceStore {
 
     candidates.sort((a, b) => b.confidence - a.confidence);
     const top = candidates[0] || null;
-    const minThresh = Number.isFinite(threshold) ? threshold : 0.4;
+    const second = candidates[1] || null;
+    const minThresh = Number.isFinite(threshold) ? threshold : 0.54;
+    const formatPublicCandidates = () =>
+      candidates.slice(0, 3).map(({ name, confidence }) => ({ name, confidence }));
 
-    if (top && top.confidence >= minThresh) {
-      return {
-        suggestedName: top.name,
-        confidence: top.confidence,
-        candidates: candidates.slice(0, 3),
-      };
+    if (top) {
+      // A person with only 1 confirmed face lacks exemplar consensus; require
+      // a modest safety bump above threshold to prevent false recommendations.
+      const effectiveThresh =
+        top.protoCount <= 1 ? Math.min(0.95, minThresh + 0.04) : minThresh;
+      if (top.confidence >= effectiveThresh) {
+        const requiredMargin =
+          top.confidence >= 0.68 ? 0.025 : top.confidence >= 0.6 ? 0.045 : 0.07;
+        const margin = second ? top.confidence - second.confidence : 1;
+        if (margin >= requiredMargin) {
+          return {
+            suggestedName: top.name,
+            confidence: top.confidence,
+            candidates: formatPublicCandidates(),
+          };
+        }
+      }
     }
 
     return {
       suggestedName: null,
       confidence: top ? top.confidence : 0,
-      candidates: candidates.slice(0, 3),
+      candidates: formatPublicCandidates(),
     };
   }
 
@@ -903,6 +1203,258 @@ class FaceStore {
     }
     out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     return out.slice(0, clampedLimit);
+  }
+
+  getAllDismissedFaces(limit = 50000) {
+    this.init();
+    const clampedLimit = Math.max(1, Math.min(100000, Math.floor(Number(limit) || 50000)));
+    if (this.mode === 'sqlite') {
+      const rows = this.stmts.getAllDismissed.all(clampedLimit);
+      return rows.map((r) => ({
+        id: r.id,
+        relativePath: r.relative_path,
+        source: r.source,
+        status: r.status,
+        personName: r.person_name || null,
+        x: r.x,
+        y: r.y,
+        w: r.w,
+        h: r.h,
+        detScore: r.det_score,
+        embedding: bufferToEmbedding(r.embedding),
+        updatedAt: r.updated_at,
+      }));
+    }
+
+    const out = [];
+    for (const list of Object.values(this.jsonState.faces)) {
+      for (const f of list) {
+        if (f.status === 'dismissed') {
+          out.push({ ...f });
+        }
+      }
+    }
+    out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    return out.slice(0, clampedLimit);
+  }
+
+  /**
+   * Flip selected dismissed face entries back to 'pending' and drop any other
+   * overlapping duplicate dismissed boxes on the same photo so the restored
+   * face is not hidden by a leftover overlapping dismissal.
+   */
+  restoreDismissedFacesByIds(entries) {
+    this.init();
+    if (!Array.isArray(entries) || entries.length === 0) return 0;
+
+    const byPath = new Map();
+    for (const item of entries) {
+      if (!item || !item.id || !item.relativePath) continue;
+      let idSet = byPath.get(item.relativePath);
+      if (!idSet) {
+        idSet = new Set();
+        byPath.set(item.relativePath, idSet);
+      }
+      idSet.add(String(item.id));
+    }
+    if (byPath.size === 0) return 0;
+
+    const now = Date.now();
+    let restoredCount = 0;
+
+    if (this.mode === 'sqlite') {
+      const tx = this.db.transaction(() => {
+        for (const [relPath, idSet] of byPath.entries()) {
+          const photoFaces = this.getFacesForPhoto(relPath);
+          const restoredBoxes = [];
+          for (const face of photoFaces) {
+            if (face.status === 'dismissed' && idSet.has(face.id)) {
+              this.stmts.updateFaceStatus.run({
+                id: face.id,
+                relativePath: relPath,
+                status: 'pending',
+                personName: null,
+                updatedAt: now,
+              });
+              restoredBoxes.push(face);
+              restoredCount += 1;
+            }
+          }
+          if (restoredBoxes.length > 0) {
+            for (const face of photoFaces) {
+              if (face.status === 'dismissed' && !idSet.has(face.id)) {
+                if (restoredBoxes.some((rb) => isOverlappingFaceBox(face, rb))) {
+                  this.stmts.deleteFaceByPathAndId.run(face.id, relPath);
+                }
+              }
+            }
+          }
+        }
+      });
+      tx();
+    } else {
+      for (const [relPath, idSet] of byPath.entries()) {
+        const list = Object.prototype.hasOwnProperty.call(this.jsonState.faces, relPath)
+          ? this.jsonState.faces[relPath]
+          : null;
+        if (!Array.isArray(list) || list.length === 0) continue;
+        const restoredBoxes = [];
+        for (const face of list) {
+          if (face.status === 'dismissed' && idSet.has(face.id)) {
+            face.status = 'pending';
+            face.personName = null;
+            face.updatedAt = now;
+            restoredBoxes.push(face);
+            restoredCount += 1;
+          }
+        }
+        if (restoredBoxes.length > 0) {
+          this.jsonState.faces[relPath] = list.filter((face) => {
+            if (face.status === 'dismissed' && !idSet.has(face.id)) {
+              return !restoredBoxes.some((rb) => isOverlappingFaceBox(face, rb));
+            }
+            return true;
+          });
+        }
+      }
+      if (restoredCount > 0) {
+        this.scheduleJsonFlush();
+      }
+    }
+
+    if (restoredCount > 0) {
+      this.prototypesDirty = true;
+      this.bumpRevision();
+    }
+    return restoredCount;
+  }
+
+  /**
+   * Load all confirmed and dismissed face boxes (without embedding blobs) in a
+   * single query so Face Review overview & restore avoid thousands of N+1
+   * per-photo SQLite lookups on large 20,000+ photo libraries.
+   * Returns Map<relativePath, { confirmed: Box[], dismissed: Box[] }>.
+   */
+  getStatusBoxMaps() {
+    this.init();
+    const map = new Map();
+    const addBox = (relPath, status, x, y, w, h) => {
+      let entry = map.get(relPath);
+      if (!entry) {
+        entry = { confirmed: [], dismissed: [] };
+        map.set(relPath, entry);
+      }
+      if (status === 'confirmed') {
+        entry.confirmed.push({ x, y, w, h });
+      } else if (status === 'dismissed') {
+        entry.dismissed.push({ x, y, w, h });
+      }
+    };
+
+    if (this.mode === 'sqlite') {
+      const rows = this.stmts.getStatusBoxes.all();
+      for (const r of rows) {
+        addBox(r.relative_path, r.status, r.x, r.y, r.w, r.h);
+      }
+      return map;
+    }
+
+    for (const [relPath, list] of Object.entries(this.jsonState.faces)) {
+      if (!Array.isArray(list)) continue;
+      for (const f of list) {
+        if (f.status === 'confirmed' || f.status === 'dismissed') {
+          addBox(relPath, f.status, f.x, f.y, f.w, f.h);
+        }
+      }
+    }
+    return map;
+  }
+
+  /**
+   * Return all unique relative paths tracked in scanned_photos or face_entries.
+   */
+  getAllTrackedPaths() {
+    this.init();
+    if (this.mode === 'sqlite') {
+      return this.stmts.getAllTrackedPaths.all().map((r) => r.relative_path);
+    }
+    const set = new Set();
+    for (const relPath of Object.keys(this.jsonState.scanned)) {
+      set.add(relPath);
+    }
+    for (const relPath of Object.keys(this.jsonState.faces)) {
+      set.add(relPath);
+    }
+    return Array.from(set);
+  }
+
+  /**
+   * Remove all scanned_photos and face_entries rows for deleted/moved photos.
+   * Runs PRAGMA optimize (and VACUUM when substantial rows were reclaimed).
+   */
+  prunePaths(relativePaths) {
+    this.init();
+    const unique = Array.from(new Set((Array.isArray(relativePaths) ? relativePaths : []).filter(Boolean)));
+    if (unique.length === 0) {
+      return { removedPaths: 0, removedFaces: 0 };
+    }
+
+    let removedPaths = 0;
+    let removedFaces = 0;
+
+    if (this.mode === 'sqlite') {
+      const tx = this.db.transaction((paths) => {
+        for (const relPath of paths) {
+          const faceRes = this.stmts.deleteFacesByPath.run(relPath);
+          const scanRes = this.stmts.deleteScannedByPath.run(relPath);
+          const faceChanges = Number(faceRes && faceRes.changes) || 0;
+          const scanChanges = Number(scanRes && scanRes.changes) || 0;
+          if (faceChanges > 0 || scanChanges > 0) {
+            removedPaths += 1;
+            removedFaces += faceChanges;
+          }
+        }
+      });
+      tx(unique);
+      if (removedPaths > 0) {
+        try {
+          this.db.pragma('optimize');
+          if (removedFaces >= 200 || removedPaths >= 200) {
+            this.db.exec('VACUUM');
+          }
+        } catch {
+          // Ignore if DB is momentarily busy under WAL
+        }
+      }
+    } else {
+      for (const relPath of unique) {
+        let touched = false;
+        if (Object.prototype.hasOwnProperty.call(this.jsonState.scanned, relPath)) {
+          delete this.jsonState.scanned[relPath];
+          touched = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(this.jsonState.faces, relPath)) {
+          const prev = this.jsonState.faces[relPath];
+          if (Array.isArray(prev)) {
+            removedFaces += prev.length;
+          }
+          delete this.jsonState.faces[relPath];
+          touched = true;
+        }
+        if (touched) {
+          removedPaths += 1;
+        }
+      }
+      if (removedPaths > 0) {
+        this.scheduleJsonFlush();
+      }
+    }
+
+    if (removedPaths > 0) {
+      this.prototypesDirty = true;
+      this.bumpRevision();
+    }
+    return { removedPaths, removedFaces };
   }
 
   getFaceById(relativePath, id) {
@@ -1027,9 +1579,10 @@ class FaceStore {
  * Fast greedy centroid clustering for unknown pending faces so multiple photos
  * of the same new person can be named and confirmed together in one step.
  */
-function clusterUnknownFaces(items, similarityThreshold = 0.45) {
+function clusterUnknownFaces(items, similarityThreshold = 0.54) {
   const clusters = []; // { sum: Float32Array, centroid: Float32Array, items: [] }
   const noEmbeddingItems = [];
+  const anchorMinSim = Math.max(0.45, similarityThreshold - 0.06);
 
   for (const entry of items) {
     const emb = entry.embedding;
@@ -1042,10 +1595,13 @@ function clusterUnknownFaces(items, similarityThreshold = 0.45) {
     let bestSim = similarityThreshold;
     for (const cluster of clusters) {
       const sim = cosineDot(emb, cluster.centroid);
-      if (sim >= bestSim) {
-        bestSim = sim;
-        bestCluster = cluster;
-      }
+      if (sim < bestSim) continue;
+      // Anchor check against cluster seed prevents centroid drift from chaining
+      // unrelated people into the same unknown group.
+      const seedSim = cosineDot(emb, cluster.items[0].embedding);
+      if (seedSim < anchorMinSim) continue;
+      bestSim = sim;
+      bestCluster = cluster;
     }
 
     if (bestCluster) {

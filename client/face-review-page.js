@@ -23,8 +23,29 @@ const DEFAULT_MESSAGES = {
     'faceReview.knownSuggestion.other': '{count} known suggestions',
     'faceReview.unknownFace.one': '{count} unknown face',
     'faceReview.unknownFace.other': '{count} unknown faces',
+    'faceReview.unknownFaceLoaded.one': '{count} unknown face ({loaded} loaded)',
+    'faceReview.unknownFaceLoaded.other': '{count} unknown faces ({loaded} loaded)',
     'faceReview.allCaughtUp': 'All caught up',
     'faceReview.refreshBtn': 'Refresh',
+    'faceReview.recheckDismissedBtn': 'Re-check dismissed',
+    'faceReview.recheckDismissedMenuAria': 'More dismissed face options',
+    'faceReview.recheckDismissedMatched': 'New matches only',
+    'faceReview.recheckDismissedMatchedHint': 'Restore only dismissed faces that now match a known person',
+    'faceReview.recheckDismissedAll': 'Restore all dismissed ({count})',
+    'faceReview.recheckDismissedAllHint': 'Put all dismissed faces back into review',
+    'faceReview.toastRestored.one': 'Restored 1 dismissed face for review',
+    'faceReview.toastRestored.other': 'Restored {count} dismissed faces for review',
+    'faceReview.toastRestoredNoneMatched': 'No dismissed faces matched any known person',
+    'faceReview.toastRestoredNoneAll': 'No dismissed faces to restore',
+    'faceReview.restoreConfirmMatchedTitle': 'Re-check dismissed faces?',
+    'faceReview.restoreConfirmMatchedBody.one': 'Check 1 dismissed face against known people and restore it only if it now matches someone?',
+    'faceReview.restoreConfirmMatchedBody.other': 'Check {count} dismissed faces against known people and restore only new matches for review?',
+    'faceReview.restoreConfirmMatchedBtn': 'Re-check',
+    'faceReview.restoreConfirmAllTitle': 'Restore all dismissed faces?',
+    'faceReview.restoreConfirmAllBody.one': 'Put 1 previously dismissed face back into the review queue?',
+    'faceReview.restoreConfirmAllBody.other': 'Put all {count} previously dismissed faces back into the review queue? Faces you rejected earlier will appear again.',
+    'faceReview.restoreConfirmAllBtn': 'Restore all',
+    'faceReview.restoreConfirmCancelBtn': 'Cancel',
     'faceReview.loading': 'Loading pending faces…',
     'faceReview.disabledTitle': 'Face recognition is disabled',
     'faceReview.disabledHint': 'Turn on "Enable face recognition" under Settings → Extensions → PiGallery2XMPEditor, save settings, and run the "Scan and Learn Faces" job.',
@@ -32,6 +53,7 @@ const DEFAULT_MESSAGES = {
     'faceReview.emptyHint': 'All detected faces have been reviewed. Run the "Scan and Learn Faces" job under Settings → Jobs to scan new photos.',
     'faceReview.sectionKnown': 'Known people waiting for confirmation ({count})',
     'faceReview.sectionUnknown': 'New unknown faces ({count})',
+    'faceReview.sectionUnknownLoaded': 'New unknown faces ({count} · {loaded} loaded)',
     'faceReview.waitingPhotos.one': '{count} new photo waiting',
     'faceReview.waitingPhotos.other': '{count} new photos waiting',
     'faceReview.confirmedTotal': '{count} confirmed',
@@ -41,6 +63,7 @@ const DEFAULT_MESSAGES = {
     'faceReview.singlesCount.one': '{count} unassigned face',
     'faceReview.singlesCount.other': '{count} unassigned faces',
     'faceReview.reviewAllUnknownBtn': 'Review all ({count})',
+    'faceReview.reviewLoadedUnknownBtn': 'Review loaded ({count})',
     'faceReview.allUnknownTitle': 'All unknown faces',
     'faceReview.backBtn': '← Overview',
     'faceReview.confirmAllPerson': 'Confirm all {count} as "{name}"',
@@ -72,6 +95,19 @@ const DEFAULT_MESSAGES = {
     'faceReview.batchAssignBtn': 'Assign & confirm ({count})',
     'faceReview.batchDismissBtn': 'Dismiss ({count})',
     'faceReview.videoTag': 'Video',
+    'faceReview.cleanupDbTitle': 'Clean up deleted photos',
+    'faceReview.cleanupDbHint': 'Remove face data for photos deleted or moved on disk',
+    'faceReview.cleanupConfirmTitle': 'Clean up deleted photos?',
+    'faceReview.cleanupConfirmBody': 'Check {count} tracked photos on disk and remove face entries for files that no longer exist. Your photo files and XMP sidecars are never modified.',
+    'faceReview.cleanupConfirmBtn': 'Clean up',
+    'faceReview.toastCleanupDone.one': 'Cleaned up 1 deleted photo ({faces} faces)',
+    'faceReview.toastCleanupDone.other': 'Cleaned up {count} deleted photos ({faces} faces)',
+    'faceReview.toastCleanupClean': 'Database is already clean — no deleted photos found',
+    'faceReview.restartWorkerBtn': 'Restart recognition',
+    'faceReview.toastWorkerRestarted': 'Face recognition restarted',
+    'faceReview.filterPeoplePlaceholder': 'Filter people…',
+    'faceReview.filterPeopleEmpty': 'No matching people found',
+    'faceReview.loadMoreUnknownBtn': 'Load more unknown faces (+{step})',
 };
 
 const I18N_CACHE_PREFIX = 'pg2_xmp_i18n_v1_';
@@ -378,6 +414,17 @@ const STYLES = `
 }
 
 .btn-success:hover:not(:disabled) {
+  filter: brightness(0.92);
+  color: #ffffff;
+}
+
+.btn-danger {
+  background: var(--pg-danger);
+  border-color: var(--pg-danger);
+  color: #ffffff;
+}
+
+.btn-danger:hover:not(:disabled) {
   filter: brightness(0.92);
   color: #ffffff;
 }
@@ -1047,6 +1094,205 @@ const STYLES = `
   text-transform: uppercase;
   letter-spacing: 0.03em;
 }
+
+.split-dropdown {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+}
+
+.split-dropdown .split-main {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.split-dropdown .split-toggle {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 0;
+  padding: 0.42rem 0.55rem;
+  font-size: 0.78rem;
+  line-height: 1;
+}
+
+.split-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  min-width: 260px;
+  max-width: min(320px, calc(100vw - 2rem));
+  background: var(--pg-bg);
+  border: 1px solid var(--pg-border);
+  border-radius: var(--pg-radius);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  padding: 0.3rem;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.split-menu-item {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: calc(var(--pg-radius) - 2px);
+  padding: 0.48rem 0.6rem;
+  color: var(--pg-fg);
+  font-family: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+  transition: background-color 0.12s var(--pg-ease);
+}
+
+.split-menu-item:hover:not(:disabled) {
+  background: var(--pg-row-hover);
+  color: var(--pg-fg-emphasis);
+}
+
+.split-menu-item:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.split-menu-title {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--pg-fg-emphasis);
+}
+
+.split-menu-hint {
+  font-size: 0.74rem;
+  color: var(--pg-muted);
+  line-height: 1.3;
+}
+
+@media (max-width: 600px) {
+  .split-menu {
+    left: 0;
+    right: auto;
+  }
+}
+
+.confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1060;
+  background: rgba(0, 0, 0, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+}
+
+.confirm-dialog {
+  width: 100%;
+  max-width: 440px;
+  background: var(--pg-bg);
+  color: var(--pg-fg);
+  border: 1px solid var(--pg-border);
+  border-radius: calc(var(--pg-radius) + 2px);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.3);
+  padding: 1.15rem 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.confirm-title {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+  color: var(--pg-fg-emphasis);
+}
+
+.confirm-body {
+  margin: 0;
+  font-size: 0.88rem;
+  color: var(--pg-muted);
+  line-height: 1.45;
+}
+
+.confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-top: 0.25rem;
+}
+
+.split-menu-divider {
+  height: 1px;
+  margin: 0.2rem 0.4rem;
+  background: var(--pg-border);
+}
+
+.alert-banner-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.person-search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-width: 190px;
+  max-width: 280px;
+  flex: 1 1 200px;
+}
+
+.person-search-input {
+  width: 100%;
+  padding: 0.32rem 1.85rem 0.32rem 0.65rem;
+  font-size: 0.84rem;
+  font-family: inherit;
+  color: var(--pg-fg);
+  background: var(--pg-bg);
+  border: 1px solid var(--pg-border);
+  border-radius: var(--pg-radius);
+}
+
+.person-search-input:focus {
+  outline: none;
+  border-color: var(--pg-primary);
+}
+
+.person-search-clear {
+  position: absolute;
+  right: 0.35rem;
+  border: none;
+  background: transparent;
+  color: var(--pg-muted);
+  cursor: pointer;
+  font-size: 1rem;
+  line-height: 1;
+  padding: 0.15rem 0.3rem;
+}
+
+.person-search-clear:hover {
+  color: var(--pg-fg-emphasis);
+}
+
+.filter-empty-note {
+  padding: 1.25rem;
+  text-align: center;
+  color: var(--pg-muted);
+  font-size: 0.88rem;
+  border: 1px dashed var(--pg-border);
+  border-radius: var(--pg-item-radius);
+}
+
+.load-more-row {
+  display: flex;
+  justify-content: center;
+  margin-top: 1rem;
+}
 `;
 
 const TEMPLATE = `
@@ -1058,11 +1304,40 @@ const TEMPLATE = `
     </div>
     <div class="header-actions">
       <button type="button" class="btn" id="back-btn" hidden></button>
+      <div class="split-dropdown" id="dismissed-dropdown" hidden>
+        <button type="button" class="btn split-main" id="recheck-dismissed-btn"></button>
+        <button type="button" class="btn split-toggle" id="recheck-dismissed-toggle" aria-haspopup="menu" aria-expanded="false">▾</button>
+        <div class="split-menu" id="recheck-dismissed-menu" role="menu" hidden>
+          <button type="button" class="split-menu-item" id="recheck-dismissed-matched" role="menuitem">
+            <span class="split-menu-title" id="recheck-dismissed-matched-title"></span>
+            <span class="split-menu-hint" id="recheck-dismissed-matched-hint"></span>
+          </button>
+          <button type="button" class="split-menu-item" id="recheck-dismissed-all" role="menuitem">
+            <span class="split-menu-title" id="recheck-dismissed-all-title"></span>
+            <span class="split-menu-hint" id="recheck-dismissed-all-hint"></span>
+          </button>
+          <div class="split-menu-divider" role="separator"></div>
+          <button type="button" class="split-menu-item" id="cleanup-db-btn" role="menuitem">
+            <span class="split-menu-title" id="cleanup-db-title"></span>
+            <span class="split-menu-hint" id="cleanup-db-hint"></span>
+          </button>
+        </div>
+      </div>
       <button type="button" class="btn" id="refresh-btn"></button>
     </div>
   </div>
   <div id="problem-banner" class="alert-banner" hidden></div>
   <div id="content"></div>
+  <div class="confirm-backdrop" id="restore-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="restore-confirm-title" aria-describedby="restore-confirm-body" hidden>
+    <div class="confirm-dialog">
+      <h2 class="confirm-title" id="restore-confirm-title"></h2>
+      <p class="confirm-body" id="restore-confirm-body"></p>
+      <div class="confirm-actions">
+        <button type="button" class="btn" id="restore-confirm-cancel"></button>
+        <button type="button" class="btn btn-primary" id="restore-confirm-ok"></button>
+      </div>
+    </div>
+  </div>
 </div>
 `;
 
@@ -1092,6 +1367,12 @@ export default class FaceReviewPage {
     navbarResizeObserver = null;
     navbarRafId = 0;
     onViewportLayoutChange = null;
+    dismissedMenuOpen = false;
+    pendingRestoreMode = null;
+    onOutsideDismissedClick = null;
+    onDismissedKeyDown = null;
+    unknownLimit = 500;
+    personSearch = '';
 
     tr(key, vars) {
         const tmpl = this.messages[key] ?? DEFAULT_MESSAGES[key] ?? key;
@@ -1103,13 +1384,36 @@ export default class FaceReviewPage {
         return this.tr(baseKey + suffix, { count, ...(vars || {}) });
     }
 
-    formatSubtitle(matched, unknown) {
+    getLoadedUnknownCount() {
+        if (!this.data)
+            return 0;
+        if (typeof this.data.loadedUnknownPending === 'number') {
+            return Math.max(0, this.data.loadedUnknownPending);
+        }
+        let count = 0;
+        for (const c of this.data.unknownClusters || []) {
+            count += Array.isArray(c.items) ? c.items.length : Number(c.count) || 0;
+        }
+        count += (this.data.unknownSingles || []).length;
+        return count;
+    }
+
+    formatSubtitle(matched, unknown, loadedUnknown = unknown) {
         const parts = [];
         if (matched > 0) {
             parts.push(this.trCount('faceReview.knownSuggestion', matched));
         }
         if (unknown > 0) {
-            parts.push(this.trCount('faceReview.unknownFace', unknown));
+            if (loadedUnknown < unknown) {
+                parts.push(
+                    this.trCount('faceReview.unknownFaceLoaded', unknown, {
+                        loaded: loadedUnknown,
+                    })
+                );
+            }
+            else {
+                parts.push(this.trCount('faceReview.unknownFace', unknown));
+            }
         }
         return parts.length > 0 ? parts.join(' · ') : this.tr('faceReview.allCaughtUp');
     }
@@ -1119,10 +1423,180 @@ export default class FaceReviewPage {
         if (!subtitle || !this.data || !this.data.enabled)
             return;
         subtitle.hidden = false;
+        const totalUnknown = this.data.totalUnknownPending || 0;
+        const loadedUnknown = Math.min(totalUnknown, this.getLoadedUnknownCount());
         subtitle.textContent = this.formatSubtitle(
             this.data.totalMatchedPending || 0,
-            this.data.totalUnknownPending || 0
+            totalUnknown,
+            loadedUnknown
         );
+    }
+
+    getDismissedCount() {
+        const count = this.data?.stats?.dismissedFaces;
+        return typeof count === 'number' && Number.isFinite(count) ? Math.max(0, count) : 0;
+    }
+
+    getTrackedPhotoCount() {
+        const stats = this.data?.stats;
+        if (!stats)
+            return 0;
+        const scanned = Number(stats.scannedPhotos) || 0;
+        const faces = (Number(stats.pendingFaces) || 0) + (Number(stats.confirmedFaces) || 0) + (Number(stats.dismissedFaces) || 0);
+        return Math.max(scanned, faces > 0 ? 1 : 0);
+    }
+
+    canCleanupDatabase() {
+        return this.getTrackedPhotoCount() > 0;
+    }
+
+    setDismissedMenuOpen(open) {
+        const next = Boolean(open);
+        this.dismissedMenuOpen = next;
+        const menu = this.q('#recheck-dismissed-menu');
+        const toggle = this.q('#recheck-dismissed-toggle');
+        if (menu)
+            menu.hidden = !next;
+        if (toggle)
+            toggle.setAttribute('aria-expanded', next ? 'true' : 'false');
+    }
+
+    renderDismissedDropdown() {
+        const wrap = this.q('#dismissed-dropdown');
+        if (!wrap)
+            return;
+        const enabled = Boolean(this.data && this.data.enabled);
+        wrap.hidden = !enabled;
+        if (!enabled) {
+            this.setDismissedMenuOpen(false);
+            return;
+        }
+        const dismissedCount = this.getDismissedCount();
+        const canCleanup = this.canCleanupDatabase();
+        const busyOrLoading = this.loading || this.busy;
+        const dismissedDisabled = busyOrLoading || dismissedCount === 0;
+        const cleanupDisabled = busyOrLoading || !canCleanup;
+        const toggleDisabled = busyOrLoading || (dismissedCount === 0 && !canCleanup);
+
+        const mainBtn = this.q('#recheck-dismissed-btn');
+        const toggleBtn = this.q('#recheck-dismissed-toggle');
+        const matchedBtn = this.q('#recheck-dismissed-matched');
+        const allBtn = this.q('#recheck-dismissed-all');
+        const matchedTitle = this.q('#recheck-dismissed-matched-title');
+        const matchedHint = this.q('#recheck-dismissed-matched-hint');
+        const allTitle = this.q('#recheck-dismissed-all-title');
+        const allHint = this.q('#recheck-dismissed-all-hint');
+        const cleanupBtn = this.q('#cleanup-db-btn');
+        const cleanupTitle = this.q('#cleanup-db-title');
+        const cleanupHint = this.q('#cleanup-db-hint');
+
+        if (mainBtn) {
+            mainBtn.textContent = this.tr('faceReview.recheckDismissedBtn');
+            mainBtn.title = this.tr('faceReview.recheckDismissedMatchedHint');
+            mainBtn.disabled = dismissedDisabled;
+        }
+        if (toggleBtn) {
+            toggleBtn.setAttribute('aria-label', this.tr('faceReview.recheckDismissedMenuAria'));
+            toggleBtn.disabled = toggleDisabled;
+        }
+        if (matchedTitle)
+            matchedTitle.textContent = `✓ ${this.tr('faceReview.recheckDismissedMatched')}`;
+        if (matchedHint)
+            matchedHint.textContent = this.tr('faceReview.recheckDismissedMatchedHint');
+        if (allTitle)
+            allTitle.textContent = this.tr('faceReview.recheckDismissedAll', { count: dismissedCount });
+        if (allHint)
+            allHint.textContent = this.tr('faceReview.recheckDismissedAllHint');
+        if (matchedBtn)
+            matchedBtn.disabled = dismissedDisabled;
+        if (allBtn)
+            allBtn.disabled = dismissedDisabled;
+        if (cleanupTitle)
+            cleanupTitle.textContent = this.tr('faceReview.cleanupDbTitle');
+        if (cleanupHint)
+            cleanupHint.textContent = this.tr('faceReview.cleanupDbHint');
+        if (cleanupBtn)
+            cleanupBtn.disabled = cleanupDisabled;
+        if (toggleDisabled && this.dismissedMenuOpen) {
+            this.setDismissedMenuOpen(false);
+        }
+    }
+
+    renderRestoreConfirmDialog() {
+        const modal = this.q('#restore-confirm-modal');
+        if (!modal)
+            return;
+        const mode = this.pendingRestoreMode;
+        if (!mode) {
+            modal.hidden = true;
+            return;
+        }
+        const isCleanup = mode === 'cleanup';
+        const count = isCleanup ? this.getTrackedPhotoCount() : this.getDismissedCount();
+        if (count === 0) {
+            modal.hidden = true;
+            return;
+        }
+        const isAll = mode === 'all';
+        const titleEl = this.q('#restore-confirm-title');
+        const bodyEl = this.q('#restore-confirm-body');
+        const cancelBtn = this.q('#restore-confirm-cancel');
+        const okBtn = this.q('#restore-confirm-ok');
+        if (titleEl) {
+            titleEl.textContent = this.tr(
+                isCleanup
+                    ? 'faceReview.cleanupConfirmTitle'
+                    : isAll
+                        ? 'faceReview.restoreConfirmAllTitle'
+                        : 'faceReview.restoreConfirmMatchedTitle'
+            );
+        }
+        if (bodyEl) {
+            bodyEl.textContent = isCleanup
+                ? this.tr('faceReview.cleanupConfirmBody', { count })
+                : this.trCount(
+                      isAll ? 'faceReview.restoreConfirmAllBody' : 'faceReview.restoreConfirmMatchedBody',
+                      count
+                  );
+        }
+        if (cancelBtn) {
+            cancelBtn.textContent = this.tr('faceReview.restoreConfirmCancelBtn');
+            cancelBtn.disabled = this.busy;
+        }
+        if (okBtn) {
+            okBtn.textContent = this.tr(
+                isCleanup
+                    ? 'faceReview.cleanupConfirmBtn'
+                    : isAll
+                        ? 'faceReview.restoreConfirmAllBtn'
+                        : 'faceReview.restoreConfirmMatchedBtn'
+            );
+            okBtn.className = isAll ? 'btn btn-danger' : 'btn btn-primary';
+            okBtn.disabled = this.busy;
+        }
+        modal.hidden = false;
+    }
+
+    openRestoreConfirm(mode = 'matched') {
+        const cleanMode = mode === 'all' ? 'all' : mode === 'cleanup' ? 'cleanup' : 'matched';
+        if (this.busy || this.loading)
+            return;
+        if (cleanMode === 'cleanup' ? !this.canCleanupDatabase() : this.getDismissedCount() === 0)
+            return;
+        this.setDismissedMenuOpen(false);
+        this.pendingRestoreMode = cleanMode;
+        this.renderRestoreConfirmDialog();
+        const focusTarget = this.pendingRestoreMode === 'all'
+            ? this.q('#restore-confirm-cancel')
+            : this.q('#restore-confirm-ok');
+        focusTarget?.focus?.();
+    }
+
+    closeRestoreConfirm() {
+        this.pendingRestoreMode = null;
+        const modal = this.q('#restore-confirm-modal');
+        if (modal)
+            modal.hidden = true;
     }
 
     renderHeaderLabels() {
@@ -1134,6 +1608,8 @@ export default class FaceReviewPage {
             backBtn.textContent = this.tr('faceReview.backBtn');
             backBtn.disabled = this.busy;
         }
+        this.renderDismissedDropdown();
+        this.renderRestoreConfirmDialog();
         this.q('#refresh-btn').textContent = this.tr('faceReview.refreshBtn');
         this.q('#refresh-btn').disabled = this.loading || this.busy;
     }
@@ -1145,6 +1621,7 @@ export default class FaceReviewPage {
         const backBtn = this.q('#back-btn');
         if (backBtn)
             backBtn.disabled = this.busy;
+        this.renderDismissedDropdown();
         const content = this.q('#content');
         if (content) {
             for (const cardEl of content.querySelectorAll('.face-card[data-face-id]')) {
@@ -1214,12 +1691,102 @@ export default class FaceReviewPage {
                 this.view = { mode: 'overview' };
                 this.renderHeaderLabels();
                 this.render();
+                this.scrollToTop();
             });
             this.q('#refresh-btn').addEventListener('click', () => {
                 if (this.busy)
                     return;
+                this.setDismissedMenuOpen(false);
                 void this.loadReviewData({ preserveSelection: true });
             });
+            const recheckBtn = this.q('#recheck-dismissed-btn');
+            if (recheckBtn) {
+                recheckBtn.addEventListener('click', () => {
+                    this.openRestoreConfirm('matched');
+                });
+            }
+            const toggleBtn = this.q('#recheck-dismissed-toggle');
+            if (toggleBtn) {
+                toggleBtn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    if (this.busy || this.loading || (this.getDismissedCount() === 0 && !this.canCleanupDatabase()))
+                        return;
+                    this.setDismissedMenuOpen(!this.dismissedMenuOpen);
+                });
+            }
+            const matchedBtn = this.q('#recheck-dismissed-matched');
+            if (matchedBtn) {
+                matchedBtn.addEventListener('click', () => {
+                    this.openRestoreConfirm('matched');
+                });
+            }
+            const allBtn = this.q('#recheck-dismissed-all');
+            if (allBtn) {
+                allBtn.addEventListener('click', () => {
+                    this.openRestoreConfirm('all');
+                });
+            }
+            const cleanupBtn = this.q('#cleanup-db-btn');
+            if (cleanupBtn) {
+                cleanupBtn.addEventListener('click', () => {
+                    this.openRestoreConfirm('cleanup');
+                });
+            }
+            const confirmBackdrop = this.q('#restore-confirm-modal');
+            if (confirmBackdrop) {
+                confirmBackdrop.addEventListener('click', (e) => {
+                    if (e.target === confirmBackdrop) {
+                        this.closeRestoreConfirm();
+                    }
+                });
+            }
+            const confirmCancelBtn = this.q('#restore-confirm-cancel');
+            if (confirmCancelBtn) {
+                confirmCancelBtn.addEventListener('click', () => {
+                    this.closeRestoreConfirm();
+                });
+            }
+            const confirmOkBtn = this.q('#restore-confirm-ok');
+            if (confirmOkBtn) {
+                confirmOkBtn.addEventListener('click', () => {
+                    const mode = this.pendingRestoreMode;
+                    this.closeRestoreConfirm();
+                    if (mode === 'cleanup') {
+                        void this.cleanupDatabase();
+                    }
+                    else if (mode) {
+                        void this.restoreDismissed(mode);
+                    }
+                });
+            }
+        }
+
+        if (!this.onOutsideDismissedClick && typeof document !== 'undefined') {
+            this.onOutsideDismissedClick = (e) => {
+                if (!this.dismissedMenuOpen)
+                    return;
+                const wrap = this.q('#dismissed-dropdown');
+                const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+                if (wrap && (path.includes(wrap) || wrap.contains(e.target))) {
+                    return;
+                }
+                this.setDismissedMenuOpen(false);
+            };
+            document.addEventListener('click', this.onOutsideDismissedClick);
+        }
+        if (!this.onDismissedKeyDown && typeof document !== 'undefined') {
+            this.onDismissedKeyDown = (e) => {
+                if (e.key !== 'Escape')
+                    return;
+                if (this.pendingRestoreMode) {
+                    this.closeRestoreConfirm();
+                    return;
+                }
+                if (this.dismissedMenuOpen) {
+                    this.setDismissedMenuOpen(false);
+                }
+            };
+            document.addEventListener('keydown', this.onDismissedKeyDown);
         }
 
         void this.loadLocaleCatalog();
@@ -1272,10 +1839,19 @@ export default class FaceReviewPage {
 
     onDestroy() {
         this.destroyed = true;
+        this.closeRestoreConfirm();
         this.activeViewApi = null;
         this.themeObserver?.disconnect();
         this.themeObserver = null;
         this.unbindNavbarOffsetTracking();
+        if (this.onOutsideDismissedClick && typeof document !== 'undefined') {
+            document.removeEventListener('click', this.onOutsideDismissedClick);
+            this.onOutsideDismissedClick = null;
+        }
+        if (this.onDismissedKeyDown && typeof document !== 'undefined') {
+            document.removeEventListener('keydown', this.onDismissedKeyDown);
+            this.onDismissedKeyDown = null;
+        }
     }
 
     q(selector) {
@@ -1353,6 +1929,43 @@ export default class FaceReviewPage {
         return null;
     }
 
+    scrollToTop() {
+        const doScroll = () => {
+            if (this.destroyed)
+                return;
+            const root = this.env?.root?.querySelector('#review-root');
+            let cur = root;
+            while (cur) {
+                if (typeof ShadowRoot !== 'undefined' && cur instanceof ShadowRoot) {
+                    cur = cur.host;
+                    continue;
+                }
+                if (cur.nodeType === 1 && typeof cur.scrollTop === 'number' && cur.scrollTop > 0) {
+                    cur.scrollTop = 0;
+                }
+                cur = cur.parentNode;
+            }
+            if (typeof document !== 'undefined') {
+                if (document.scrollingElement) {
+                    document.scrollingElement.scrollTop = 0;
+                }
+                if (document.documentElement) {
+                    document.documentElement.scrollTop = 0;
+                }
+                if (document.body) {
+                    document.body.scrollTop = 0;
+                }
+            }
+            if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+                window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+            }
+        };
+        doScroll();
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+            window.requestAnimationFrame(() => doScroll());
+        }
+    }
+
     syncNavbarOffset() {
         const root = this.env?.root?.querySelector('#review-root');
         if (!root || typeof document === 'undefined' || typeof document.querySelectorAll !== 'function')
@@ -1410,11 +2023,14 @@ export default class FaceReviewPage {
             this.syncBusyUI();
         }
         try {
-            const res = await this.ctx.api.getJson('/xmp/faces-review');
+            const res = await this.ctx.api.getJson('/xmp/faces-review', {
+                limit: this.unknownLimit,
+            });
             if (this.destroyed)
                 return;
             this.data = res;
             this.needsOverviewRefresh = false;
+            const prevMode = this.view.mode;
             // If current person/cluster is now empty, return cleanly to overview
             if (this.view.mode === 'person') {
                 const personGroup = (res.people || []).find((p) => p.name.toLowerCase() === this.view.name.toLowerCase());
@@ -1471,6 +2087,9 @@ export default class FaceReviewPage {
                     );
                 }
             }
+            if (prevMode !== 'overview' && this.view.mode === 'overview') {
+                this._scrollTopAfterRender = true;
+            }
         }
         catch (err) {
             if (!this.destroyed) {
@@ -1481,6 +2100,10 @@ export default class FaceReviewPage {
             if (!this.destroyed) {
                 this.loading = false;
                 this.render();
+                if (this._scrollTopAfterRender) {
+                    this._scrollTopAfterRender = false;
+                    this.scrollToTop();
+                }
             }
         }
     }
@@ -1537,14 +2160,20 @@ export default class FaceReviewPage {
         }
         this.data.people = nextPeople;
 
-        let totalUnknown = 0;
+        const prevLoadedUnknown = this.getLoadedUnknownCount();
+        const prevTotalUnknown =
+            typeof this.data.totalUnknownPending === 'number'
+                ? this.data.totalUnknownPending
+                : prevLoadedUnknown;
+
+        let loadedUnknown = 0;
         const nextClusters = [];
         for (const cluster of this.data.unknownClusters || []) {
             const remaining = cluster.items.filter((i) => !effectiveRemovedIds.has(i.id));
             if (remaining.length > 0) {
                 cluster.items = remaining;
                 cluster.count = remaining.length;
-                totalUnknown += remaining.length;
+                loadedUnknown += remaining.length;
                 nextClusters.push(cluster);
             }
         }
@@ -1552,11 +2181,15 @@ export default class FaceReviewPage {
 
         const nextSingles = (this.data.unknownSingles || []).filter((i) => !effectiveRemovedIds.has(i.id));
         this.data.unknownSingles = nextSingles;
-        totalUnknown += nextSingles.length;
+        loadedUnknown += nextSingles.length;
+
+        const removedUnknownDelta = Math.max(0, prevLoadedUnknown - loadedUnknown);
+        const nextTotalUnknown = Math.max(loadedUnknown, prevTotalUnknown - removedUnknownDelta);
 
         this.data.totalMatchedPending = totalMatched;
-        this.data.totalUnknownPending = totalUnknown;
-        this.data.totalPending = totalMatched + totalUnknown;
+        this.data.loadedUnknownPending = loadedUnknown;
+        this.data.totalUnknownPending = nextTotalUnknown;
+        this.data.totalPending = totalMatched + nextTotalUnknown;
 
         // Keep knownPeople autocomplete up-to-date when assigning new/existing names
         if (confirmedNames && confirmedNames.size > 0) {
@@ -1609,9 +2242,119 @@ export default class FaceReviewPage {
             return (this.data.unknownSingles || []).length > 0;
         }
         if (this.view.mode === 'allUnknown') {
-            return (this.data.totalUnknownPending || 0) > 0;
+            return this.getLoadedUnknownCount() > 0;
         }
         return true;
+    }
+
+    async restoreDismissed(mode = 'matched') {
+        if (this.busy || this.loading || this.getDismissedCount() === 0)
+            return false;
+        const cleanMode = mode === 'all' ? 'all' : 'matched';
+        this.busy = true;
+        this.syncBusyUI();
+        try {
+            const res = await this.ctx.api.postJson('/xmp/faces-review/restore-dismissed', {
+                mode: cleanMode,
+            });
+            if (this.destroyed)
+                return false;
+            const restored = Number(res?.restored) || 0;
+            if (
+                this.data &&
+                this.data.stats &&
+                typeof res?.remainingDismissed === 'number'
+            ) {
+                this.data.stats.dismissedFaces = res.remainingDismissed;
+            }
+            this.busy = false;
+            if (restored > 0) {
+                this.ctx.toast.success(
+                    this.trCount('faceReview.toastRestored', restored)
+                );
+                await this.loadReviewData({ preserveSelection: true });
+                return true;
+            }
+            this.ctx.toast.info(
+                this.tr(
+                    cleanMode === 'all'
+                        ? 'faceReview.toastRestoredNoneAll'
+                        : 'faceReview.toastRestoredNoneMatched'
+                )
+            );
+            this.syncBusyUI();
+            return false;
+        }
+        catch (err) {
+            if (!this.destroyed) {
+                this.busy = false;
+                this.ctx.toast.error(err?.message || this.tr('faceReview.toastError'));
+                this.syncBusyUI();
+            }
+            return false;
+        }
+    }
+
+    async cleanupDatabase() {
+        if (this.busy || this.loading || !this.canCleanupDatabase())
+            return false;
+        this.busy = true;
+        this.syncBusyUI();
+        try {
+            const res = await this.ctx.api.postJson('/xmp/faces-review/cleanup', {});
+            if (this.destroyed)
+                return false;
+            const removedPaths = Number(res?.removedPaths) || 0;
+            const removedFaces = Number(res?.removedFaces) || 0;
+            if (this.data && res?.stats) {
+                this.data.stats = res.stats;
+            }
+            this.busy = false;
+            if (removedPaths > 0 || removedFaces > 0) {
+                this.ctx.toast.success(
+                    this.trCount('faceReview.toastCleanupDone', Math.max(1, removedPaths), {
+                        faces: removedFaces,
+                    })
+                );
+                await this.loadReviewData({ preserveSelection: true });
+                return true;
+            }
+            this.ctx.toast.info(this.tr('faceReview.toastCleanupClean'));
+            this.syncBusyUI();
+            return false;
+        }
+        catch (err) {
+            if (!this.destroyed) {
+                this.busy = false;
+                this.ctx.toast.error(err?.message || this.tr('faceReview.toastError'));
+                this.syncBusyUI();
+            }
+            return false;
+        }
+    }
+
+    async resetWorker() {
+        if (this.busy || this.loading)
+            return false;
+        this.busy = true;
+        this.syncBusyUI();
+        try {
+            await this.ctx.api.postJson('/xmp/faces-review/reset-worker', {});
+            if (this.destroyed)
+                return false;
+            this.busy = false;
+            this.ctx.toast.success(this.tr('faceReview.toastWorkerRestarted'));
+            await this.loadReviewData({ preserveSelection: true });
+            return true;
+        }
+        catch (err) {
+            if (!this.destroyed) {
+                this.busy = false;
+                this.ctx.toast.error(err?.message || this.tr('faceReview.toastError'));
+                this.syncBusyUI();
+            }
+            return false;
+        }
     }
 
     async submitDecisions(decisions, toastName = null, options = {}) {
@@ -1683,6 +2426,9 @@ export default class FaceReviewPage {
                 this.ctx.toast.error(this.tr('faceReview.toastError'));
             }
 
+            if (totalDismissed > 0 && this.data && this.data.stats && typeof this.data.stats.dismissedFaces === 'number') {
+                this.data.stats.dismissedFaces += totalDismissed;
+            }
             this.busy = false;
             if (succeededIds.size > 0) {
                 const effectiveRemoved = this.applyLocalRemovals(succeededIds, confirmedNames);
@@ -1696,6 +2442,7 @@ export default class FaceReviewPage {
                     this.lastSelectedId = null;
                     this.reassignOpenIds.clear();
                     this.render();
+                    this.scrollToTop();
                 }
                 else if (this.activeViewApi && typeof this.activeViewApi.onItemsRemoved === 'function') {
                     this.activeViewApi.onItemsRemoved(effectiveRemoved);
@@ -1712,6 +2459,9 @@ export default class FaceReviewPage {
         }
         catch (err) {
             if (!this.destroyed) {
+                if (totalDismissed > 0 && this.data && this.data.stats && typeof this.data.stats.dismissedFaces === 'number') {
+                    this.data.stats.dismissedFaces += totalDismissed;
+                }
                 this.busy = false;
                 this.ctx.toast.error(err?.message || this.tr('faceReview.toastError'));
                 if (succeededIds.size > 0) {
@@ -1726,6 +2476,7 @@ export default class FaceReviewPage {
                         this.lastSelectedId = null;
                         this.reassignOpenIds.clear();
                         this.render();
+                        this.scrollToTop();
                     }
                     else if (this.activeViewApi && typeof this.activeViewApi.onItemsRemoved === 'function') {
                         this.activeViewApi.onItemsRemoved(effectiveRemoved);
@@ -1905,10 +2656,24 @@ export default class FaceReviewPage {
         }
         if (data.problem) {
             problemBanner.hidden = false;
-            problemBanner.textContent = data.problem;
+            problemBanner.replaceChildren();
+            const row = el('div', 'alert-banner-row');
+            row.appendChild(el('span', undefined, data.problem));
+            if (data.status === 'error' && data.workerRecoverable) {
+                const restartBtn = el('button', 'btn btn-sm btn-primary', this.tr('faceReview.restartWorkerBtn'));
+                restartBtn.type = 'button';
+                restartBtn.id = 'restart-worker-btn';
+                restartBtn.disabled = this.busy || this.loading;
+                restartBtn.addEventListener('click', () => {
+                    void this.resetWorker();
+                });
+                row.appendChild(restartBtn);
+            }
+            problemBanner.appendChild(row);
         }
         else {
             problemBanner.hidden = true;
+            problemBanner.replaceChildren();
         }
 
         if ((data.totalPending || 0) === 0) {
@@ -1944,65 +2709,146 @@ export default class FaceReviewPage {
 
         if (people.length > 0) {
             const sec = el('section', 'section');
-            sec.appendChild(
+            const secHeader = el('div', 'section-header');
+            secHeader.appendChild(
                 el('h2', 'section-title', this.tr('faceReview.sectionKnown', { count: people.length }))
             );
+
             const grid = el('div', 'people-grid');
-            for (const p of people) {
-                const card = el('button', 'person-card');
-                card.type = 'button';
-                const sample = p.items[0];
-                if (sample) {
-                    card.appendChild(this.buildFaceCropElement(sample, 'avatar-viewport'));
-                }
-                card.appendChild(el('div', 'person-name', p.name));
-                card.appendChild(
-                    el(
-                        'span',
-                        'waiting-badge',
-                        this.trCount('faceReview.waitingPhotos', p.photoCount || p.pendingCount)
-                    )
-                );
-                if (p.confirmedCount > 0) {
+            grid.id = 'known-people-grid';
+            const emptyNote = el('div', 'filter-empty-note', this.tr('faceReview.filterPeopleEmpty'));
+            emptyNote.hidden = true;
+
+            const renderFilteredPeople = () => {
+                const q = this.personSearch.trim().toLowerCase();
+                const filtered = q
+                    ? people.filter((p) => p.name.toLowerCase().includes(q))
+                    : people;
+                grid.replaceChildren();
+                for (const p of filtered) {
+                    const card = el('button', 'person-card');
+                    card.type = 'button';
+                    const sample = p.items[0];
+                    if (sample) {
+                        card.appendChild(this.buildFaceCropElement(sample, 'avatar-viewport'));
+                    }
+                    card.appendChild(el('div', 'person-name', p.name));
                     card.appendChild(
-                        el('div', 'person-meta', this.tr('faceReview.confirmedTotal', { count: p.confirmedCount }))
+                        el(
+                            'span',
+                            'waiting-badge',
+                            this.trCount('faceReview.waitingPhotos', p.photoCount || p.pendingCount)
+                        )
                     );
+                    if (p.confirmedCount > 0) {
+                        card.appendChild(
+                            el('div', 'person-meta', this.tr('faceReview.confirmedTotal', { count: p.confirmedCount }))
+                        );
+                    }
+                    card.addEventListener('click', () => {
+                        this.view = { mode: 'person', name: p.name };
+                        this.reassignOpenIds.clear();
+                        this.selectedIds = new Set(p.items.map((i) => i.id));
+                        this.lastSelectedId = null;
+                        this.render();
+                        this.scrollToTop();
+                    });
+                    grid.appendChild(card);
                 }
-                card.addEventListener('click', () => {
-                    this.view = { mode: 'person', name: p.name };
-                    this.reassignOpenIds.clear();
-                    this.selectedIds = new Set(p.items.map((i) => i.id));
-                    this.lastSelectedId = null;
-                    this.render();
+                grid.hidden = filtered.length === 0;
+                emptyNote.hidden = filtered.length > 0;
+            };
+
+            if (people.length >= 3 || this.personSearch) {
+                const searchWrap = el('div', 'person-search-wrap');
+                const searchInput = el('input', 'person-search-input');
+                searchInput.id = 'person-search-input';
+                searchInput.type = 'search';
+                searchInput.autocomplete = 'off';
+                searchInput.placeholder = this.tr('faceReview.filterPeoplePlaceholder');
+                searchInput.value = this.personSearch;
+
+                const clearSearchBtn = el('button', 'person-search-clear', '×');
+                clearSearchBtn.type = 'button';
+                clearSearchBtn.hidden = !this.personSearch;
+                clearSearchBtn.addEventListener('click', () => {
+                    this.personSearch = '';
+                    searchInput.value = '';
+                    clearSearchBtn.hidden = true;
+                    renderFilteredPeople();
+                    searchInput.focus();
                 });
-                grid.appendChild(card);
+
+                searchInput.addEventListener('input', () => {
+                    this.personSearch = searchInput.value;
+                    clearSearchBtn.hidden = !this.personSearch;
+                    renderFilteredPeople();
+                });
+                searchWrap.appendChild(searchInput);
+                searchWrap.appendChild(clearSearchBtn);
+                secHeader.appendChild(searchWrap);
             }
+
+            sec.appendChild(secHeader);
+            renderFilteredPeople();
             sec.appendChild(grid);
+            sec.appendChild(emptyNote);
             container.appendChild(sec);
         }
 
         const totalUnknown = this.data.totalUnknownPending || 0;
+        const loadedUnknown = Math.min(totalUnknown, this.getLoadedUnknownCount());
         if (totalUnknown > 0) {
             const sec = el('section', 'section');
             const secHeader = el('div', 'section-header');
+            const isCapped = loadedUnknown < totalUnknown;
             secHeader.appendChild(
-                el('h2', 'section-title', this.tr('faceReview.sectionUnknown', { count: totalUnknown }))
+                el(
+                    'h2',
+                    'section-title',
+                    isCapped
+                        ? this.tr('faceReview.sectionUnknownLoaded', {
+                              count: totalUnknown,
+                              loaded: loadedUnknown,
+                          })
+                        : this.tr('faceReview.sectionUnknown', { count: totalUnknown })
+                )
             );
-            const reviewAllUnknownBtn = el(
-                'button',
-                'btn btn-primary btn-sm',
-                this.tr('faceReview.reviewAllUnknownBtn', { count: totalUnknown })
-            );
-            reviewAllUnknownBtn.type = 'button';
-            reviewAllUnknownBtn.id = 'review-all-unknown-btn';
-            reviewAllUnknownBtn.addEventListener('click', () => {
-                this.selectedIds.clear();
-                this.lastSelectedId = null;
-                this.reassignOpenIds.clear();
-                this.view = { mode: 'allUnknown' };
-                this.render();
-            });
-            secHeader.appendChild(reviewAllUnknownBtn);
+            if (loadedUnknown > 0) {
+                const reviewAllUnknownBtn = el(
+                    'button',
+                    'btn btn-primary btn-sm',
+                    isCapped
+                        ? this.tr('faceReview.reviewLoadedUnknownBtn', { count: loadedUnknown })
+                        : this.tr('faceReview.reviewAllUnknownBtn', { count: loadedUnknown })
+                );
+                reviewAllUnknownBtn.type = 'button';
+                reviewAllUnknownBtn.id = 'review-all-unknown-btn';
+                reviewAllUnknownBtn.addEventListener('click', () => {
+                    this.selectedIds.clear();
+                    this.lastSelectedId = null;
+                    this.reassignOpenIds.clear();
+                    this.view = { mode: 'allUnknown' };
+                    this.render();
+                    this.scrollToTop();
+                });
+                secHeader.appendChild(reviewAllUnknownBtn);
+            }
+            else {
+                const loadMoreHeaderBtn = el(
+                    'button',
+                    'btn btn-primary btn-sm',
+                    this.tr('faceReview.refreshBtn')
+                );
+                loadMoreHeaderBtn.type = 'button';
+                loadMoreHeaderBtn.id = 'load-more-unknown-btn';
+                loadMoreHeaderBtn.addEventListener('click', () => {
+                    if (!this.busy && !this.loading) {
+                        void this.loadReviewData();
+                    }
+                });
+                secHeader.appendChild(loadMoreHeaderBtn);
+            }
             sec.appendChild(secHeader);
             const grid = el('div', 'people-grid');
 
@@ -2023,6 +2869,7 @@ export default class FaceReviewPage {
                     this.selectedIds = new Set(cluster.items.map((i) => i.id));
                     this.lastSelectedId = null;
                     this.render();
+                    this.scrollToTop();
                 });
                 grid.appendChild(card);
             });
@@ -2044,11 +2891,34 @@ export default class FaceReviewPage {
                     this.lastSelectedId = null;
                     this.view = { mode: 'singles' };
                     this.render();
+                    this.scrollToTop();
                 });
                 grid.appendChild(card);
             }
 
-            sec.appendChild(grid);
+            if (grid.childNodes.length > 0) {
+                sec.appendChild(grid);
+            }
+            if (isCapped && loadedUnknown > 0 && this.unknownLimit < 5000) {
+                const step = Math.min(500, Math.max(1, totalUnknown - loadedUnknown), 5000 - this.unknownLimit);
+                const moreRow = el('div', 'load-more-row');
+                const moreBtn = el(
+                    'button',
+                    'btn',
+                    this.tr('faceReview.loadMoreUnknownBtn', { step })
+                );
+                moreBtn.type = 'button';
+                moreBtn.id = 'load-more-unknown-btn';
+                moreBtn.disabled = this.busy || this.loading;
+                moreBtn.addEventListener('click', () => {
+                    if (this.busy || this.loading)
+                        return;
+                    this.unknownLimit = Math.min(5000, this.unknownLimit + 500);
+                    void this.loadReviewData({ preserveSelection: true });
+                });
+                moreRow.appendChild(moreBtn);
+                sec.appendChild(moreRow);
+            }
             container.appendChild(sec);
         }
     }
@@ -2753,6 +3623,11 @@ export default class FaceReviewPage {
     renderSinglesDetail(container) {
         const getSingles = () => this.data.unknownSingles || [];
         const singles = getSingles();
+        if (singles.length === 0) {
+            this.view = { mode: 'overview' };
+            this.renderOverview(container);
+            return;
+        }
 
         const selectedCount = singles.filter((i) => this.selectedIds.has(i.id)).length;
         const assignBar = el('div', 'cluster-assign-bar is-unknown-bar');

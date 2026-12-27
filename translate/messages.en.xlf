@@ -153,6 +153,10 @@
         <source>New face</source>
         <target>New face</target>
       </trans-unit>
+      <trans-unit id="editor.faceAdjustHint" datatype="html">
+        <source>Drag box to move or handles to resize</source>
+        <target>Drag box to move or handles to resize</target>
+      </trans-unit>
       <trans-unit id="editor.confirmSuggestionBtn" datatype="html">
         <source>✓ Confirm: {name}</source>
         <target>✓ Confirm: {name}</target>
@@ -259,6 +263,14 @@
         <source>{count} unknown faces</source>
         <target>{count} unknown faces</target>
       </trans-unit>
+      <trans-unit id="faceReview.unknownFaceLoaded.one" datatype="html">
+        <source>{count} unknown face ({loaded} loaded)</source>
+        <target>{count} unknown face ({loaded} loaded)</target>
+      </trans-unit>
+      <trans-unit id="faceReview.unknownFaceLoaded.other" datatype="html">
+        <source>{count} unknown faces ({loaded} loaded)</source>
+        <target>{count} unknown faces ({loaded} loaded)</target>
+      </trans-unit>
       <trans-unit id="faceReview.allCaughtUp" datatype="html">
         <source>All caught up</source>
         <target>All caught up</target>
@@ -266,6 +278,82 @@
       <trans-unit id="faceReview.refreshBtn" datatype="html">
         <source>Refresh</source>
         <target>Refresh</target>
+      </trans-unit>
+      <trans-unit id="faceReview.recheckDismissedBtn" datatype="html">
+        <source>Re-check dismissed</source>
+        <target>Re-check dismissed</target>
+      </trans-unit>
+      <trans-unit id="faceReview.recheckDismissedMenuAria" datatype="html">
+        <source>More dismissed face options</source>
+        <target>More dismissed face options</target>
+      </trans-unit>
+      <trans-unit id="faceReview.recheckDismissedMatched" datatype="html">
+        <source>New matches only</source>
+        <target>New matches only</target>
+      </trans-unit>
+      <trans-unit id="faceReview.recheckDismissedMatchedHint" datatype="html">
+        <source>Restore only dismissed faces that now match a known person</source>
+        <target>Restore only dismissed faces that now match a known person</target>
+      </trans-unit>
+      <trans-unit id="faceReview.recheckDismissedAll" datatype="html">
+        <source>Restore all dismissed ({count})</source>
+        <target>Restore all dismissed ({count})</target>
+      </trans-unit>
+      <trans-unit id="faceReview.recheckDismissedAllHint" datatype="html">
+        <source>Put all dismissed faces back into review</source>
+        <target>Put all dismissed faces back into review</target>
+      </trans-unit>
+      <trans-unit id="faceReview.toastRestored.one" datatype="html">
+        <source>Restored 1 dismissed face for review</source>
+        <target>Restored 1 dismissed face for review</target>
+      </trans-unit>
+      <trans-unit id="faceReview.toastRestored.other" datatype="html">
+        <source>Restored {count} dismissed faces for review</source>
+        <target>Restored {count} dismissed faces for review</target>
+      </trans-unit>
+      <trans-unit id="faceReview.toastRestoredNoneMatched" datatype="html">
+        <source>No dismissed faces matched any known person</source>
+        <target>No dismissed faces matched any known person</target>
+      </trans-unit>
+      <trans-unit id="faceReview.toastRestoredNoneAll" datatype="html">
+        <source>No dismissed faces to restore</source>
+        <target>No dismissed faces to restore</target>
+      </trans-unit>
+      <trans-unit id="faceReview.restoreConfirmMatchedTitle" datatype="html">
+        <source>Re-check dismissed faces?</source>
+        <target>Re-check dismissed faces?</target>
+      </trans-unit>
+      <trans-unit id="faceReview.restoreConfirmMatchedBody.one" datatype="html">
+        <source>Check 1 dismissed face against known people and restore it only if it now matches someone?</source>
+        <target>Check 1 dismissed face against known people and restore it only if it now matches someone?</target>
+      </trans-unit>
+      <trans-unit id="faceReview.restoreConfirmMatchedBody.other" datatype="html">
+        <source>Check {count} dismissed faces against known people and restore only new matches for review?</source>
+        <target>Check {count} dismissed faces against known people and restore only new matches for review?</target>
+      </trans-unit>
+      <trans-unit id="faceReview.restoreConfirmMatchedBtn" datatype="html">
+        <source>Re-check</source>
+        <target>Re-check</target>
+      </trans-unit>
+      <trans-unit id="faceReview.restoreConfirmAllTitle" datatype="html">
+        <source>Restore all dismissed faces?</source>
+        <target>Restore all dismissed faces?</target>
+      </trans-unit>
+      <trans-unit id="faceReview.restoreConfirmAllBody.one" datatype="html">
+        <source>Put 1 previously dismissed face back into the review queue?</source>
+        <target>Put 1 previously dismissed face back into the review queue?</target>
+      </trans-unit>
+      <trans-unit id="faceReview.restoreConfirmAllBody.other" datatype="html">
+        <source>Put all {count} previously dismissed faces back into the review queue? Faces you rejected earlier will appear again.</source>
+        <target>Put all {count} previously dismissed faces back into the review queue? Faces you rejected earlier will appear again.</target>
+      </trans-unit>
+      <trans-unit id="faceReview.restoreConfirmAllBtn" datatype="html">
+        <source>Restore all</source>
+        <target>Restore all</target>
+      </trans-unit>
+      <trans-unit id="faceReview.restoreConfirmCancelBtn" datatype="html">
+        <source>Cancel</source>
+        <target>Cancel</target>
       </trans-unit>
       <trans-unit id="faceReview.loading" datatype="html">
         <source>Loading pending faces…</source>
@@ -294,6 +382,10 @@
       <trans-unit id="faceReview.sectionUnknown" datatype="html">
         <source>New unknown faces ({count})</source>
         <target>New unknown faces ({count})</target>
+      </trans-unit>
+      <trans-unit id="faceReview.sectionUnknownLoaded" datatype="html">
+        <source>New unknown faces ({count} · {loaded} loaded)</source>
+        <target>New unknown faces ({count} · {loaded} loaded)</target>
       </trans-unit>
       <trans-unit id="faceReview.waitingPhotos.one" datatype="html">
         <source>{count} new photo waiting</source>
@@ -330,6 +422,10 @@
       <trans-unit id="faceReview.reviewAllUnknownBtn" datatype="html">
         <source>Review all ({count})</source>
         <target>Review all ({count})</target>
+      </trans-unit>
+      <trans-unit id="faceReview.reviewLoadedUnknownBtn" datatype="html">
+        <source>Review loaded ({count})</source>
+        <target>Review loaded ({count})</target>
       </trans-unit>
       <trans-unit id="faceReview.allUnknownTitle" datatype="html">
         <source>All unknown faces</source>
@@ -454,6 +550,58 @@
       <trans-unit id="faceReview.videoTag" datatype="html">
         <source>Video</source>
         <target>Video</target>
+      </trans-unit>
+      <trans-unit id="faceReview.cleanupDbTitle" datatype="html">
+        <source>Clean up deleted photos</source>
+        <target>Clean up deleted photos</target>
+      </trans-unit>
+      <trans-unit id="faceReview.cleanupDbHint" datatype="html">
+        <source>Remove face data for photos deleted or moved on disk</source>
+        <target>Remove face data for photos deleted or moved on disk</target>
+      </trans-unit>
+      <trans-unit id="faceReview.cleanupConfirmTitle" datatype="html">
+        <source>Clean up deleted photos?</source>
+        <target>Clean up deleted photos?</target>
+      </trans-unit>
+      <trans-unit id="faceReview.cleanupConfirmBody" datatype="html">
+        <source>Check {count} tracked photos on disk and remove face entries for files that no longer exist. Your photo files and XMP sidecars are never modified.</source>
+        <target>Check {count} tracked photos on disk and remove face entries for files that no longer exist. Your photo files and XMP sidecars are never modified.</target>
+      </trans-unit>
+      <trans-unit id="faceReview.cleanupConfirmBtn" datatype="html">
+        <source>Clean up</source>
+        <target>Clean up</target>
+      </trans-unit>
+      <trans-unit id="faceReview.toastCleanupDone.one" datatype="html">
+        <source>Cleaned up 1 deleted photo ({faces} faces)</source>
+        <target>Cleaned up 1 deleted photo ({faces} faces)</target>
+      </trans-unit>
+      <trans-unit id="faceReview.toastCleanupDone.other" datatype="html">
+        <source>Cleaned up {count} deleted photos ({faces} faces)</source>
+        <target>Cleaned up {count} deleted photos ({faces} faces)</target>
+      </trans-unit>
+      <trans-unit id="faceReview.toastCleanupClean" datatype="html">
+        <source>Database is already clean — no deleted photos found</source>
+        <target>Database is already clean — no deleted photos found</target>
+      </trans-unit>
+      <trans-unit id="faceReview.restartWorkerBtn" datatype="html">
+        <source>Restart recognition</source>
+        <target>Restart recognition</target>
+      </trans-unit>
+      <trans-unit id="faceReview.toastWorkerRestarted" datatype="html">
+        <source>Face recognition restarted</source>
+        <target>Face recognition restarted</target>
+      </trans-unit>
+      <trans-unit id="faceReview.filterPeoplePlaceholder" datatype="html">
+        <source>Filter people…</source>
+        <target>Filter people…</target>
+      </trans-unit>
+      <trans-unit id="faceReview.filterPeopleEmpty" datatype="html">
+        <source>No matching people found</source>
+        <target>No matching people found</target>
+      </trans-unit>
+      <trans-unit id="faceReview.loadMoreUnknownBtn" datatype="html">
+        <source>Load more unknown faces (+{step})</source>
+        <target>Load more unknown faces (+{step})</target>
       </trans-unit>
     </body>
   </file>
