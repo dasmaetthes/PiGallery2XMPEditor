@@ -48,7 +48,7 @@ const DEFAULT_MESSAGES = {
     'editor.faceUnknownBadge': 'Unknown face',
     'editor.faceNewBadge': 'New face',
     'editor.faceAdjustHint': 'Drag box to move or handles to resize',
-    'editor.confirmSuggestionBtn': '✓ Confirm: {name}',
+    'editor.confirmSuggestionBtn': 'Confirm: {name}',
     'editor.personPlaceholder': 'Type or pick a person…',
     'editor.applyFaceBtn': 'Apply',
     'editor.dismissFaceBtn': 'Dismiss',
@@ -194,6 +194,29 @@ function clientFaceBoxIoU(a, b) {
         return 0;
     const union = a.w * a.h + b.w * b.h - inter;
     return union > 0 ? inter / union : 0;
+}
+function clientFaceBoxOverlaps(a, b) {
+    if (!a || !b)
+        return false;
+    if (clientFaceBoxIoU(a, b) >= 0.3)
+        return true;
+    const ax1 = a.x - a.w / 2;
+    const ax2 = a.x + a.w / 2;
+    const ay1 = a.y - a.h / 2;
+    const ay2 = a.y + a.h / 2;
+    const bx1 = b.x - b.w / 2;
+    const bx2 = b.x + b.w / 2;
+    const by1 = b.y - b.h / 2;
+    const by2 = b.y + b.h / 2;
+    const aCenterInB = a.x >= bx1 && a.x <= bx2 && a.y >= by1 && a.y <= by2;
+    const bCenterInA = b.x >= ax1 && b.x <= ax2 && b.y >= ay1 && b.y <= ay2;
+    if (aCenterInB && bCenterInA) {
+        const areaA = Math.max(1e-6, a.w * a.h);
+        const areaB = Math.max(1e-6, b.w * b.h);
+        const ratio = areaA / areaB;
+        return ratio >= 0.25 && ratio <= 4;
+    }
+    return false;
 }
 const FACE_RESIZE_HANDLES = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
 export function computeAdjustedFaceBox(originBox, mode, dxNorm, dyNorm, minSide = 0.015) {
@@ -1399,6 +1422,7 @@ export default class PiGallery2XMPEditorElement {
     messages = { ...DEFAULT_MESSAGES };
     themeObserver = null;
     destroyed = false;
+    initSeq = 0;
     tags = [];
     savedTags = [];
     newlyAdded = [];
@@ -1450,6 +1474,12 @@ export default class PiGallery2XMPEditorElement {
     boundBoxEditMoveHandler = null;
     boundBoxEditEndHandler = null;
     suppressNextClick = false;
+    suppressClickTimer = null;
+    handlersBound = false;
+    previewHandlersBound = false;
+    previewFallbackUrl = '';
+    previewUsedFallback = false;
+    windowPointerEndFn = null;
     faceNameQuery = '';
     faceHighlightIdx = -1;
     userEditedFaces = false;
@@ -1474,6 +1504,9 @@ export default class PiGallery2XMPEditorElement {
     hasTag(list, tag) {
         const lower = tag.toLowerCase();
         return list.some((t) => t.toLowerCase() === lower);
+    }
+    hasTagExact(list, tag) {
+        return list.some((t) => t === tag);
     }
     async loadTaxonomyCached(context) {
         const userKey = getUserCacheKey(context.user);
@@ -1526,11 +1559,12 @@ export default class PiGallery2XMPEditorElement {
         return parts.length > 0 ? parts.join(' · ') : this.tr('editor.noFacesDetected');
     }
     async loadLocaleCatalog(context) {
+        const seq = this.initSeq;
         try {
             const res = await context.api.getJson('/xmp/i18n', {
                 locale: this.locale,
             });
-            if (this.destroyed || !res || typeof res.messages !== 'object')
+            if (this.destroyed || seq !== this.initSeq || !res || typeof res.messages !== 'object')
                 return;
             this.messages = { ...DEFAULT_MESSAGES, ...res.messages };
             writeCachedCatalog(this.locale, this.messages);
@@ -1544,6 +1578,7 @@ export default class PiGallery2XMPEditorElement {
         this.ctx = context;
         this.ui = ui;
         this.destroyed = false;
+        this.initSeq += 1;
         this.tags = [];
         this.savedTags = [];
         this.newlyAdded = [];
@@ -1560,6 +1595,8 @@ export default class PiGallery2XMPEditorElement {
         this.allowCloseWithoutConfirm = false;
         this.pendingCloseButton = null;
         this.rescanningFaces = false;
+        this.faceRecognitionEnabled = false;
+        this.faceProblem = null;
         this.confirmedFaces = [];
         this.savedConfirmedFaces = [];
         this.faceSuggestions = [];
@@ -1567,6 +1604,8 @@ export default class PiGallery2XMPEditorElement {
         this.selectedFaceKey = null;
         this.draftNewBox = null;
         this.drawingMode = false;
+        this.cancelActiveDrawPreview();
+        this.cancelActiveBoxEdit(false);
         this.previewZoom = 1;
         this.previewPanX = 0;
         this.previewPanY = 0;
@@ -1575,6 +1614,10 @@ export default class PiGallery2XMPEditorElement {
         this.panSession = null;
         this.pinchSession = null;
         this.suppressNextClick = false;
+        if (this.suppressClickTimer !== null) {
+            clearTimeout(this.suppressClickTimer);
+            this.suppressClickTimer = null;
+        }
         this.media = ui.items[0] ?? null;
         this.isVideo = isVideoMediaClient(this.media);
         this.locale = resolveLocale(context.locale);
@@ -1583,33 +1626,55 @@ export default class PiGallery2XMPEditorElement {
             this.messages = { ...DEFAULT_MESSAGES, ...cachedMessages };
         }
         this.syncTheme();
+        this.themeObserver?.disconnect();
         this.themeObserver = new MutationObserver(() => this.syncTheme());
         this.themeObserver.observe(document.documentElement, {
             attributes: true,
             attributeFilter: ['data-bs-theme'],
         });
-        this.bindStaticHandlers();
+        if (!this.handlersBound) {
+            this.handlersBound = true;
+            this.bindStaticHandlers();
+        }
+        else if (this.windowPointerEndFn && !this.boundWindowPointerEndHandler) {
+            this.boundWindowPointerEndHandler = this.windowPointerEndFn;
+            window.addEventListener('pointerup', this.boundWindowPointerEndHandler, true);
+            window.addEventListener('pointercancel', this.boundWindowPointerEndHandler, true);
+            if (this.windowBlurClearPointersFn) {
+                this.boundWindowBlurClearPointersHandler = this.windowBlurClearPointersFn;
+                window.addEventListener('blur', this.boundWindowBlurClearPointersHandler);
+            }
+        }
         if (this.media) {
             const img = this.q('#photo-preview');
-            const fallbackUrl = context.api.mediaUrl('/xmp/preview', this.media);
+            this.previewFallbackUrl = context.api.mediaUrl('/xmp/preview', this.media);
             const cachedDomSrc = findLoadedPreviewSrc(this.media);
-            let usedFallback = !cachedDomSrc;
-            img.addEventListener('load', () => {
-                img.classList.add('loaded');
-                this.applyPreviewTransform();
-                this.renderFaces();
-            });
-            img.addEventListener('error', () => {
-                if (!usedFallback) {
-                    usedFallback = true;
-                    img.src = fallbackUrl;
-                }
-                else {
-                    img.hidden = true;
-                }
-            });
+            this.previewUsedFallback = !cachedDomSrc;
+            img.hidden = false;
+            img.classList.remove('loaded');
+            if (!this.previewHandlersBound) {
+                this.previewHandlersBound = true;
+                img.addEventListener('load', () => {
+                    if (this.destroyed)
+                        return;
+                    img.classList.add('loaded');
+                    this.applyPreviewTransform();
+                    this.renderFaces();
+                });
+                img.addEventListener('error', () => {
+                    if (this.destroyed)
+                        return;
+                    if (!this.previewUsedFallback && this.previewFallbackUrl) {
+                        this.previewUsedFallback = true;
+                        img.src = this.previewFallbackUrl;
+                    }
+                    else {
+                        img.hidden = true;
+                    }
+                });
+            }
             img.alt = this.media.name;
-            img.src = cachedDomSrc || fallbackUrl;
+            img.src = cachedDomSrc || this.previewFallbackUrl;
             if (img.complete && img.naturalWidth > 0) {
                 img.classList.add('loaded');
             }
@@ -1642,10 +1707,12 @@ export default class PiGallery2XMPEditorElement {
     async hydratePhoto(context) {
         if (!this.media)
             return;
+        const seq = this.initSeq;
+        const targetMedia = this.media;
         const photoRes = await context.api
-            .getJson(context.api.mediaPath('/xmp/photo', this.media))
+            .getJson(context.api.mediaPath('/xmp/photo', targetMedia))
             .catch(() => null);
-        if (this.destroyed || !photoRes)
+        if (this.destroyed || seq !== this.initSeq || this.media !== targetMedia || !photoRes)
             return;
         if (typeof photoRes.delimiter === 'string' && photoRes.delimiter.length > 0) {
             this.delimiter = photoRes.delimiter;
@@ -1731,8 +1798,9 @@ export default class PiGallery2XMPEditorElement {
         }
     }
     async hydratePeople(context) {
+        const seq = this.initSeq;
         const people = await this.loadPeopleCached(context);
-        if (this.destroyed)
+        if (this.destroyed || seq !== this.initSeq)
             return;
         this.knownPeople = people;
         if (this.selectedFaceKey) {
@@ -1740,8 +1808,9 @@ export default class PiGallery2XMPEditorElement {
         }
     }
     async hydrateTaxonomy(context) {
+        const seq = this.initSeq;
         const taxRes = await this.loadTaxonomyCached(context);
-        if (this.destroyed || !taxRes)
+        if (this.destroyed || seq !== this.initSeq || !taxRes)
             return;
         if (typeof taxRes.delimiter === 'string' && taxRes.delimiter.length > 0) {
             this.delimiter = taxRes.delimiter;
@@ -1794,9 +1863,9 @@ export default class PiGallery2XMPEditorElement {
             return false;
         if (face._unsavedNew)
             return true;
-        const lowerName = String(face.name).trim().toLowerCase();
+        const exactName = String(face.name).trim();
         return !this.savedConfirmedFaces.some((saved) => {
-            if (String(saved.name || '').trim().toLowerCase() !== lowerName) {
+            if (String(saved.name || '').trim() !== exactName) {
                 return false;
             }
             if (face.id && saved.id && face.id === saved.id) {
@@ -1817,7 +1886,7 @@ export default class PiGallery2XMPEditorElement {
     }
     hasUnsavedChanges() {
         if (this.tags.length !== this.savedTags.length ||
-            this.tags.some((t) => !this.hasTag(this.savedTags, t))) {
+            this.tags.some((t) => !this.hasTagExact(this.savedTags, t))) {
             return true;
         }
         if (this.rating !== this.savedRating) {
@@ -1937,16 +2006,26 @@ export default class PiGallery2XMPEditorElement {
     onDestroy() {
         const hadUnsaved = !this.allowCloseWithoutConfirm && !this.saving && this.hasUnsavedChanges();
         this.destroyed = true;
+        this.initSeq += 1;
         this.unbindModalCloseGuard();
         if (this.boundWindowPointerEndHandler) {
             window.removeEventListener('pointerup', this.boundWindowPointerEndHandler, true);
             window.removeEventListener('pointercancel', this.boundWindowPointerEndHandler, true);
             this.boundWindowPointerEndHandler = null;
         }
+        if (this.boundWindowBlurClearPointersHandler) {
+            window.removeEventListener('blur', this.boundWindowBlurClearPointersHandler);
+            this.boundWindowBlurClearPointersHandler = null;
+        }
+        this.cancelActiveDrawPreview();
         this.cancelActiveBoxEdit(false);
         this.activePointers.clear();
         this.panSession = null;
         this.pinchSession = null;
+        if (this.suppressClickTimer !== null) {
+            clearTimeout(this.suppressClickTimer);
+            this.suppressClickTimer = null;
+        }
         this.themeObserver?.disconnect();
         this.themeObserver = null;
         if (this.sizedModalDialog && this.prevModalStyles) {
@@ -2392,6 +2471,7 @@ export default class PiGallery2XMPEditorElement {
             this.cancelActiveBoxEdit(isCancel);
             if (!isCancel && wasMoved) {
                 this.suppressNextClick = true;
+                this.scheduleSuppressClickReset();
                 if (session.key.startsWith('c:')) {
                     this.userEditedFaces = true;
                     this.clearSaveError();
@@ -2401,6 +2481,15 @@ export default class PiGallery2XMPEditorElement {
         window.addEventListener('pointermove', this.boundBoxEditMoveHandler, true);
         window.addEventListener('pointerup', this.boundBoxEditEndHandler, true);
         window.addEventListener('pointercancel', this.boundBoxEditEndHandler, true);
+    }
+    scheduleSuppressClickReset() {
+        if (this.suppressClickTimer !== null) {
+            clearTimeout(this.suppressClickTimer);
+        }
+        this.suppressClickTimer = setTimeout(() => {
+            this.suppressClickTimer = null;
+            this.suppressNextClick = false;
+        }, 0);
     }
     bindPreviewZoomHandlers() {
         const stage = this.q('#photo-stage');
@@ -2449,6 +2538,10 @@ export default class PiGallery2XMPEditorElement {
         stage.addEventListener('click', (e) => {
             if (this.suppressNextClick) {
                 this.suppressNextClick = false;
+                if (this.suppressClickTimer !== null) {
+                    clearTimeout(this.suppressClickTimer);
+                    this.suppressClickTimer = null;
+                }
                 e.preventDefault();
                 e.stopImmediatePropagation();
                 e.stopPropagation();
@@ -2462,6 +2555,11 @@ export default class PiGallery2XMPEditorElement {
                 return;
             }
             this.suppressNextClick = false;
+            if (e.pointerType === 'mouse' && this.activePointers.size > 0 && !this.activePointers.has(e.pointerId)) {
+                this.activePointers.clear();
+                this.pinchSession = null;
+                this.panSession = null;
+            }
             this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
             if (this.activePointers.size === 2) {
                 // Two-finger pinch-to-zoom + pan (works even in drawingMode)
@@ -2545,15 +2643,29 @@ export default class PiGallery2XMPEditorElement {
                 this.pinchSession = null;
             }
             if (this.panSession && this.panSession.pointerId === e.pointerId) {
+                const wasMoved = this.panSession.moved;
                 this.panSession = null;
+                if (wasMoved && this.suppressNextClick) {
+                    this.scheduleSuppressClickReset();
+                }
                 this.applyPreviewTransform();
             }
         };
+        const clearAllPointers = () => {
+            this.activePointers.clear();
+            this.pinchSession = null;
+            this.panSession = null;
+        };
         stage.addEventListener('pointerup', endPointer, true);
         stage.addEventListener('pointercancel', endPointer, true);
+        stage.addEventListener('lostpointercapture', endPointer, true);
+        this.windowPointerEndFn = endPointer;
         this.boundWindowPointerEndHandler = endPointer;
+        this.windowBlurClearPointersFn = clearAllPointers;
+        this.boundWindowBlurClearPointersHandler = clearAllPointers;
         window.addEventListener('pointerup', endPointer, true);
         window.addEventListener('pointercancel', endPointer, true);
+        window.addEventListener('blur', clearAllPointers);
     }
     bindFaceDrawHandlers() {
         const overlay = this.q('#face-overlay');
@@ -2569,8 +2681,8 @@ export default class PiGallery2XMPEditorElement {
         overlay.addEventListener('pointerdown', (e) => {
             if (!this.drawingMode)
                 return;
-            // Let middle-click, Alt+drag, or multi-touch pinch pan instead of drawing
-            if (e.button === 1 || e.altKey || this.activePointers.size >= 2)
+            // Let right-click, middle-click, Alt+drag, or multi-touch pinch pass through instead of drawing
+            if (e.button === 1 || e.button === 2 || e.altKey || this.activePointers.size >= 2)
                 return;
             const pt = getRelativePoint(e);
             if (!pt)
@@ -2591,6 +2703,8 @@ export default class PiGallery2XMPEditorElement {
         overlay.addEventListener('pointermove', (e) => {
             if (!this.drawingMode || !this.drawStart || !this.drawPreviewEl)
                 return;
+            if (this.drawPointerId !== null && e.pointerId !== this.drawPointerId)
+                return;
             if (this.activePointers.size >= 2 || this.pinchSession) {
                 this.cancelActiveDrawPreview();
                 return;
@@ -2609,6 +2723,8 @@ export default class PiGallery2XMPEditorElement {
         });
         const finishDraw = (e) => {
             if (!this.drawingMode || !this.drawStart)
+                return;
+            if (this.drawPointerId !== null && e.pointerId !== this.drawPointerId)
                 return;
             const pt = getRelativePoint(e);
             const start = this.drawStart;
@@ -2639,7 +2755,9 @@ export default class PiGallery2XMPEditorElement {
             input.focus();
         };
         overlay.addEventListener('pointerup', finishDraw);
-        overlay.addEventListener('pointercancel', () => {
+        overlay.addEventListener('pointercancel', (e) => {
+            if (this.drawPointerId !== null && e.pointerId !== this.drawPointerId)
+                return;
             this.cancelActiveDrawPreview();
         });
     }
@@ -2699,11 +2817,6 @@ export default class PiGallery2XMPEditorElement {
         else {
             this.knownPeople = [{ name: clean, count: 1 }, ...this.knownPeople];
         }
-        const userKey = getUserCacheKey(this.ctx?.user);
-        clientPeopleCache.set(userKey, {
-            updatedAt: Date.now(),
-            data: this.knownPeople,
-        });
     }
     applySelectedFaceName(rawName) {
         const cleanName = String(rawName || '').trim();
@@ -2814,11 +2927,6 @@ export default class PiGallery2XMPEditorElement {
         }
         if (!this.hasTag(this.taxonomy.allTags, tag)) {
             this.taxonomy.allTags = [...this.taxonomy.allTags, tag];
-            const userKey = getUserCacheKey(this.ctx?.user);
-            const cached = clientTaxonomyCache.get(userKey);
-            if (cached?.data && Array.isArray(cached.data.allTags)) {
-                cached.data.allTags = [...cached.data.allTags, tag];
-            }
         }
         this.lastFive = [
             tag,
@@ -2890,21 +2998,60 @@ export default class PiGallery2XMPEditorElement {
         }
     }
     async saveSidecar() {
-        if (this.saving)
+        if (this.saving || this.rescanningFaces)
             return;
+        // Auto-apply any pending typed face name (drawn box or edited name) so Save never silently drops it
+        if (!this.isVideo && this.selectedFaceKey) {
+            const selected = this.getSelectedFaceObject();
+            const pendingFaceName = this.q('#face-name-input')?.value?.trim() || '';
+            if (selected && pendingFaceName) {
+                const shouldAutoApply =
+                    selected.type === 'draft' ||
+                    (selected.type === 'confirmed' && pendingFaceName !== String(selected.item.name || '').trim()) ||
+                    (selected.type === 'suggestion' && pendingFaceName !== String(selected.item.suggestedName || '').trim());
+                if (shouldAutoApply) {
+                    this.applySelectedFaceName(pendingFaceName);
+                }
+            }
+        }
         this.saving = true;
         this.savePhase = 'writing';
         this.saveError = null;
         this.unsavedCloseWarning = false;
         this.renderFaces();
         this.renderFooter();
+        const canDirectSave = Boolean(
+            this.media &&
+            this.ctx?.api &&
+            typeof this.ctx.api.postJson === 'function' &&
+            typeof this.ctx.api.mediaPath === 'function'
+        );
+        const saveSeq = this.initSeq;
+        const saveMedia = this.media;
+        const tagsChanged =
+            this.tags.length !== this.savedTags.length ||
+            this.tags.some((t) => !this.hasTagExact(this.savedTags, t));
+        const ratingChanged = this.rating !== this.savedRating;
+        const confirmedFacesChanged =
+            !this.isVideo &&
+            (this.confirmedFaces.length !== this.savedConfirmedFaces.length ||
+                this.confirmedFaces.some((f) => this.isFaceUnsaved(f)));
+        const dismissOnly =
+            canDirectSave &&
+            !this.isVideo &&
+            this.dismissedFaceIds.length > 0 &&
+            !tagsChanged &&
+            !ratingChanged &&
+            !confirmedFacesChanged;
         const activeNewlyAdded = this.newlyAdded.filter((tag) => this.hasTag(this.tags, tag));
-        const payload = {
-            tags: this.tags,
-            newlyAdded: activeNewlyAdded,
-            rating: this.rating,
-        };
-        if (!this.isVideo && this.userEditedFaces) {
+        const payload = dismissOnly
+            ? { dismissFaceIds: this.dismissedFaceIds }
+            : {
+                tags: this.tags,
+                newlyAdded: activeNewlyAdded,
+                rating: this.rating,
+            };
+        if (!dismissOnly && !this.isVideo && this.userEditedFaces) {
             payload.faces = this.confirmedFaces.map((f) => ({
                 ...(f.id ? { id: f.id } : {}),
                 name: f.name,
@@ -2917,19 +3064,13 @@ export default class PiGallery2XMPEditorElement {
                 payload.dismissFaceIds = this.dismissedFaceIds;
             }
         }
-        const canDirectSave = Boolean(
-            this.media &&
-            this.ctx?.api &&
-            typeof this.ctx.api.postJson === 'function' &&
-            typeof this.ctx.api.mediaPath === 'function'
-        );
         try {
             if (canDirectSave) {
                 const saveRes = await this.ctx.api.postJson(
                     this.ctx.api.mediaPath('/xmp/photo', this.media),
                     payload
                 );
-                if (this.destroyed)
+                if (this.destroyed || saveSeq !== this.initSeq || this.media !== saveMedia)
                     return;
                 if (typeof saveRes?.reloadGalleryAfterSave === 'boolean') {
                     this.reloadGalleryAfterSave = saveRes.reloadGalleryAfterSave;
@@ -2952,14 +3093,14 @@ export default class PiGallery2XMPEditorElement {
                 this.userEditedFaces = false;
                 this.allowCloseWithoutConfirm = true;
                 // Update in-memory media metadata immediately so live Angular views reflect edits even when gallery reload is disabled
-                if (this.media) {
+                if (this.media && !dismissOnly) {
                     if (!this.media.metadata) {
                         this.media.metadata = {};
                     }
                     const flatKeywords = [];
                     const seenFlat = new Set();
                     for (const t of this.tags) {
-                        const leaf = getLeaf(t, this.delimiter).replace(/,/g, ' ').trim();
+                        const leaf = getLeaf(t, this.delimiter).trim();
                         if (!leaf)
                             continue;
                         const lower = leaf.toLowerCase();
@@ -2993,6 +3134,20 @@ export default class PiGallery2XMPEditorElement {
                 const cached = clientTaxonomyCache.get(userKey);
                 if (cached?.data) {
                     cached.data.lastFive = this.lastFive;
+                    if (Array.isArray(cached.data.allTags)) {
+                        const nextAll = [...cached.data.allTags];
+                        for (const t of this.tags) {
+                            if (!this.hasTag(nextAll, t))
+                                nextAll.push(t);
+                        }
+                        cached.data.allTags = nextAll;
+                    }
+                }
+                if (payload.faces && Array.isArray(this.knownPeople) && this.knownPeople.length > 0) {
+                    clientPeopleCache.set(userKey, {
+                        updatedAt: Date.now(),
+                        data: this.knownPeople.map((p) => ({ ...p })),
+                    });
                 }
                 this.savePhase = 'refreshing';
                 this.renderFooter();
@@ -3000,7 +3155,7 @@ export default class PiGallery2XMPEditorElement {
             }
             else {
                 await this.ui.submit(payload);
-                if (this.destroyed)
+                if (this.destroyed || saveSeq !== this.initSeq || this.media !== saveMedia)
                     return;
                 this.savedTags = [...this.tags];
                 this.savedRating = this.rating;
@@ -3026,6 +3181,20 @@ export default class PiGallery2XMPEditorElement {
                 const cached = clientTaxonomyCache.get(userKey);
                 if (cached?.data) {
                     cached.data.lastFive = this.lastFive;
+                    if (Array.isArray(cached.data.allTags)) {
+                        const nextAll = [...cached.data.allTags];
+                        for (const t of this.tags) {
+                            if (!this.hasTag(nextAll, t))
+                                nextAll.push(t);
+                        }
+                        cached.data.allTags = nextAll;
+                    }
+                }
+                if (payload.faces && Array.isArray(this.knownPeople) && this.knownPeople.length > 0) {
+                    clientPeopleCache.set(userKey, {
+                        updatedAt: Date.now(),
+                        data: this.knownPeople.map((p) => ({ ...p })),
+                    });
                 }
                 this.ctx.toast?.success?.(this.tr('editor.savedToast'));
             }
@@ -3056,9 +3225,12 @@ export default class PiGallery2XMPEditorElement {
         this.rescanningFaces = true;
         this.faceProblem = null;
         this.renderFaces();
+        this.renderFooter();
+        const rescanSeq = this.initSeq;
+        const rescanMedia = this.media;
         try {
             const res = await this.ctx.api.postJson(
-                this.ctx.api.mediaPath('/xmp/faces-rescan', this.media),
+                this.ctx.api.mediaPath('/xmp/faces-rescan', rescanMedia),
                 {
                     regions: this.confirmedFaces.map((f) => ({
                         ...(f.id ? { id: f.id } : {}),
@@ -3070,7 +3242,7 @@ export default class PiGallery2XMPEditorElement {
                     })),
                 }
             );
-            if (this.destroyed || !res)
+            if (this.destroyed || rescanSeq !== this.initSeq || this.media !== rescanMedia || this.saving || !res)
                 return;
             this.faceRecognitionEnabled = Boolean(res.enabled);
             this.faceProblem = res.problem || null;
@@ -3081,7 +3253,7 @@ export default class PiGallery2XMPEditorElement {
             const dismissedSet = new Set(this.dismissedFaceIds);
             const rawSuggestions = Array.isArray(res.suggestions) ? res.suggestions : [];
             const nextSuggestions = rawSuggestions
-                .filter((s) => !dismissedSet.has(s.id) && !this.confirmedFaces.some((c) => clientFaceBoxIoU(s, c) >= 0.3))
+                .filter((s) => !dismissedSet.has(s.id) && !this.confirmedFaces.some((c) => clientFaceBoxOverlaps(s, c)))
                 .map((s) => ({ ...s }));
             this.faceSuggestions = nextSuggestions;
             if (nextSuggestions.length > 0) {
@@ -3100,7 +3272,7 @@ export default class PiGallery2XMPEditorElement {
             }
         }
         catch (err) {
-            if (!this.destroyed) {
+            if (!this.destroyed && rescanSeq === this.initSeq && this.media === rescanMedia) {
                 const msg = err && err.message ? String(err.message) : this.tr('editor.rescanErrorToast');
                 this.faceProblem = msg;
                 this.ctx.toast?.error?.(this.tr('editor.rescanErrorToast'));
@@ -3108,9 +3280,10 @@ export default class PiGallery2XMPEditorElement {
             }
         }
         finally {
-            if (!this.destroyed) {
+            if (!this.destroyed && rescanSeq === this.initSeq && this.media === rescanMedia) {
                 this.rescanningFaces = false;
                 this.renderFaces();
+                this.renderFooter();
             }
         }
     }
@@ -3563,7 +3736,9 @@ export default class PiGallery2XMPEditorElement {
                 this.q('#unsaved-banner-text').textContent = this.tr('editor.unsavedWarning');
                 this.q('#unsaved-keep-btn').textContent = this.tr('editor.unsavedKeepBtn');
                 this.q('#unsaved-discard-btn').textContent = this.tr('editor.unsavedDiscardBtn');
-                this.q('#unsaved-save-btn').textContent = this.tr('editor.save');
+                const unsavedSaveBtn = this.q('#unsaved-save-btn');
+                unsavedSaveBtn.textContent = this.tr('editor.save');
+                unsavedSaveBtn.disabled = this.rescanningFaces;
             }
         }
         if (progressEl) {
@@ -3600,7 +3775,7 @@ export default class PiGallery2XMPEditorElement {
                 statusEl.hidden = true;
             }
         }
-        saveBtn.disabled = isBusy;
+        saveBtn.disabled = isBusy || this.rescanningFaces;
         saveBtn.replaceChildren();
         if (this.savePhase === 'writing') {
             saveBtn.appendChild(el('span', 'xmp-spinner'));

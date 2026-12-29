@@ -287,12 +287,22 @@ class FaceStore {
     // Map<lowerName, { name, count, centroid, exemplars, subPrototypes }>
     this.prototypes = new Map();
     this.prototypesDirty = true;
+    this.prototypesVersion = 1;
     this.dataRevision = 1;
     this.initialized = false;
   }
 
   getDataRevision() {
     return this.dataRevision;
+  }
+
+  getPrototypesVersion() {
+    return this.prototypesVersion;
+  }
+
+  markPrototypesDirty() {
+    this.prototypesDirty = true;
+    this.prototypesVersion += 1;
   }
 
   bumpRevision() {
@@ -365,6 +375,9 @@ class FaceStore {
             `SELECT id, relative_path, source, status, person_name, x, y, w, h, det_score, embedding, updated_at
              FROM face_entries WHERE relative_path = ? ORDER BY x ASC, y ASC`
           ),
+          hasPendingByPath: this.db.prepare(
+            `SELECT 1 AS found FROM face_entries WHERE relative_path = ? AND status = 'pending' LIMIT 1`
+          ),
           deleteFacesByPath: this.db.prepare(
             'DELETE FROM face_entries WHERE relative_path = ?'
           ),
@@ -433,7 +446,7 @@ class FaceStore {
         };
         this.mode = 'sqlite';
         this.initialized = true;
-        this.prototypesDirty = true;
+        this.markPrototypesDirty();
         return;
       } catch (err) {
         if (this.logger) {
@@ -487,7 +500,7 @@ class FaceStore {
       }
     }
     this.initialized = true;
-    this.prototypesDirty = true;
+    this.markPrototypesDirty();
   }
 
   scheduleJsonFlush() {
@@ -505,7 +518,7 @@ class FaceStore {
 
   flushJsonSync() {
     if (this.mode !== 'json' || !this.jsonDirty) return;
-    this.jsonDirty = false;
+    let tmp = null;
     try {
       fs.mkdirSync(this.dataDir, { recursive: true });
       const serializableFaces = {};
@@ -531,10 +544,19 @@ class FaceStore {
         scanned: this.jsonState.scanned,
         faces: serializableFaces,
       });
-      const tmp = `${this.jsonPath}.tmp.${process.pid}.${Date.now()}`;
+      tmp = `${this.jsonPath}.tmp.${process.pid}.${Date.now()}`;
       fs.writeFileSync(tmp, payload, 'utf8');
       fs.renameSync(tmp, this.jsonPath);
+      tmp = null;
+      this.jsonDirty = false;
     } catch (err) {
+      if (tmp) {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
       if (this.logger) {
         this.logger.warn(`Failed to persist faces.json: ${err.message}`);
       }
@@ -625,6 +647,93 @@ class FaceStore {
     return list.map((f) => ({ ...f }));
   }
 
+  hasPendingFacesForPhoto(relativePath) {
+    this.init();
+    if (!relativePath) return false;
+    if (this.mode === 'sqlite') {
+      return Boolean(this.stmts.hasPendingByPath.get(relativePath));
+    }
+    const list = Object.prototype.hasOwnProperty.call(this.jsonState.faces, relativePath)
+      ? this.jsonState.faces[relativePath]
+      : null;
+    if (!Array.isArray(list) || list.length === 0) return false;
+    return list.some((f) => f && f.status === 'pending');
+  }
+
+  /**
+   * Fast dismiss-only update that marks the given face IDs (and any overlapping
+   * pending duplicate detections on the same photo) as dismissed without
+   * rewriting confirmed rows or invalidating person prototypes/match caches.
+   */
+  dismissFacesById(relativePath, dismissedFaceIds = []) {
+    this.init();
+    if (!relativePath || !Array.isArray(dismissedFaceIds) || dismissedFaceIds.length === 0) {
+      return { dismissedCount: 0, updatedCount: 0 };
+    }
+    const existing = this.getFacesForPhoto(relativePath);
+    if (existing.length === 0) {
+      return { dismissedCount: 0, updatedCount: 0 };
+    }
+    const dismissSet = new Set(dismissedFaceIds.map((id) => String(id)));
+    const newlyDismissedBoxes = [];
+    for (const e of existing) {
+      if (e.status === 'pending' && dismissSet.has(e.id)) {
+        newlyDismissedBoxes.push(e);
+      }
+    }
+
+    const toDismiss = [];
+    let dismissedCount = 0;
+    for (const e of existing) {
+      if (e.status !== 'pending') continue;
+      if (dismissSet.has(e.id)) {
+        dismissedCount += 1;
+        toDismiss.push(e);
+      } else if (
+        newlyDismissedBoxes.length > 0 &&
+        newlyDismissedBoxes.some((d) => isOverlappingFaceBox(e, d))
+      ) {
+        toDismiss.push(e);
+      }
+    }
+
+    if (toDismiss.length === 0) {
+      return { dismissedCount: 0, updatedCount: 0 };
+    }
+
+    const now = Date.now();
+    if (this.mode === 'sqlite') {
+      const tx = this.db.transaction((rel, items) => {
+        for (const item of items) {
+          this.stmts.updateFaceStatus.run({
+            id: item.id,
+            relativePath: rel,
+            status: 'dismissed',
+            personName: null,
+            updatedAt: now,
+          });
+        }
+      });
+      tx(relativePath, toDismiss);
+    } else {
+      const list = this.jsonState.faces[relativePath];
+      if (Array.isArray(list)) {
+        const targetIds = new Set(toDismiss.map((item) => item.id));
+        for (const f of list) {
+          if (targetIds.has(f.id)) {
+            f.status = 'dismissed';
+            f.personName = null;
+            f.updatedAt = now;
+          }
+        }
+        this.scheduleJsonFlush();
+      }
+    }
+
+    this.bumpRevision();
+    return { dismissedCount, updatedCount: toDismiss.length };
+  }
+
   saveFacesForPhoto(relativePath, entries) {
     this.init();
     const now = Date.now();
@@ -676,7 +785,7 @@ class FaceStore {
       this.jsonState.faces[relativePath] = cleanEntries;
       this.scheduleJsonFlush();
     }
-    this.prototypesDirty = true;
+    this.markPrototypesDirty();
     this.bumpRevision();
     return cleanEntries;
   }
@@ -732,9 +841,30 @@ class FaceStore {
           id: claimId(prevPending ? prevPending.id : entry.id),
         });
       } else {
+        // Preserve stable ID and previously learned embedding on confirmed faces
+        // if a rescan could not re-align this box (embedding: null).
+        const prevConfirmed =
+          existing.find(
+            (c) =>
+              c.status === 'confirmed' &&
+              !usedIds.has(c.id) &&
+              ((entry.id && c.id === entry.id) ||
+                (faceBoxIoU(c, entry) >= 0.45 &&
+                  (!entry.personName ||
+                    !c.personName ||
+                    c.personName.toLowerCase() === String(entry.personName).trim().toLowerCase())))
+          ) ||
+          existing.find(
+            (c) =>
+              c.status === 'confirmed' &&
+              !usedIds.has(c.id) &&
+              faceBoxIoU(c, entry) >= 0.65
+          );
         merged.push({
           ...entry,
-          id: claimId(entry.id),
+          id: claimId(entry.id || (prevConfirmed ? prevConfirmed.id : null)),
+          embedding:
+            entry.embedding || (prevConfirmed ? prevConfirmed.embedding : null),
         });
       }
     }
@@ -868,6 +998,75 @@ class FaceStore {
       // Previously confirmed entries that were removed by the user are dropped
     }
 
+    // Check whether confirmed faces actually changed; dismiss-only edits do not
+    // alter person prototypes and should keep match caches warm.
+    const prevConfirmed = existing.filter((e) => e.status === 'confirmed');
+    const nextConfirmed = next.filter((e) => e.status === 'confirmed');
+    let confirmedChanged = prevConfirmed.length !== nextConfirmed.length;
+    if (!confirmedChanged && prevConfirmed.length > 0) {
+      const prevById = new Map(prevConfirmed.map((e) => [e.id, e]));
+      for (const c of nextConfirmed) {
+        const p = prevById.get(c.id);
+        if (
+          !p ||
+          p.personName !== c.personName ||
+          Boolean(p.embedding) !== Boolean(c.embedding) ||
+          Math.abs(p.x - c.x) > 1e-4 ||
+          Math.abs(p.y - c.y) > 1e-4 ||
+          Math.abs(p.w - c.w) > 1e-4 ||
+          Math.abs(p.h - c.h) > 1e-4
+        ) {
+          confirmedChanged = true;
+          break;
+        }
+      }
+    }
+
+    if (!confirmedChanged) {
+      // Only pending/dismissed entries changed; update statuses cleanly without
+      // bumping prototypesVersion.
+      const prevPending = existing.filter((e) => e.status === 'pending');
+      const nextIds = new Set(next.map((e) => e.id));
+      const changedStatuses = [];
+      const prevById = new Map(existing.map((e) => [e.id, e]));
+      for (const item of next) {
+        const p = prevById.get(item.id);
+        if (p && p.status !== item.status) {
+          changedStatuses.push(item);
+        }
+      }
+      const deletedIds = prevPending
+        .filter((p) => !nextIds.has(p.id))
+        .map((p) => p.id);
+
+      if (changedStatuses.length === 0 && deletedIds.length === 0) {
+        return { entries: next, missingEmbeddingBoxes, dismissedCount };
+      }
+
+      if (this.mode === 'sqlite') {
+        const tx = this.db.transaction((rel) => {
+          for (const item of changedStatuses) {
+            this.stmts.updateFaceStatus.run({
+              id: item.id,
+              relativePath: rel,
+              status: item.status,
+              personName: item.personName,
+              updatedAt: item.updatedAt,
+            });
+          }
+          for (const delId of deletedIds) {
+            this.stmts.deleteFaceByPathAndId.run(delId, rel);
+          }
+        });
+        tx(relativePath);
+      } else {
+        this.jsonState.faces[relativePath] = next;
+        this.scheduleJsonFlush();
+      }
+      this.bumpRevision();
+      return { entries: next, missingEmbeddingBoxes, dismissedCount };
+    }
+
     this.saveFacesForPhoto(relativePath, next);
     return { entries: next, missingEmbeddingBoxes, dismissedCount };
   }
@@ -875,35 +1074,58 @@ class FaceStore {
   updateFaceEmbeddings(relativePath, idToEmbedding) {
     this.init();
     if (!Array.isArray(idToEmbedding) || idToEmbedding.length === 0) return;
+
+    const currentById = new Map();
+    for (const face of this.getFacesForPhoto(relativePath)) {
+      currentById.set(face.id, face);
+    }
+
+    const validUpdates = [];
+    for (const item of idToEmbedding) {
+      if (!item || !item.id) continue;
+      const norm = normalizeEmbedding(item.embedding);
+      if (!norm) continue;
+      const current = currentById.get(item.id);
+      if (!current) continue;
+      // Guard against async race: skip if the user moved/resized this face box
+      if (
+        Number.isFinite(item.x) &&
+        Number.isFinite(item.y) &&
+        Number.isFinite(item.w) &&
+        Number.isFinite(item.h) &&
+        faceBoxIoU(current, item) < 0.85
+      ) {
+        continue;
+      }
+      validUpdates.push({ id: item.id, embedding: norm });
+    }
+    if (validUpdates.length === 0) return;
+
     const now = Date.now();
     if (this.mode === 'sqlite') {
       const tx = this.db.transaction((rel, items) => {
         for (const item of items) {
-          const norm = normalizeEmbedding(item.embedding);
-          if (!norm) continue;
           this.stmts.updateFaceEmbedding.run({
             id: item.id,
             relativePath: rel,
-            embedding: embeddingToBuffer(norm),
+            embedding: embeddingToBuffer(item.embedding),
             updatedAt: now,
           });
         }
       });
-      tx(relativePath, idToEmbedding);
+      tx(relativePath, validUpdates);
     } else {
       const list = this.jsonState.faces[relativePath] || [];
-      for (const item of idToEmbedding) {
-        const norm = normalizeEmbedding(item.embedding);
-        if (!norm) continue;
+      for (const item of validUpdates) {
         const found = list.find((f) => f.id === item.id);
         if (found) {
-          found.embedding = norm;
+          found.embedding = item.embedding;
           found.updatedAt = now;
         }
       }
       this.scheduleJsonFlush();
     }
-    this.prototypesDirty = true;
+    this.markPrototypesDirty();
     this.bumpRevision();
   }
 
@@ -1323,7 +1545,7 @@ class FaceStore {
     }
 
     if (restoredCount > 0) {
-      this.prototypesDirty = true;
+      this.markPrototypesDirty();
       this.bumpRevision();
     }
     return restoredCount;
@@ -1420,7 +1642,7 @@ class FaceStore {
         try {
           this.db.pragma('optimize');
           if (removedFaces >= 200 || removedPaths >= 200) {
-            this.db.exec('VACUUM');
+            this.db.pragma('wal_checkpoint(PASSIVE)');
           }
         } catch {
           // Ignore if DB is momentarily busy under WAL
@@ -1451,7 +1673,7 @@ class FaceStore {
     }
 
     if (removedPaths > 0) {
-      this.prototypesDirty = true;
+      this.markPrototypesDirty();
       this.bumpRevision();
     }
     return { removedPaths, removedFaces };
@@ -1629,11 +1851,20 @@ function clusterUnknownFaces(items, similarityThreshold = 0.54) {
     return (b.items[0].updatedAt || 0) - (a.items[0].updatedAt || 0);
   });
 
-  return clusters.map((c, idx) => ({
-    clusterId: `unk_${idx + 1}`,
-    count: c.items.length,
-    items: c.items,
-  }));
+  return clusters.map((c, idx) => {
+    let anchorId = '';
+    for (const item of c.items) {
+      const id = item && item.id ? String(item.id) : '';
+      if (id && (!anchorId || id < anchorId)) {
+        anchorId = id;
+      }
+    }
+    return {
+      clusterId: anchorId ? `unk_${anchorId}` : `unk_${idx + 1}`,
+      count: c.items.length,
+      items: c.items,
+    };
+  });
 }
 
 module.exports = {

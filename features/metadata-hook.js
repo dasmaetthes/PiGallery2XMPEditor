@@ -4,7 +4,7 @@ const path = require('path');
 const { readPhotoXmp } = require('./xmp-sidecar');
 const { toFlatKeywords } = require('./xmp-parser');
 const {
-  clearTaxonomyCache,
+  scheduleTaxonomyCacheInvalidation,
   normalizedFacesToPiGalleryFaces,
   rememberHierarchicalTags,
 } = require('./db-sync');
@@ -24,12 +24,18 @@ async function reconcileLoadedMetadata(extension, input, output, isVideo) {
     const nativeEmbeddedRating =
       typeof output.rating === 'number' ? output.rating : undefined;
 
+    const displayDims =
+      output.size && output.size.width > 0 && output.size.height > 0
+        ? { w: output.size.width, h: output.size.height, unit: 'pixel' }
+        : null;
+
     const resolved = await readPhotoXmp(
       imageFolder,
       relPath,
       extension.config.getConfig(),
       nativeEmbeddedKeywords,
-      nativeEmbeddedRating
+      nativeEmbeddedRating,
+      displayDims
     );
 
     rememberHierarchicalTags(resolved.activeTags, '|');
@@ -94,7 +100,7 @@ const registerMetadataHook = (extension) => {
     extension.events.gallery.IndexingManager.directoryIndexed
   ) {
     extension.events.gallery.IndexingManager.directoryIndexed.after(() => {
-      clearTaxonomyCache();
+      scheduleTaxonomyCacheInvalidation();
     });
   }
 };

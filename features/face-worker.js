@@ -651,16 +651,61 @@ if (require.main === module) {
       graphOptimizationLevel: 'all',
     };
 
-    yunetSession = await ort.InferenceSession.create(msg.yunetPath, sessionOpts);
-    yunetInputDims = resolveYuNetInputDims(
-      yunetSession,
-      YUNET_MAX_SIDE,
-      YUNET_MAX_SIDE
-    );
-    sfaceSession = await ort.InferenceSession.create(msg.sfacePath, sessionOpts);
+    const nextYunet = await ort.InferenceSession.create(msg.yunetPath, sessionOpts);
+    try {
+      const nextDims = resolveYuNetInputDims(
+        nextYunet,
+        YUNET_MAX_SIDE,
+        YUNET_MAX_SIDE
+      );
+      const nextSface = await ort.InferenceSession.create(msg.sfacePath, sessionOpts);
+      yunetSession = nextYunet;
+      yunetInputDims = nextDims;
+      sfaceSession = nextSface;
+    } catch (err) {
+      if (nextYunet && typeof nextYunet.release === 'function') {
+        try {
+          await nextYunet.release();
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      throw err;
+    }
   }
 
   const MAX_INPUT_PIXELS = 268402689; // ~268 MP ceiling: allows high-res panoramas while blocking decompression bombs
+
+  function ensureRgb3Channels(data, info) {
+    const channels = Number(info && info.channels) || 3;
+    const width = info && info.width;
+    const height = info && info.height;
+    if (channels === 3) return data;
+    const pixelCount = width * height;
+    if (channels === 1) {
+      const out = Buffer.allocUnsafe(pixelCount * 3);
+      for (let i = 0; i < pixelCount; i++) {
+        const g = data[i];
+        const j = i * 3;
+        out[j] = g;
+        out[j + 1] = g;
+        out[j + 2] = g;
+      }
+      return out;
+    }
+    if (channels === 4) {
+      const out = Buffer.allocUnsafe(pixelCount * 3);
+      for (let i = 0; i < pixelCount; i++) {
+        const s = i * 4;
+        const d = i * 3;
+        out[d] = data[s];
+        out[d + 1] = data[s + 1];
+        out[d + 2] = data[s + 2];
+      }
+      return out;
+    }
+    throw new Error(`Unsupported decoded image channel count: ${channels}`);
+  }
 
   async function decodeImageRgb(imagePath, maxSide = YUNET_MAX_SIDE) {
     const targetSide = clamp(
@@ -689,7 +734,7 @@ if (require.main === module) {
     }
 
     return {
-      rgb: data,
+      rgb: ensureRgb3Channels(data, info),
       width: info.width,
       height: info.height,
     };
@@ -767,9 +812,25 @@ if (require.main === module) {
     }));
 
     // 2. Run overlapping tiles at full decoded resolution if meaningfully larger than fixed dims
+    const computeTileOrigins = (total, tileSize, minOverlap = 128) => {
+      if (total <= tileSize) return [0];
+      const maxSpan = total - tileSize;
+      const effectiveOverlap = Math.min(minOverlap, Math.floor(tileSize / 3));
+      const stride = Math.max(1, tileSize - effectiveOverlap);
+      const count = Math.max(2, Math.ceil((total - effectiveOverlap) / stride));
+      const origins = [];
+      for (let i = 0; i < count; i++) {
+        const origin = i === count - 1 ? maxSpan : Math.round((i * maxSpan) / (count - 1));
+        if (origins.length === 0 || origins[origins.length - 1] !== origin) {
+          origins.push(origin);
+        }
+      }
+      return origins;
+    };
+
     if (width > fixedW + 64 || height > fixedH + 64) {
-      const xs = width > fixedW ? [0, width - fixedW] : [0];
-      const ys = height > fixedH ? [0, height - fixedH] : [0];
+      const xs = computeTileOrigins(width, fixedW);
+      const ys = computeTileOrigins(height, fixedH);
       for (const oy of ys) {
         const th = Math.min(fixedH, height - oy);
         for (const ox of xs) {
@@ -824,6 +885,7 @@ if (require.main === module) {
     // Also compute embeddings for any existing labeled XMP/DB boxes that YuNet missed
     const extraBoxes = Array.isArray(msg.extraBoxes) ? msg.extraBoxes : [];
     const extraEmbeddings = [];
+    const rotCache = { metaLoaded: false, meta: null, rotLoaded: false, rotRgb: null, rw: 0, rh: 0 };
     for (const box of extraBoxes) {
       const matched = faces.find((f) => boxIoU(f, box) >= 0.35);
       if (matched) {
@@ -839,7 +901,8 @@ if (require.main === module) {
           rgb,
           width,
           height,
-          box
+          box,
+          rotCache
         );
         if (alignedTensor) {
           const embedding = await runSFace(alignedTensor);
@@ -870,7 +933,7 @@ if (require.main === module) {
     };
   }
 
-  async function tryLocalCropAlignment(imagePath, rgb, width, height, box) {
+  async function tryLocalCropAlignment(imagePath, rgb, width, height, box, rotCache = null) {
     try {
       const boxW = Math.max(0.01, Number(box.w) || 0.1);
       const boxH = Math.max(0.01, Number(box.h) || 0.1);
@@ -899,32 +962,88 @@ if (require.main === module) {
       let cropH = 0;
       const decodedSmall = boxW * width < 56 || boxH * height < 56;
       if (decodedSmall && imagePath) {
-        const meta = await sharp(imagePath, {
-          failOn: 'none',
-          limitInputPixels: MAX_INPUT_PIXELS,
-        }).metadata();
-        const rotated = meta && (meta.orientation === 5 || meta.orientation === 6 || meta.orientation === 7 || meta.orientation === 8);
-        const origW = rotated ? meta.height : meta.width;
-        const origH = rotated ? meta.width : meta.height;
-        if (origW >= 4 && origH >= 4 && (origW > width + 32 || origH > height + 32)) {
-          const left = clamp(Math.floor(nx1 * origW), 0, origW - 2);
-          const top = clamp(Math.floor(ny1 * origH), 0, origH - 2);
-          const extractW = clamp(Math.round(nw * origW), 2, origW - left);
-          const extractH = clamp(Math.round(nh * origH), 2, origH - top);
-          const res = await sharp(imagePath, {
+        let meta;
+        if (rotCache && rotCache.metaLoaded) {
+          meta = rotCache.meta;
+        } else {
+          meta = await sharp(imagePath, {
             failOn: 'none',
             limitInputPixels: MAX_INPUT_PIXELS,
-          })
-            .rotate()
-            .extract({ left, top, width: extractW, height: extractH })
-            .resize({ width: 320, height: 320, fit: 'inside', withoutEnlargement: false })
-            .removeAlpha()
-            .toColorspace('srgb')
-            .raw()
-            .toBuffer({ resolveWithObject: true });
-          cropRgb = res.data;
-          cropW = res.info.width;
-          cropH = res.info.height;
+          }).metadata();
+          if (rotCache) {
+            rotCache.metaLoaded = true;
+            rotCache.meta = meta;
+          }
+        }
+        const orientation = Number(meta && meta.orientation) || 1;
+        const swapped = orientation >= 5 && orientation <= 8;
+        const origW = swapped ? meta.height : meta.width;
+        const origH = swapped ? meta.width : meta.height;
+        if (origW >= 4 && origH >= 4 && (origW > width + 32 || origH > height + 32)) {
+          if (orientation > 1) {
+            // Apply EXIF rotation once per image and cache across extraBoxes
+            let rotRgb;
+            let rw;
+            let rh;
+            if (rotCache && rotCache.rotLoaded) {
+              rotRgb = rotCache.rotRgb;
+              rw = rotCache.rw;
+              rh = rotCache.rh;
+            } else {
+              const maxDim = Math.min(2400, Math.max(origW, origH));
+              const rotRes = await sharp(imagePath, {
+                failOn: 'none',
+                limitInputPixels: MAX_INPUT_PIXELS,
+              })
+                .rotate()
+                .resize({ width: maxDim, height: maxDim, fit: 'inside', withoutEnlargement: true })
+                .removeAlpha()
+                .toColorspace('srgb')
+                .raw()
+                .toBuffer({ resolveWithObject: true });
+              rotRgb = ensureRgb3Channels(rotRes.data, rotRes.info);
+              rw = rotRes.info.width;
+              rh = rotRes.info.height;
+              if (rotCache) {
+                rotCache.rotLoaded = true;
+                rotCache.rotRgb = rotRgb;
+                rotCache.rw = rw;
+                rotCache.rh = rh;
+              }
+            }
+            if (rotRgb && rw >= 4 && rh >= 4) {
+              const left = clamp(Math.floor(nx1 * rw), 0, rw - 2);
+              const top = clamp(Math.floor(ny1 * rh), 0, rh - 2);
+              const extractW = clamp(Math.round(nw * rw), 2, rw - left);
+              const extractH = clamp(Math.round(nh * rh), 2, rh - top);
+              const res = await sharp(rotRgb, { raw: { width: rw, height: rh, channels: 3 } })
+                .extract({ left, top, width: extractW, height: extractH })
+                .resize({ width: 320, height: 320, fit: 'inside', withoutEnlargement: false })
+                .raw()
+                .toBuffer({ resolveWithObject: true });
+              cropRgb = ensureRgb3Channels(res.data, res.info);
+              cropW = res.info.width;
+              cropH = res.info.height;
+            }
+          } else {
+            const left = clamp(Math.floor(nx1 * origW), 0, origW - 2);
+            const top = clamp(Math.floor(ny1 * origH), 0, origH - 2);
+            const extractW = clamp(Math.round(nw * origW), 2, origW - left);
+            const extractH = clamp(Math.round(nh * origH), 2, origH - top);
+            const res = await sharp(imagePath, {
+              failOn: 'none',
+              limitInputPixels: MAX_INPUT_PIXELS,
+            })
+              .extract({ left, top, width: extractW, height: extractH })
+              .resize({ width: 320, height: 320, fit: 'inside', withoutEnlargement: false })
+              .removeAlpha()
+              .toColorspace('srgb')
+              .raw()
+              .toBuffer({ resolveWithObject: true });
+            cropRgb = ensureRgb3Channels(res.data, res.info);
+            cropW = res.info.width;
+            cropH = res.info.height;
+          }
         }
       }
 
@@ -938,7 +1057,7 @@ if (require.main === module) {
           .resize({ width: 320, height: 320, fit: 'inside', withoutEnlargement: false })
           .raw()
           .toBuffer({ resolveWithObject: true });
-        cropRgb = res.data;
+        cropRgb = ensureRgb3Channels(res.data, res.info);
         cropW = res.info.width;
         cropH = res.info.height;
       }
@@ -981,6 +1100,7 @@ if (require.main === module) {
     }
 
     const results = [];
+    const rotCache = { metaLoaded: false, meta: null, rotLoaded: false, rotRgb: null, rw: 0, rh: 0 };
     for (const box of boxes) {
       let bestDet = null;
       let bestIoU = 0.3;
@@ -996,7 +1116,7 @@ if (require.main === module) {
           ? warpFaceToSFaceTensor(rgb, width, height, bestDet.landmarks)
           : null;
       if (!sfaceInput) {
-        sfaceInput = await tryLocalCropAlignment(msg.imagePath, rgb, width, height, box);
+        sfaceInput = await tryLocalCropAlignment(msg.imagePath, rgb, width, height, box, rotCache);
       }
       if (!sfaceInput) {
         results.push({ id: box.id, embedding: null, aligned: false });

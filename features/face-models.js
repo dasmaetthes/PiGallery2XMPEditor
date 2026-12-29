@@ -96,6 +96,26 @@ function downloadWithRedirects(url, destPath, spec, signal, redirectDepth = 0) {
       return;
     }
 
+    let settled = false;
+    let activeRes = null;
+    let activeOut = null;
+
+    const cleanupAbort = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupAbort();
+      req.destroy();
+      if (activeRes) activeRes.destroy();
+      if (activeOut) activeOut.destroy();
+      reject(err);
+    };
+
+    const onAbort = () => fail(new Error('Model download aborted'));
+
     const req = https.get(
       url,
       {
@@ -105,6 +125,11 @@ function downloadWithRedirects(url, destPath, spec, signal, redirectDepth = 0) {
         timeout: 45000,
       },
       (res) => {
+        if (settled) {
+          res.resume();
+          return;
+        }
+        activeRes = res;
         const status = res.statusCode || 0;
         if (
           (status === 301 ||
@@ -115,6 +140,8 @@ function downloadWithRedirects(url, destPath, spec, signal, redirectDepth = 0) {
           res.headers.location
         ) {
           res.resume();
+          cleanupAbort();
+          settled = true;
           let nextUrl;
           try {
             nextUrl = new URL(res.headers.location, url).toString();
@@ -138,7 +165,7 @@ function downloadWithRedirects(url, destPath, spec, signal, redirectDepth = 0) {
 
         if (status !== 200) {
           res.resume();
-          reject(
+          fail(
             new Error(
               `HTTP ${status} while downloading ${spec.filename}`
             )
@@ -148,23 +175,11 @@ function downloadWithRedirects(url, destPath, spec, signal, redirectDepth = 0) {
 
         const hash = crypto.createHash('sha256');
         const out = fs.createWriteStream(destPath, { mode: 0o644 });
+        activeOut = out;
         let bytes = 0;
-        let settled = false;
-
-        const fail = (err) => {
-          if (settled) return;
-          settled = true;
-          if (signal) signal.removeEventListener('abort', onAbort);
-          req.destroy();
-          res.destroy();
-          out.destroy();
-          reject(err);
-        };
-
-        const onAbort = () => fail(new Error('Model download aborted'));
-        if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
         res.on('data', (chunk) => {
+          if (settled) return;
           bytes += chunk.length;
           if (bytes > spec.maxBytes) {
             fail(
@@ -182,7 +197,7 @@ function downloadWithRedirects(url, destPath, spec, signal, redirectDepth = 0) {
         out.on('finish', () => {
           if (settled) return;
           settled = true;
-          if (signal) signal.removeEventListener('abort', onAbort);
+          cleanupAbort();
           const digest = hash.digest('hex');
           if (digest !== spec.sha256) {
             reject(
@@ -199,10 +214,12 @@ function downloadWithRedirects(url, destPath, spec, signal, redirectDepth = 0) {
       }
     );
 
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
     req.on('timeout', () => {
-      req.destroy(new Error(`Timeout while downloading ${spec.filename}`));
+      fail(new Error(`Timeout while downloading ${spec.filename}`));
     });
-    req.on('error', reject);
+    req.on('error', fail);
   });
 }
 

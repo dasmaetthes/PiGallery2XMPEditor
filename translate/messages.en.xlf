@@ -158,8 +158,8 @@
         <target>Drag box to move or handles to resize</target>
       </trans-unit>
       <trans-unit id="editor.confirmSuggestionBtn" datatype="html">
-        <source>✓ Confirm: {name}</source>
-        <target>✓ Confirm: {name}</target>
+        <source>Confirm: {name}</source>
+        <target>Confirm: {name}</target>
       </trans-unit>
       <trans-unit id="editor.personPlaceholder" datatype="html">
         <source>Type or pick a person…</source>
@@ -456,12 +456,16 @@
         <target>Assign selected ({count})</target>
       </trans-unit>
       <trans-unit id="faceReview.confirmOne" datatype="html">
-        <source>✓ Confirm</source>
-        <target>✓ Confirm</target>
+        <source>Confirm</source>
+        <target>Confirm</target>
       </trans-unit>
       <trans-unit id="faceReview.otherPerson" datatype="html">
         <source>Other person</source>
         <target>Other person</target>
+      </trans-unit>
+      <trans-unit id="faceReview.setPerson" datatype="html">
+        <source>Set person</source>
+        <target>Set person</target>
       </trans-unit>
       <trans-unit id="faceReview.dismissOne" datatype="html">
         <source>Dismiss</source>

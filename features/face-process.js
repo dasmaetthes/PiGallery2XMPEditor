@@ -195,6 +195,27 @@ class FaceWorkerProcess {
       });
     }
 
+    const rejectAllPending = (err) => {
+      if (this.pending.size === 0) return;
+      for (const entry of this.pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(err);
+      }
+      this.pending.clear();
+    };
+
+    child.on('error', (spawnErr) => {
+      if (this.child !== child) return;
+      this.child = null;
+      this.childReady = false;
+      this.clearIdleTimer();
+      const reason = (spawnErr && spawnErr.message) || String(spawnErr);
+      if (this.logger) {
+        this.logger.warn(`Face worker process error: ${reason}`);
+      }
+      rejectAllPending(new Error(`Face worker process error (${reason})`));
+    });
+
     child.on('message', (msg) => {
       if (!msg || typeof msg !== 'object') return;
       const entry = this.pending.get(msg.id);
@@ -216,14 +237,7 @@ class FaceWorkerProcess {
       const reason = `exit code=${code} signal=${signal}${
         lastStderr ? `: ${lastStderr}` : ''
       }`;
-      if (this.pending.size > 0) {
-        const err = new Error(`Face worker exited unexpectedly (${reason})`);
-        for (const entry of this.pending.values()) {
-          clearTimeout(entry.timer);
-          entry.reject(err);
-        }
-        this.pending.clear();
-      }
+      rejectAllPending(new Error(`Face worker exited unexpectedly (${reason})`));
     });
 
     try {
@@ -243,6 +257,9 @@ class FaceWorkerProcess {
     } catch (err) {
       this.killChild('init failed');
       this.crashCount++;
+      if (err && typeof err === 'object') {
+        err._crashCounted = true;
+      }
       const msg = (err && err.message) || String(err);
       if (isFatalWorkerErrorMessage(msg)) {
         this.fatalError = msg;
@@ -269,7 +286,10 @@ class FaceWorkerProcess {
         if (
           !this.stopped &&
           !this.fatalError &&
-          (msg.includes('exited unexpectedly') || msg.includes('timed out'))
+          !(err && err._crashCounted) &&
+          (msg.includes('exited unexpectedly') ||
+            msg.includes('timed out') ||
+            msg.includes('process error'))
         ) {
           this.crashCount += 1;
           if (this.crashCount >= MAX_CONSECUTIVE_CRASHES) {

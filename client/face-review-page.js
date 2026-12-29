@@ -71,8 +71,9 @@ const DEFAULT_MESSAGES = {
     'faceReview.rejectSelectedPerson': 'Reject selected ({count})',
     'faceReview.otherPersonPlaceholder': 'Or assign selected to another person…',
     'faceReview.assignSelectedOther': 'Assign selected ({count})',
-    'faceReview.confirmOne': '✓ Confirm',
+    'faceReview.confirmOne': 'Confirm',
     'faceReview.otherPerson': 'Other person',
+    'faceReview.setPerson': 'Set person',
     'faceReview.dismissOne': 'Dismiss',
     'faceReview.assignBtn': 'Assign',
     'faceReview.personPlaceholder': 'Type or pick a person…',
@@ -228,8 +229,8 @@ function isOverlappingFaceBox(a, b) {
 function applyFaceCropLayout(img, viewport, box) {
     const natW = img.naturalWidth;
     const natH = img.naturalHeight;
-    const viewW = viewport.clientWidth || 160;
-    const viewH = viewport.clientHeight || 160;
+    const viewW = viewport.clientWidth;
+    const viewH = viewport.clientHeight;
     if (!natW || !natH || !viewW || !viewH)
         return;
 
@@ -356,15 +357,64 @@ const STYLES = `
 
 .header-actions {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  flex-wrap: nowrap;
+  align-items: stretch;
   gap: 0.5rem;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.header-actions > .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  line-height: 1.25;
+}
+
+.header-actions > .split-dropdown {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.header-actions > .split-dropdown .split-main {
+  display: block;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: center;
+  line-height: 1.25;
+}
+
+.header-actions > .split-dropdown .split-toggle {
+  flex: 0 0 auto;
 }
 
 @media (max-width: 600px) {
   .header {
     flex-direction: column;
-    align-items: flex-start;
+    align-items: stretch;
+  }
+
+  .header-actions {
+    width: 100%;
+    gap: 0.35rem;
+  }
+
+  .header-actions .btn {
+    padding: 0.38rem 0.55rem;
+    font-size: 0.78rem;
+  }
+
+  .header-actions > .split-dropdown {
+    flex: 1 1 auto;
+  }
+
+  .header-actions > .split-dropdown .split-main {
+    flex: 1 1 auto;
+  }
+
+  .header-actions > .split-dropdown .split-toggle {
+    padding: 0.38rem 0.48rem;
   }
 }
 
@@ -739,7 +789,8 @@ const STYLES = `
   font-size: 0.82rem;
 }
 
-.cluster-assign-bar .btn.is-active {
+.cluster-assign-bar .btn.is-active,
+.card-actions .btn.is-active {
   border-color: var(--pg-primary);
   background: var(--pg-pill-bg);
   color: var(--pg-pill-fg);
@@ -1373,6 +1424,11 @@ export default class FaceReviewPage {
     onDismissedKeyDown = null;
     unknownLimit = 500;
     personSearch = '';
+    loadRequestSeq = 0;
+    lastUserNavSeq = 0;
+    cropResizeObserver = null;
+    cropLayoutCallbacks = new WeakMap();
+    activeBlurTimers = new Set();
 
     tr(key, vars) {
         const tmpl = this.messages[key] ?? DEFAULT_MESSAGES[key] ?? key;
@@ -1650,13 +1706,63 @@ export default class FaceReviewPage {
             writeCachedCatalog(this.locale, this.messages);
             if (changed) {
                 this.renderHeaderLabels();
-                if (this.view.mode === 'overview') {
+                const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+                const userTyping = Boolean(
+                    activeEl &&
+                        this.env?.root?.contains(activeEl) &&
+                        (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')
+                );
+                if (
+                    !this.busy &&
+                    !userTyping &&
+                    this.reassignOpenIds.size === 0 &&
+                    this.pendingRestoreMode === null
+                ) {
                     this.render();
                 }
             }
         }
         catch {
             // Keep default/cached messages on transient network errors
+        }
+    }
+
+    demoteSingletonClusters() {
+        if (!this.data || !Array.isArray(this.data.unknownClusters))
+            return;
+        const nextClusters = [];
+        const demoted = [];
+        for (const cluster of this.data.unknownClusters) {
+            const items = Array.isArray(cluster.items) ? cluster.items : [];
+            if (items.length >= 2) {
+                nextClusters.push(cluster);
+            }
+            else if (items.length === 1) {
+                demoted.push(items[0]);
+            }
+        }
+        if (demoted.length > 0) {
+            this.data.unknownClusters = nextClusters;
+            this.data.unknownSingles = [
+                ...(this.data.unknownSingles || []),
+                ...demoted,
+            ];
+        }
+    }
+
+    returnToOverview(options = {}) {
+        const forceRefresh = Boolean(options && options.forceRefresh);
+        this.lastUserNavSeq += 1;
+        this.lastSelectedId = null;
+        this.selectedIds.clear();
+        this.reassignOpenIds.clear();
+        this.view = { mode: 'overview' };
+        this.demoteSingletonClusters();
+        this.renderHeaderLabels();
+        this.render();
+        this.scrollToTop();
+        if ((forceRefresh || this.needsOverviewRefresh) && !this.busy && !this.destroyed) {
+            void this.loadReviewData({ fresh: true, background: true });
         }
     }
 
@@ -1685,19 +1791,13 @@ export default class FaceReviewPage {
             this.q('#back-btn').addEventListener('click', () => {
                 if (this.busy)
                     return;
-                this.lastSelectedId = null;
-                this.selectedIds.clear();
-                this.reassignOpenIds.clear();
-                this.view = { mode: 'overview' };
-                this.renderHeaderLabels();
-                this.render();
-                this.scrollToTop();
+                this.returnToOverview();
             });
             this.q('#refresh-btn').addEventListener('click', () => {
                 if (this.busy)
                     return;
                 this.setDismissedMenuOpen(false);
-                void this.loadReviewData({ preserveSelection: true });
+                void this.loadReviewData({ preserveSelection: true, fresh: true });
             });
             const recheckBtn = this.q('#recheck-dismissed-btn');
             if (recheckBtn) {
@@ -1832,6 +1932,10 @@ export default class FaceReviewPage {
         else {
             this.selectedIds.clear();
             this.view = { mode: 'overview' };
+            this.demoteSingletonClusters();
+            if (this.needsOverviewRefresh && !this.busy) {
+                void this.loadReviewData({ fresh: true });
+            }
         }
         this.renderHeaderLabels();
         this.render();
@@ -1841,6 +1945,12 @@ export default class FaceReviewPage {
         this.destroyed = true;
         this.closeRestoreConfirm();
         this.activeViewApi = null;
+        for (const tid of this.activeBlurTimers) {
+            clearTimeout(tid);
+        }
+        this.activeBlurTimers.clear();
+        this.cropResizeObserver?.disconnect();
+        this.cropResizeObserver = null;
         this.themeObserver?.disconnect();
         this.themeObserver = null;
         this.unbindNavbarOffsetTracking();
@@ -2014,6 +2124,22 @@ export default class FaceReviewPage {
         const preserveSelection = Boolean(options.preserveSelection);
         const hadPrevSelection = preserveSelection && this.data !== null;
         const prevSelectedIds = hadPrevSelection ? new Set(this.selectedIds) : null;
+        const requestedLimit =
+            typeof options.unknownLimit === 'number' && options.unknownLimit > 0
+                ? options.unknownLimit
+                : this.unknownLimit;
+        let prevClusterItemIds = null;
+        if (this.view.mode === 'cluster' && this.data) {
+            const prevCluster = (this.data.unknownClusters || []).find(
+                (c) => c.clusterId === this.view.clusterId
+            );
+            if (prevCluster && Array.isArray(prevCluster.items)) {
+                prevClusterItemIds = new Set(prevCluster.items.map((i) => i.id));
+            }
+        }
+        const reqSeq = ++this.loadRequestSeq;
+        const startNavSeq = this.lastUserNavSeq;
+        const isBackgroundRefresh = Boolean(options.background);
 
         this.loading = true;
         if (!this.data) {
@@ -2023,14 +2149,24 @@ export default class FaceReviewPage {
             this.syncBusyUI();
         }
         try {
-            const res = await this.ctx.api.getJson('/xmp/faces-review', {
-                limit: this.unknownLimit,
-            });
-            if (this.destroyed)
+            const params = { limit: requestedLimit };
+            if (options.fresh) {
+                params.fresh = '1';
+            }
+            const res = await this.ctx.api.getJson('/xmp/faces-review', params);
+            if (this.destroyed || reqSeq !== this.loadRequestSeq)
                 return;
+            this.unknownLimit = requestedLimit;
             this.data = res;
             this.needsOverviewRefresh = false;
+            const navigatedDuringRefresh = isBackgroundRefresh && this.lastUserNavSeq !== startNavSeq;
             const prevMode = this.view.mode;
+            if (navigatedDuringRefresh && prevMode !== 'overview') {
+                // User already clicked into a detail view while overview refreshed in background;
+                // keep their active view and selection intact unless the group truly disappeared.
+                this.updateSubtitle();
+                return;
+            }
             // If current person/cluster is now empty, return cleanly to overview
             if (this.view.mode === 'person') {
                 const personGroup = (res.people || []).find((p) => p.name.toLowerCase() === this.view.name.toLowerCase());
@@ -2049,7 +2185,27 @@ export default class FaceReviewPage {
                 }
             }
             else if (this.view.mode === 'cluster') {
-                const cluster = (res.unknownClusters || []).find((c) => c.clusterId === this.view.clusterId);
+                let cluster = (res.unknownClusters || []).find((c) => c.clusterId === this.view.clusterId);
+                if (!cluster && prevClusterItemIds && prevClusterItemIds.size > 0) {
+                    let bestCluster = null;
+                    let bestOverlap = 0;
+                    for (const candidate of res.unknownClusters || []) {
+                        let overlap = 0;
+                        for (const item of candidate.items || []) {
+                            if (prevClusterItemIds.has(item.id)) {
+                                overlap += 1;
+                            }
+                        }
+                        if (overlap > bestOverlap) {
+                            bestOverlap = overlap;
+                            bestCluster = candidate;
+                        }
+                    }
+                    if (bestCluster) {
+                        cluster = bestCluster;
+                        this.view = { mode: 'cluster', clusterId: bestCluster.clusterId };
+                    }
+                }
                 if (!cluster) {
                     this.view = { mode: 'overview' };
                     this.selectedIds.clear();
@@ -2092,12 +2248,12 @@ export default class FaceReviewPage {
             }
         }
         catch (err) {
-            if (!this.destroyed) {
+            if (!this.destroyed && reqSeq === this.loadRequestSeq) {
                 this.ctx.toast.error(err?.message || this.tr('faceReview.toastError'));
             }
         }
         finally {
-            if (!this.destroyed) {
+            if (!this.destroyed && reqSeq === this.loadRequestSeq) {
                 this.loading = false;
                 this.render();
                 if (this._scrollTopAfterRender) {
@@ -2168,18 +2324,29 @@ export default class FaceReviewPage {
 
         let loadedUnknown = 0;
         const nextClusters = [];
+        const demotedSingles = [];
         for (const cluster of this.data.unknownClusters || []) {
             const remaining = cluster.items.filter((i) => !effectiveRemovedIds.has(i.id));
-            if (remaining.length > 0) {
+            const keepActiveSingleton =
+                remaining.length === 1 &&
+                this.view.mode === 'cluster' &&
+                this.view.clusterId === cluster.clusterId;
+            if (remaining.length >= 2 || keepActiveSingleton) {
                 cluster.items = remaining;
                 cluster.count = remaining.length;
                 loadedUnknown += remaining.length;
                 nextClusters.push(cluster);
             }
+            else if (remaining.length === 1) {
+                demotedSingles.push(remaining[0]);
+            }
         }
         this.data.unknownClusters = nextClusters;
 
-        const nextSingles = (this.data.unknownSingles || []).filter((i) => !effectiveRemovedIds.has(i.id));
+        const nextSingles = [
+            ...(this.data.unknownSingles || []).filter((i) => !effectiveRemovedIds.has(i.id)),
+            ...demotedSingles,
+        ];
         this.data.unknownSingles = nextSingles;
         loadedUnknown += nextSingles.length;
 
@@ -2312,7 +2479,7 @@ export default class FaceReviewPage {
             this.busy = false;
             if (removedPaths > 0 || removedFaces > 0) {
                 this.ctx.toast.success(
-                    this.trCount('faceReview.toastCleanupDone', Math.max(1, removedPaths), {
+                    this.trCount('faceReview.toastCleanupDone', removedPaths, {
                         faces: removedFaces,
                     })
                 );
@@ -2395,11 +2562,27 @@ export default class FaceReviewPage {
                     }
                 }
                 else if (Array.isArray(res.results)) {
-                    const okPaths = new Set(
-                        res.results.filter((r) => r && r.ok).map((r) => r.relativePath)
-                    );
+                    const serverSucceededIds = new Set();
+                    let hasPerItemIds = false;
+                    const okPaths = new Set();
+                    for (const r of res.results) {
+                        if (!r)
+                            continue;
+                        if (Array.isArray(r.succeededIds)) {
+                            hasPerItemIds = true;
+                            for (const sid of r.succeededIds) {
+                                serverSucceededIds.add(sid);
+                            }
+                        }
+                        if (r.ok) {
+                            okPaths.add(r.relativePath);
+                        }
+                    }
                     for (const d of chunk) {
-                        if (okPaths.has(d.relativePath)) {
+                        const didSucceed = hasPerItemIds
+                            ? serverSucceededIds.has(d.id)
+                            : okPaths.has(d.relativePath);
+                        if (didSucceed) {
                             succeededIds.add(d.id);
                             if (d.action === 'confirm' && d.name) {
                                 confirmedNames.set(d.name, (confirmedNames.get(d.name) || 0) + 1);
@@ -2422,7 +2605,7 @@ export default class FaceReviewPage {
                     this.trCount('faceReview.toastDismissed', totalDismissed)
                 );
             }
-            else if (totalFailed > 0) {
+            if (totalFailed > 0) {
                 this.ctx.toast.error(this.tr('faceReview.toastError'));
             }
 
@@ -2437,12 +2620,7 @@ export default class FaceReviewPage {
                     options.onSuccess();
                 }
                 if (this.view.mode !== 'overview' && !this.hasCurrentViewItems()) {
-                    this.view = { mode: 'overview' };
-                    this.selectedIds.clear();
-                    this.lastSelectedId = null;
-                    this.reassignOpenIds.clear();
-                    this.render();
-                    this.scrollToTop();
+                    this.returnToOverview({ forceRefresh: true });
                 }
                 else if (this.activeViewApi && typeof this.activeViewApi.onItemsRemoved === 'function') {
                     this.activeViewApi.onItemsRemoved(effectiveRemoved);
@@ -2471,12 +2649,7 @@ export default class FaceReviewPage {
                     const effectiveRemoved = this.applyLocalRemovals(succeededIds, confirmedNames);
                     this.updateSubtitle();
                     if (this.view.mode !== 'overview' && !this.hasCurrentViewItems()) {
-                        this.view = { mode: 'overview' };
-                        this.selectedIds.clear();
-                        this.lastSelectedId = null;
-                        this.reassignOpenIds.clear();
-                        this.render();
-                        this.scrollToTop();
+                        this.returnToOverview({ forceRefresh: true });
                     }
                     else if (this.activeViewApi && typeof this.activeViewApi.onItemsRemoved === 'function') {
                         this.activeViewApi.onItemsRemoved(effectiveRemoved);
@@ -2494,14 +2667,54 @@ export default class FaceReviewPage {
         }
     }
 
+    observeCropViewport(viewport, runLayout) {
+        if (typeof ResizeObserver !== 'function' || !viewport)
+            return;
+        if (!this.cropResizeObserver) {
+            this.cropResizeObserver = new ResizeObserver((entries) => {
+                if (this.destroyed)
+                    return;
+                for (const entry of entries) {
+                    const cb = this.cropLayoutCallbacks.get(entry.target);
+                    if (cb)
+                        cb();
+                }
+            });
+        }
+        this.cropLayoutCallbacks.set(viewport, runLayout);
+        this.cropResizeObserver.observe(viewport);
+    }
+
+    unobserveCropViewports(rootEl) {
+        if (!this.cropResizeObserver || !rootEl)
+            return;
+        if (this.cropLayoutCallbacks.has(rootEl)) {
+            this.cropResizeObserver.unobserve(rootEl);
+            this.cropLayoutCallbacks.delete(rootEl);
+        }
+        if (typeof rootEl.querySelectorAll === 'function') {
+            for (const vp of rootEl.querySelectorAll('.avatar-viewport, .collage-cell, .face-crop-viewport')) {
+                if (this.cropLayoutCallbacks.has(vp)) {
+                    this.cropResizeObserver.unobserve(vp);
+                    this.cropLayoutCallbacks.delete(vp);
+                }
+            }
+        }
+    }
+
     buildFaceCropElement(item, className, eager = false) {
         const viewport = el('div', className);
         const img = document.createElement('img');
         img.alt = fileNameOf(item.relativePath);
         img.loading = eager ? 'eager' : 'lazy';
         img.decoding = 'async';
-        const runLayout = () => applyFaceCropLayout(img, viewport, item);
+        const runLayout = () => {
+            if (img.complete && img.naturalWidth > 0) {
+                applyFaceCropLayout(img, viewport, item);
+            }
+        };
         img.addEventListener('load', runLayout);
+        this.observeCropViewport(viewport, runLayout);
         img.src = this.ctx.api.mediaUrl('/xmp/preview', item.relativePath);
         viewport.appendChild(img);
         if (img.complete && img.naturalWidth > 0) {
@@ -2585,7 +2798,18 @@ export default class FaceReviewPage {
             }
         };
 
-        input.addEventListener('focus', renderList);
+        let blurTimer = null;
+        const clearBlurTimer = () => {
+            if (blurTimer !== null) {
+                clearTimeout(blurTimer);
+                this.activeBlurTimers.delete(blurTimer);
+                blurTimer = null;
+            }
+        };
+        input.addEventListener('focus', () => {
+            clearBlurTimer();
+            renderList();
+        });
         input.addEventListener('input', () => {
             if (options.onInputChange) {
                 options.onInputChange(input.value);
@@ -2593,13 +2817,20 @@ export default class FaceReviewPage {
             renderList();
         });
         input.addEventListener('blur', () => {
-            setTimeout(() => {
-                listEl.hidden = true;
+            clearBlurTimer();
+            blurTimer = setTimeout(() => {
+                this.activeBlurTimers.delete(blurTimer);
+                blurTimer = null;
+                if (!this.destroyed) {
+                    listEl.hidden = true;
+                }
             }, 120);
+            this.activeBlurTimers.add(blurTimer);
         });
         input.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
                 e.preventDefault();
+                clearBlurTimer();
                 const val = input.value.trim();
                 if (val) {
                     listEl.hidden = true;
@@ -2607,6 +2838,7 @@ export default class FaceReviewPage {
                 }
             }
             else if (e.key === 'Escape') {
+                clearBlurTimer();
                 listEl.hidden = true;
             }
         });
@@ -2622,6 +2854,7 @@ export default class FaceReviewPage {
         const backBtn = this.q('#back-btn');
         const content = this.q('#content');
         this.activeViewApi = null;
+        this.cropResizeObserver?.disconnect();
         this.renderHeaderLabels();
         content.replaceChildren();
 
@@ -2725,12 +2958,12 @@ export default class FaceReviewPage {
                     ? people.filter((p) => p.name.toLowerCase().includes(q))
                     : people;
                 grid.replaceChildren();
-                for (const p of filtered) {
+                filtered.forEach((p, idx) => {
                     const card = el('button', 'person-card');
                     card.type = 'button';
                     const sample = p.items[0];
                     if (sample) {
-                        card.appendChild(this.buildFaceCropElement(sample, 'avatar-viewport'));
+                        card.appendChild(this.buildFaceCropElement(sample, 'avatar-viewport', idx < 12));
                     }
                     card.appendChild(el('div', 'person-name', p.name));
                     card.appendChild(
@@ -2746,6 +2979,7 @@ export default class FaceReviewPage {
                         );
                     }
                     card.addEventListener('click', () => {
+                        this.lastUserNavSeq += 1;
                         this.view = { mode: 'person', name: p.name };
                         this.reassignOpenIds.clear();
                         this.selectedIds = new Set(p.items.map((i) => i.id));
@@ -2754,7 +2988,7 @@ export default class FaceReviewPage {
                         this.scrollToTop();
                     });
                     grid.appendChild(card);
-                }
+                });
                 grid.hidden = filtered.length === 0;
                 emptyNote.hidden = filtered.length > 0;
             };
@@ -2825,6 +3059,7 @@ export default class FaceReviewPage {
                 reviewAllUnknownBtn.type = 'button';
                 reviewAllUnknownBtn.id = 'review-all-unknown-btn';
                 reviewAllUnknownBtn.addEventListener('click', () => {
+                    this.lastUserNavSeq += 1;
                     this.selectedIds.clear();
                     this.lastSelectedId = null;
                     this.reassignOpenIds.clear();
@@ -2857,7 +3092,7 @@ export default class FaceReviewPage {
                 card.type = 'button';
                 const collage = el('div', 'collage-grid');
                 for (const sample of cluster.items.slice(0, 4)) {
-                    collage.appendChild(this.buildFaceCropElement(sample, 'collage-cell'));
+                    collage.appendChild(this.buildFaceCropElement(sample, 'collage-cell', idx < 8));
                 }
                 card.appendChild(collage);
                 card.appendChild(el('div', 'person-name', this.tr('faceReview.clusterTitle', { index: idx + 1 })));
@@ -2865,6 +3100,7 @@ export default class FaceReviewPage {
                     el('span', 'waiting-badge', this.tr('faceReview.clusterCount', { count: cluster.count }))
                 );
                 card.addEventListener('click', () => {
+                    this.lastUserNavSeq += 1;
                     this.view = { mode: 'cluster', clusterId: cluster.clusterId };
                     this.selectedIds = new Set(cluster.items.map((i) => i.id));
                     this.lastSelectedId = null;
@@ -2887,6 +3123,7 @@ export default class FaceReviewPage {
                     el('span', 'waiting-badge', this.trCount('faceReview.singlesCount', singles.length))
                 );
                 card.addEventListener('click', () => {
+                    this.lastUserNavSeq += 1;
                     this.selectedIds.clear();
                     this.lastSelectedId = null;
                     this.view = { mode: 'singles' };
@@ -2913,8 +3150,8 @@ export default class FaceReviewPage {
                 moreBtn.addEventListener('click', () => {
                     if (this.busy || this.loading)
                         return;
-                    this.unknownLimit = Math.min(5000, this.unknownLimit + 500);
-                    void this.loadReviewData({ preserveSelection: true });
+                    const nextLimit = Math.min(5000, this.unknownLimit + 500);
+                    void this.loadReviewData({ preserveSelection: true, unknownLimit: nextLimit });
                 });
                 moreRow.appendChild(moreBtn);
                 sec.appendChild(moreRow);
@@ -2956,7 +3193,7 @@ export default class FaceReviewPage {
             return this.buildFaceCropElement(item, 'crop-viewport', eager);
         };
 
-        mediaNode = buildMediaNode(false);
+        mediaNode = buildMediaNode(Boolean(options.eager));
         mediaWrap.appendChild(mediaNode);
 
         let cbEl = null;
@@ -3044,6 +3281,7 @@ export default class FaceReviewPage {
             else
                 this.fullPhotoIds.add(item.id);
             const nextMedia = buildMediaNode(true);
+            this.unobserveCropViewports(mediaNode);
             mediaWrap.replaceChild(nextMedia, mediaNode);
             mediaNode = nextMedia;
             toggleBtn.textContent = this.fullPhotoIds.has(item.id)
@@ -3099,8 +3337,23 @@ export default class FaceReviewPage {
             card.appendChild(body);
             return card;
         }
+        const actions = el('div', 'card-actions');
+        let toggleAssignBtn = null;
+
+        const dismissBtn = el('button', 'btn btn-danger-outline btn-sm', this.tr('faceReview.dismissOne'));
+        dismissBtn.type = 'button';
+        dismissBtn.disabled = this.busy;
+        dismissBtn.addEventListener('click', () => {
+            void this.submitDecisions([
+                {
+                    id: item.id,
+                    relativePath: item.relativePath,
+                    action: 'dismiss',
+                },
+            ]);
+        });
+
         if (options.suggestedName) {
-            const actions = el('div', 'card-actions');
             const confirmBtn = el('button', 'btn btn-success btn-sm', this.tr('faceReview.confirmOne'));
             confirmBtn.type = 'button';
             confirmBtn.disabled = this.busy;
@@ -3115,83 +3368,35 @@ export default class FaceReviewPage {
                 ], options.suggestedName);
             });
 
-            const otherBtn = el('button', 'btn btn-sm', this.tr('faceReview.otherPerson'));
-            otherBtn.type = 'button';
-            otherBtn.disabled = this.busy;
-
-            const dismissBtn = el('button', 'btn btn-danger-outline btn-sm', this.tr('faceReview.dismissOne'));
-            dismissBtn.type = 'button';
-            dismissBtn.disabled = this.busy;
-            dismissBtn.addEventListener('click', () => {
-                void this.submitDecisions([
-                    {
-                        id: item.id,
-                        relativePath: item.relativePath,
-                        action: 'dismiss',
-                    },
-                ]);
-            });
+            toggleAssignBtn = el('button', 'btn btn-sm', this.tr('faceReview.otherPerson'));
+            toggleAssignBtn.type = 'button';
+            toggleAssignBtn.disabled = this.busy;
 
             actions.appendChild(confirmBtn);
-            actions.appendChild(otherBtn);
+            actions.appendChild(toggleAssignBtn);
             actions.appendChild(dismissBtn);
-            body.appendChild(actions);
-
-            const inlineSlot = el('div');
-            inlineSlot.hidden = !this.reassignOpenIds.has(item.id);
-            const mountInlineAssign = (shouldFocus) => {
-                inlineSlot.replaceChildren();
-                if (!this.reassignOpenIds.has(item.id)) {
-                    inlineSlot.hidden = true;
-                    return;
-                }
-                inlineSlot.hidden = false;
-                const row = el('div', 'inline-assign');
-                const { wrap, input } = this.buildPersonAutocomplete('', (picked) => {
-                    void this.submitDecisions([
-                        {
-                            id: item.id,
-                            relativePath: item.relativePath,
-                            action: 'confirm',
-                            name: picked,
-                        },
-                    ], picked);
-                });
-                const goBtn = el('button', 'btn btn-primary btn-sm', this.tr('faceReview.assignBtn'));
-                goBtn.type = 'button';
-                goBtn.disabled = this.busy;
-                goBtn.addEventListener('click', () => {
-                    const val = input.value.trim();
-                    if (val) {
-                        void this.submitDecisions([
-                            {
-                                id: item.id,
-                                relativePath: item.relativePath,
-                                action: 'confirm',
-                                name: val,
-                            },
-                        ], val);
-                    }
-                });
-                row.appendChild(wrap);
-                row.appendChild(goBtn);
-                inlineSlot.appendChild(row);
-                if (shouldFocus) {
-                    input.focus();
-                }
-            };
-            mountInlineAssign(false);
-            otherBtn.addEventListener('click', () => {
-                if (this.reassignOpenIds.has(item.id))
-                    this.reassignOpenIds.delete(item.id);
-                else
-                    this.reassignOpenIds.add(item.id);
-                mountInlineAssign(this.reassignOpenIds.has(item.id));
-            });
-            body.appendChild(inlineSlot);
         }
         else {
-            // Unknown face: direct person assignment + dismiss
+            toggleAssignBtn = el('button', 'btn btn-sm', this.tr('faceReview.setPerson'));
+            toggleAssignBtn.type = 'button';
+            toggleAssignBtn.disabled = this.busy;
+
+            actions.appendChild(toggleAssignBtn);
+            actions.appendChild(dismissBtn);
+        }
+
+        body.appendChild(actions);
+
+        const inlineSlot = el('div');
+        const mountInlineAssign = (shouldFocus) => {
+            const isOpen = this.reassignOpenIds.has(item.id);
+            toggleAssignBtn.classList.toggle('is-active', isOpen);
+            inlineSlot.replaceChildren();
+            if (!isOpen) {
+                inlineSlot.hidden = true;
+                return;
+            }
+            inlineSlot.hidden = false;
             const row = el('div', 'inline-assign');
             const { wrap, input } = this.buildPersonAutocomplete('', (picked) => {
                 void this.submitDecisions([
@@ -3221,30 +3426,28 @@ export default class FaceReviewPage {
             });
             row.appendChild(wrap);
             row.appendChild(goBtn);
-            body.appendChild(row);
-
-            const dismissBtn = el('button', 'btn btn-danger-outline btn-sm', this.tr('faceReview.dismissOne'));
-            dismissBtn.type = 'button';
-            dismissBtn.disabled = this.busy;
-            dismissBtn.addEventListener('click', () => {
-                void this.submitDecisions([
-                    {
-                        id: item.id,
-                        relativePath: item.relativePath,
-                        action: 'dismiss',
-                    },
-                ]);
-            });
-            body.appendChild(dismissBtn);
-        }
+            inlineSlot.appendChild(row);
+            if (shouldFocus) {
+                input.focus();
+            }
+        };
+        mountInlineAssign(false);
+        toggleAssignBtn.addEventListener('click', () => {
+            if (this.reassignOpenIds.has(item.id))
+                this.reassignOpenIds.delete(item.id);
+            else
+                this.reassignOpenIds.add(item.id);
+            mountInlineAssign(this.reassignOpenIds.has(item.id));
+        });
+        body.appendChild(inlineSlot);
 
         card.appendChild(body);
         return card;
     }
 
     syncGridCardControls(grid) {
-        for (const btn of grid.querySelectorAll('.face-card .card-actions .btn, .face-card .inline-assign .btn, .face-card > .face-card-body > .btn-danger-outline')) {
-            btn.disabled = this.busy;
+        for (const ctrl of grid.querySelectorAll('.face-card .card-actions .btn, .face-card .inline-assign .btn, .face-card .inline-assign input, .face-card > .face-card-body > .btn-danger-outline')) {
+            ctrl.disabled = this.busy;
         }
         for (const cb of grid.querySelectorAll('.face-card .select-check')) {
             cb.disabled = this.busy;
@@ -3254,8 +3457,7 @@ export default class FaceReviewPage {
     renderPersonDetail(container, personName) {
         const group = (this.data.people || []).find((p) => p.name.toLowerCase() === personName.toLowerCase());
         if (!group) {
-            this.view = { mode: 'overview' };
-            this.renderOverview(container);
+            this.returnToOverview({ forceRefresh: this.needsOverviewRefresh });
             return;
         }
 
@@ -3428,8 +3630,10 @@ export default class FaceReviewPage {
             onItemsRemoved: (removedIds) => {
                 for (const cardEl of grid.querySelectorAll('.face-card[data-face-id]')) {
                     const fid = cardEl.getAttribute('data-face-id');
-                    if (fid && removedIds.has(fid))
+                    if (fid && removedIds.has(fid)) {
+                        this.unobserveCropViewports(cardEl);
                         cardEl.remove();
+                    }
                 }
                 refreshBarCounts();
             },
@@ -3446,18 +3650,19 @@ export default class FaceReviewPage {
             refreshBarCounts();
         });
 
-        for (const item of group.items) {
+        group.items.forEach((item, idx) => {
             const card = this.renderReviewCard(item, {
                 suggestedName: group.name,
                 showConfidence: true,
                 selectable: true,
                 clickCardToSelect: true,
+                eager: idx < 8,
                 getVisibleItems: () => group.items,
                 onSelectionChange: refreshBarCounts,
             });
             card.setAttribute('data-face-id', item.id);
             grid.appendChild(card);
-        }
+        });
         container.appendChild(grid);
     }
 
@@ -3466,8 +3671,7 @@ export default class FaceReviewPage {
         const idx = clusters.findIndex((c) => c.clusterId === clusterId);
         const cluster = clusters[idx];
         if (!cluster) {
-            this.view = { mode: 'overview' };
-            this.renderOverview(container);
+            this.returnToOverview({ forceRefresh: this.needsOverviewRefresh });
             return;
         }
 
@@ -3586,8 +3790,10 @@ export default class FaceReviewPage {
             onItemsRemoved: (removedIds) => {
                 for (const cardEl of grid.querySelectorAll('.face-card[data-face-id]')) {
                     const fid = cardEl.getAttribute('data-face-id');
-                    if (fid && removedIds.has(fid))
+                    if (fid && removedIds.has(fid)) {
+                        this.unobserveCropViewports(cardEl);
                         cardEl.remove();
+                    }
                 }
                 refreshBarCounts();
             },
@@ -3604,19 +3810,19 @@ export default class FaceReviewPage {
             refreshBarCounts();
         });
 
-        for (const item of cluster.items) {
+        cluster.items.forEach((item, idx) => {
             const card = this.renderReviewCard(item, {
                 suggestedName: null,
                 showConfidence: false,
                 selectable: true,
                 clickCardToSelect: true,
-                compactBatchCard: true,
+                eager: idx < 8,
                 getVisibleItems: () => cluster.items,
                 onSelectionChange: refreshBarCounts,
             });
             card.setAttribute('data-face-id', item.id);
             grid.appendChild(card);
-        }
+        });
         container.appendChild(grid);
     }
 
@@ -3624,8 +3830,7 @@ export default class FaceReviewPage {
         const getSingles = () => this.data.unknownSingles || [];
         const singles = getSingles();
         if (singles.length === 0) {
-            this.view = { mode: 'overview' };
-            this.renderOverview(container);
+            this.returnToOverview({ forceRefresh: this.needsOverviewRefresh });
             return;
         }
 
@@ -3743,8 +3948,10 @@ export default class FaceReviewPage {
             onItemsRemoved: (removedIds) => {
                 for (const cardEl of grid.querySelectorAll('.face-card[data-face-id]')) {
                     const fid = cardEl.getAttribute('data-face-id');
-                    if (fid && removedIds.has(fid))
+                    if (fid && removedIds.has(fid)) {
+                        this.unobserveCropViewports(cardEl);
                         cardEl.remove();
+                    }
                 }
                 refreshCounts();
             },
@@ -3761,19 +3968,19 @@ export default class FaceReviewPage {
             refreshCounts();
         });
 
-        for (const item of singles) {
+        singles.forEach((item, idx) => {
             const card = this.renderReviewCard(item, {
                 suggestedName: null,
                 showConfidence: false,
                 selectable: true,
                 clickCardToSelect: true,
-                compactBatchCard: true,
+                eager: idx < 8,
                 getVisibleItems: getSingles,
                 onSelectionChange: refreshCounts,
             });
             card.setAttribute('data-face-id', item.id);
             grid.appendChild(card);
-        }
+        });
         container.appendChild(grid);
     }
 
@@ -3803,8 +4010,7 @@ export default class FaceReviewPage {
         const getItems = () => this.getAllUnknownItems();
         const items = getItems();
         if (items.length === 0) {
-            this.view = { mode: 'overview' };
-            this.renderOverview(container);
+            this.returnToOverview({ forceRefresh: this.needsOverviewRefresh });
             return;
         }
 
@@ -3922,8 +4128,10 @@ export default class FaceReviewPage {
             onItemsRemoved: (removedIds) => {
                 for (const cardEl of grid.querySelectorAll('.face-card[data-face-id]')) {
                     const fid = cardEl.getAttribute('data-face-id');
-                    if (fid && removedIds.has(fid))
+                    if (fid && removedIds.has(fid)) {
+                        this.unobserveCropViewports(cardEl);
                         cardEl.remove();
+                    }
                 }
                 refreshCounts();
             },
@@ -3946,7 +4154,6 @@ export default class FaceReviewPage {
                 showConfidence: false,
                 selectable: true,
                 clickCardToSelect: true,
-                compactBatchCard: true,
                 getVisibleItems: getItems,
                 onSelectionChange: refreshCounts,
             });

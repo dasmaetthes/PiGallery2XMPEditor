@@ -113,10 +113,9 @@ function createExtensionError(status, message) {
 }
 
 function normalizeRelativeMediaPath(rawPath) {
-  const posix = String(rawPath || '').replace(/\\/g, '/').trim();
+  const posix = String(rawPath || '').replace(/\\/g, '/');
   const segments = posix
     .split('/')
-    .map((s) => s.trim())
     .filter((s) => s.length > 0 && s !== '.');
 
   if (segments.some((s) => s === '..')) {
@@ -365,8 +364,14 @@ function reconcileTags({ embeddedTags, sidecar, strategy, delimiter }) {
     conflictStatus = 'merged-embedded-and-sidecar';
   }
 
+  const combinedHier = [];
+  const combinedFlat = [];
+  for (const tag of activeSet) {
+    if (tag.includes(delimiter)) combinedHier.push(tag);
+    else combinedFlat.push(tag);
+  }
   return {
-    activeTags: Array.from(activeSet),
+    activeTags: dedupeHierarchicalAndFlat(combinedHier, combinedFlat, delimiter),
     suppressedEmbeddedTags:
       strategy === XmpConflictStrategy.MergePreserveEmbedded
         ? sidecar.suppressedEmbeddedTags
@@ -429,10 +434,11 @@ function decodeSidecarBuffer(buf) {
     return buf.subarray(2).toString('utf16le');
   }
   if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
-    const swapped = Buffer.allocUnsafe(buf.length - 2);
-    for (let i = 2; i + 1 < buf.length; i += 2) {
-      swapped[i - 2] = buf[i + 1];
-      swapped[i - 1] = buf[i];
+    const byteLen = (buf.length - 2) & ~1;
+    const swapped = Buffer.allocUnsafe(byteLen);
+    for (let i = 0; i < byteLen; i += 2) {
+      swapped[i] = buf[i + 3];
+      swapped[i + 1] = buf[i + 2];
     }
     return swapped.toString('utf16le');
   }
@@ -534,10 +540,8 @@ async function readPhotoXmp(
   const embedCacheKey = `${location.readImagePath}|${location.readStat.size}|${location.readStat.mtimeMs}`;
   const cachedEmbedded = getCachedEmbeddedXmp(embedCacheKey);
 
-  const [sidecarResults, embeddedMeta] = await Promise.all([
-    Promise.all(
-      candidateSidecars.map((candidate) => readSidecarFileSafe(candidate))
-    ),
+  const [preferredRaw, embeddedMeta] = await Promise.all([
+    readSidecarFileSafe(preferredSidecarPath),
     cachedEmbedded !== undefined
       ? Promise.resolve(cachedEmbedded)
       : extractEmbeddedXmpAndOrientationFromFile(location.readImagePath).then(
@@ -558,12 +562,20 @@ async function readPhotoXmp(
       : 1;
 
   let effectiveSidecarPath = preferredSidecarPath;
-  let sidecarRaw = null;
-  for (let i = 0; i < candidateSidecars.length; i++) {
-    if (sidecarResults[i] !== null) {
-      sidecarRaw = sidecarResults[i];
-      effectiveSidecarPath = candidateSidecars[i];
-      break;
+  let sidecarRaw = preferredRaw;
+  if (sidecarRaw === null) {
+    const fallbackCandidates = candidateSidecars.slice(1);
+    if (fallbackCandidates.length > 0) {
+      const fallbackResults = await Promise.all(
+        fallbackCandidates.map((candidate) => readSidecarFileSafe(candidate))
+      );
+      for (let i = 0; i < fallbackCandidates.length; i++) {
+        if (fallbackResults[i] !== null) {
+          sidecarRaw = fallbackResults[i];
+          effectiveSidecarPath = fallbackCandidates[i];
+          break;
+        }
+      }
     }
   }
 
@@ -647,6 +659,7 @@ async function readPhotoXmp(
     embedded,
     sidecar,
     imageOrientation,
+    embeddedFaceOrientation: embeddedOri,
     sidecarFaceOrientation: sidecarOri,
     embeddedTags,
     suppressedEmbeddedTags: reconciled.suppressedEmbeddedTags,
@@ -1330,6 +1343,25 @@ function buildXmpSidecarXml(
       ? current.sidecar.nonFaceRegionItems
       : current.embedded && current.embedded.nonFaceRegionItems) || [];
 
+  const swapDims = (d) =>
+    d && d.w > 0 && d.h > 0
+      ? { w: d.h, h: d.w, unit: d.unit || 'pixel' }
+      : d;
+  const sidecarDisplayDims =
+    current.sidecar && current.sidecar.appliedToDimensions
+      ? (current.sidecarFaceOrientation || 1) > 4
+        ? swapDims(current.sidecar.appliedToDimensions)
+        : current.sidecar.appliedToDimensions
+      : null;
+  const embeddedDisplayDims =
+    current.embedded && current.embedded.appliedToDimensions
+      ? (current.embeddedFaceOrientation || 1) > 4
+        ? swapDims(current.embedded.appliedToDimensions)
+        : current.embedded.appliedToDimensions
+      : null;
+  const displayDimsForWrite =
+    imageDimensions || sidecarDisplayDims || embeddedDisplayDims || null;
+
   // Only convert display coords back to raw coords when patching an existing sidecar
   // whose tiff:Orientation > 1 (or raw AppliedToDimensions), so PiGallery2 MetadataLoader matches.
   const sidecarTiffOri =
@@ -1338,25 +1370,17 @@ function buildXmpSidecarXml(
     current.sidecar.tiffOrientation > 1
       ? current.sidecar.tiffOrientation
       : 1;
-  let effectiveDims =
-    imageDimensions ||
-    (current.sidecar && current.sidecar.appliedToDimensions) ||
-    (current.embedded && current.embedded.appliedToDimensions) ||
-    null;
+  let effectiveDims = displayDimsForWrite;
   if (
     sidecarTiffOri > 4 &&
-    imageDimensions &&
+    displayDimsForWrite &&
     current.sidecar &&
     current.sidecar.appliedToDimensions &&
-    hasOppositeAspect(current.sidecar.appliedToDimensions, imageDimensions)
+    hasOppositeAspect(current.sidecar.appliedToDimensions, displayDimsForWrite)
   ) {
     effectiveDims = current.sidecar.appliedToDimensions;
-  } else if (sidecarTiffOri > 4 && imageDimensions) {
-    effectiveDims = {
-      w: imageDimensions.h,
-      h: imageDimensions.w,
-      unit: imageDimensions.unit || 'pixel',
-    };
+  } else if (sidecarTiffOri > 4 && displayDimsForWrite) {
+    effectiveDims = swapDims(displayDimsForWrite);
   }
 
   const regionsToWrite = updateFaces
@@ -1426,7 +1450,7 @@ function buildXmpSidecarXml(
     ? buildFaceRegionsBlock(
         preservedDisplayFaces,
         nonFaceItems,
-        imageDimensions || effectiveDims,
+        displayDimsForWrite,
         false
       )
     : null;
@@ -1435,7 +1459,11 @@ function buildXmpSidecarXml(
   }
 
   const extraAttrs = [];
-  if (
+  const preserveEmbeddedRejected =
+    rating === undefined && Boolean(current.embedded && current.embedded.rejected);
+  if (preserveEmbeddedRejected) {
+    extraAttrs.push(`      xmp:Rating="-1"`);
+  } else if (
     finalRating !== undefined &&
     (finalRating > 0 || (finalRating === 0 && (current.embeddedRating || 0) > 0))
   ) {
@@ -1511,7 +1539,7 @@ async function mapFilesystemWriteError(err, targetDir, targetPath) {
   );
 }
 
-async function writeSidecarNasSafe(targetSidecarPath, xml) {
+async function writeSidecarNasSafe(targetSidecarPath, xml, preserveDirMtime = true) {
   const targetDir = path.dirname(targetSidecarPath);
   const targetBase = path.basename(targetSidecarPath);
   const randSuffix = crypto.randomBytes(6).toString('hex');
@@ -1523,7 +1551,11 @@ async function writeSidecarNasSafe(targetSidecarPath, xml) {
   // Capture parent directory timestamps before creating/renaming the temp file
   // so PiGallery2's reloadContent can serve straight from SQLite instead of
   // re-scanning the entire folder from disk/NAS because the folder mtime changed.
-  const prevDirStat = await fs.stat(targetDir).catch(() => null);
+  // When immediateDbSync is disabled, allow the directory mtime to update so
+  // PiGallery2's incremental indexer discovers new/updated sidecars automatically.
+  const prevDirStat = preserveDirMtime
+    ? await fs.stat(targetDir).catch(() => null)
+    : null;
 
   let tempNeedsCleanup = true;
   try {
@@ -1605,7 +1637,8 @@ async function writePhotoSidecarXmp(
       faceRegions,
       imageDimensions
     );
-    await writeSidecarNasSafe(current.sidecarPath, xml);
+    const preserveDirMtime = !config || config.immediateDbSync !== false;
+    await writeSidecarNasSafe(current.sidecarPath, xml, preserveDirMtime);
 
     const delim = '|';
     const nextSidecar = parseXmpXml(xml, delim);

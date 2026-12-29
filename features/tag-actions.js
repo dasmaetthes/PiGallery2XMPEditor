@@ -64,6 +64,29 @@ function isPhotoMedia(media) {
   return !isVideoMedia(media);
 }
 
+async function runWithConcurrency(items, concurrency, workerFn) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const limit = Math.max(1, Math.min(Number(concurrency) || 1, items.length));
+  const results = new Array(items.length);
+  let nextIndex = 0;
+
+  const runner = async () => {
+    while (true) {
+      const idx = nextIndex;
+      nextIndex += 1;
+      if (idx >= items.length) break;
+      results[idx] = await workerFn(items[idx], idx);
+    }
+  };
+
+  const workers = [];
+  for (let i = 0; i < limit; i++) {
+    workers.push(runner());
+  }
+  await Promise.all(workers);
+  return results;
+}
+
 const TAG_ICON_SVG = {
   items:
     '<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><circle cx="7" cy="7" r="1.5" fill="currentColor"/>',
@@ -631,7 +654,8 @@ async function persistMetadataAndSyncDbUnlocked({
         media,
         updated.activeTags,
         normalizedRating !== undefined ? normalizedRating : updated.activeRating,
-        isPhoto && effectiveFaces !== undefined ? updated.activeFaceRegions : undefined
+        isPhoto && effectiveFaces !== undefined ? updated.activeFaceRegions : undefined,
+        session
       );
       dbSynced = true;
     }
@@ -686,6 +710,9 @@ const registerTagActions = (extension, options = {}) => {
   const faceEngine = options.faceEngine || null;
   const cfg = () => extension.config.getConfig();
   const minRole = resolveMinEditRole(cfg().minEditRole);
+  // Register editable REST routes at User role (3) so lowering minEditRole from 4->3
+  // takes effect immediately without restart; enforceCurrentMinRole enforces live config.
+  const routeMinRole = 3;
   const enforceCurrentMinRole = (user, session) => {
     const resolvedUser = user || (session && session.user);
     const requiredRole = resolveMinEditRole(cfg().minEditRole);
@@ -700,6 +727,19 @@ const registerTagActions = (extension, options = {}) => {
       );
     }
   };
+  const enforceAdminRole = (user, session) => {
+    const resolvedUser = user || (session && session.user);
+    if (
+      !resolvedUser ||
+      typeof resolvedUser.role !== 'number' ||
+      resolvedUser.role < 4
+    ) {
+      throw createExtensionError(
+        403,
+        'Administrator permissions are required for this action.'
+      );
+    }
+  };
 
   // Discovery endpoint for mobile/external clients (e.g. pigallery2_android).
   // Accessible to any authenticated PiGallery2 session (LimitedGuest = 1) so
@@ -709,10 +749,7 @@ const registerTagActions = (extension, options = {}) => {
     1,
     async ({ user }) => {
       const config = cfg();
-      const currentMinRole = Math.max(
-        minRole,
-        resolveMinEditRole(config.minEditRole)
-      );
+      const currentMinRole = resolveMinEditRole(config.minEditRole);
       const userRole = user && typeof user.role === 'number' ? user.role : 0;
       const faceStatus = faceEngine
         ? faceEngine.getStatus()
@@ -753,7 +790,7 @@ const registerTagActions = (extension, options = {}) => {
   // Read XMP metadata (embedded + companion sidecar) for a specific photo or video
   extension.RESTApi.get.mediaJsonResponse(
     ['/xmp/photo/*mediaPath'],
-    minRole,
+    routeMinRole,
     false,
     async ({ media, session, user }) => {
       enforceCurrentMinRole(user, session);
@@ -817,9 +854,12 @@ const registerTagActions = (extension, options = {}) => {
   // Accepts optional ?minSize=1280 when the user zooms into the preview for face drawing.
   extension.RESTApi.get.mediaRawResponse(
     ['/xmp/preview/*mediaPath'],
-    minRole,
+    routeMinRole,
     async ({ media, session, user, query, req, res }) => {
       enforceCurrentMinRole(user, session);
+      if (!media || !media.name) {
+        throw createExtensionError(400, 'Invalid media item.');
+      }
       const mediaPath = getRelativeMediaPath(media);
       const rawMinSize =
         (query && query.minSize !== undefined ? query.minSize : undefined) ??
@@ -858,7 +898,7 @@ const registerTagActions = (extension, options = {}) => {
   // Supports optional ?q=<filter>&limit=<1..500> for fast mobile autocomplete.
   extension.RESTApi.get.jsonResponse(
     ['/xmp/taxonomy'],
-    minRole,
+    routeMinRole,
     async ({ session, user, query }) => {
       enforceCurrentMinRole(user, session);
       return collectGalleryTaxonomy(extension, session, query);
@@ -868,7 +908,7 @@ const registerTagActions = (extension, options = {}) => {
   // Return resolved XLIFF 1.2 translation catalog (translate/messages.<locale>.xlf)
   extension.RESTApi.get.jsonResponse(
     ['/xmp/i18n'],
-    minRole,
+    routeMinRole,
     async ({ session, user, query }) => {
       enforceCurrentMinRole(user, session);
       const requestedLocale =
@@ -880,7 +920,7 @@ const registerTagActions = (extension, options = {}) => {
   // Return known people (projection-safe) for face autocomplete in web & Android clients.
   extension.RESTApi.get.jsonResponse(
     ['/xmp/people'],
-    minRole,
+    routeMinRole,
     async ({ session, user, query }) => {
       enforceCurrentMinRole(user, session);
       const q =
@@ -899,7 +939,7 @@ const registerTagActions = (extension, options = {}) => {
   // Read confirmed MWG-RS face regions + dynamically matched ONNX face suggestions
   extension.RESTApi.get.mediaJsonResponse(
     ['/xmp/faces/*mediaPath'],
-    minRole,
+    routeMinRole,
     false,
     async ({ media, session, user }) => {
       enforceCurrentMinRole(user, session);
@@ -936,7 +976,7 @@ const registerTagActions = (extension, options = {}) => {
   // Manually rescan a single photo for new unconfirmed faces
   extension.RESTApi.post.mediaJsonResponse(
     ['/xmp/faces-rescan/*mediaPath'],
-    minRole,
+    routeMinRole,
     false,
     async ({ media, session, user, body }) => {
       enforceCurrentMinRole(user, session);
@@ -1002,6 +1042,9 @@ const registerTagActions = (extension, options = {}) => {
   // Save confirmed face regions (standard MWG-RS XMP) and/or dismiss suggestions
   const handleFacesWrite = async ({ media, repository, session, user, body }) => {
     enforceCurrentMinRole(user, session);
+    if (!media || !media.name) {
+      throw createExtensionError(400, 'Invalid media item.');
+    }
     const obj = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
     const hasRegions =
       (Object.prototype.hasOwnProperty.call(obj, 'regions') && obj.regions !== undefined) ||
@@ -1024,86 +1067,96 @@ const registerTagActions = (extension, options = {}) => {
       ? sanitizeDismissFaceIds(obj.dismissFaceIds)
       : [];
 
-    // Dismiss-only update does not need to touch the media's XMP sidecar
-    if (regions === undefined) {
-      const config = cfg();
-      const delim = '|';
-      const mediaPath = getRelativeMediaPath(media);
-      return withPhotoLock(mediaPath, async () => {
-        const resolved = await readPhotoXmp(
-          extension.paths.ImageFolder,
-          mediaPath,
-          config,
-          extractMediaKeywords(media, delim),
-          extractMediaRating(media),
-          getMediaDimensions(media)
-        );
-        if (faceEngine) {
-          faceEngine.onFacesSaved(
-            media,
+    try {
+      // Dismiss-only update does not need to touch the media's XMP sidecar
+      if (regions === undefined) {
+        const config = cfg();
+        const delim = '|';
+        const mediaPath = getRelativeMediaPath(media);
+        return await withPhotoLock(mediaPath, async () => {
+          const resolved = await readPhotoXmp(
+            extension.paths.ImageFolder,
             mediaPath,
-            faceEngine.collectConfirmedRegions(media, resolved),
-            dismissFaceIds
+            config,
+            extractMediaKeywords(media, delim),
+            extractMediaRating(media),
+            getMediaDimensions(media)
           );
-        }
-        const nextFaces = faceEngine
-          ? await faceEngine.getPhotoFacesForSession(session, media, resolved)
-          : { enabled: false, status: 'disabled', problem: null, regions: [], suggestions: [] };
-        return {
-          saved: true,
-          dbSynced: false,
-          originalPath: mediaPath,
-          ...nextFaces,
-        };
+          if (faceEngine) {
+            faceEngine.onFacesSaved(
+              media,
+              mediaPath,
+              faceEngine.collectConfirmedRegions(media, resolved),
+              dismissFaceIds
+            );
+          }
+          const nextFaces = faceEngine
+            ? await faceEngine.getPhotoFacesForSession(session, media, resolved)
+            : { enabled: false, status: 'disabled', problem: null, regions: [], suggestions: [] };
+          return {
+            saved: true,
+            dbSynced: false,
+            originalPath: mediaPath,
+            ...nextFaces,
+          };
+        });
+      }
+
+      const { updated, dbSynced } = await persistMetadataAndSyncDb({
+        extension,
+        faceEngine,
+        media,
+        repository,
+        session,
+        tags: undefined,
+        rating: undefined,
+        faces: regions,
+        dismissFaceIds,
       });
+
+      const nextFaces = faceEngine
+        ? await faceEngine.getPhotoFacesForSession(session, media, updated)
+        : {
+            enabled: false,
+            status: 'disabled',
+            problem: null,
+            regions: updated.activeFaceRegions || [],
+            suggestions: [],
+          };
+
+      return {
+        saved: true,
+        dbSynced,
+        originalPath: updated.relativePath,
+        sidecarFile: path.basename(updated.sidecarPath),
+        ...nextFaces,
+      };
+    } catch (err) {
+      if (err && err.isExtensionError) throw err;
+      const msg = (err && err.message) || String(err);
+      extension.Logger.warn(`Face metadata write failed: ${msg}`);
+      throw createExtensionError(500, 'Failed to save face metadata.');
     }
-
-    const { updated, dbSynced } = await persistMetadataAndSyncDb({
-      extension,
-      faceEngine,
-      media,
-      repository,
-      session,
-      tags: undefined,
-      rating: undefined,
-      faces: regions,
-      dismissFaceIds,
-    });
-
-    const nextFaces = faceEngine
-      ? await faceEngine.getPhotoFacesForSession(session, media, updated)
-      : {
-          enabled: false,
-          status: 'disabled',
-          problem: null,
-          regions: updated.activeFaceRegions || [],
-          suggestions: [],
-        };
-
-    return {
-      saved: true,
-      dbSynced,
-      originalPath: updated.relativePath,
-      sidecarFile: path.basename(updated.sidecarPath),
-      ...nextFaces,
-    };
   };
 
   extension.RESTApi.post.mediaJsonResponse(
     ['/xmp/faces/*mediaPath'],
-    minRole,
+    routeMinRole,
     false,
     handleFacesWrite
   );
   extension.RESTApi.put.mediaJsonResponse(
     ['/xmp/faces/*mediaPath'],
-    minRole,
+    routeMinRole,
     false,
     handleFacesWrite
   );
 
   const handlePhotoWrite = async ({ media, repository, session, user, body, query }) => {
     enforceCurrentMinRole(user, session);
+    if (!media || !media.name) {
+      throw createExtensionError(400, 'Invalid media item.');
+    }
     const parsed = parseSubmitPayload(body);
     if (
       !parsed.hasTags &&
@@ -1119,21 +1172,62 @@ const registerTagActions = (extension, options = {}) => {
       );
     }
 
+    const isDismissOnly =
+      !parsed.hasTags &&
+      !parsed.hasAddTags &&
+      !parsed.hasRemoveTags &&
+      !parsed.hasRating &&
+      !parsed.hasFaces &&
+      parsed.hasDismissFaceIds;
+
     try {
-      const { updated, dbSynced } = await persistMetadataAndSyncDb({
-        extension,
-        faceEngine,
-        media,
-        repository,
-        session,
-        tags: parsed.tags,
-        addTags: parsed.addTags,
-        removeTags: parsed.removeTags,
-        newlyAdded: parsed.newlyAdded,
-        rating: parsed.rating,
-        faces: parsed.faces,
-        dismissFaceIds: parsed.dismissFaceIds,
-      });
+      let updated;
+      let dbSynced = false;
+      if (isDismissOnly) {
+        const config = cfg();
+        const delim = '|';
+        const mediaPath = getRelativeMediaPath(media);
+        updated = await withPhotoLock(mediaPath, async () => {
+          const resolved = await readPhotoXmp(
+            extension.paths.ImageFolder,
+            mediaPath,
+            config,
+            extractMediaKeywords(media, delim),
+            extractMediaRating(media),
+            getMediaDimensions(media)
+          );
+          if (faceEngine) {
+            if (typeof faceEngine.dismissFacesOnly === 'function') {
+              faceEngine.dismissFacesOnly(mediaPath, parsed.dismissFaceIds);
+            } else {
+              faceEngine.onFacesSaved(
+                media,
+                mediaPath,
+                faceEngine.collectConfirmedRegions(media, resolved),
+                parsed.dismissFaceIds
+              );
+            }
+          }
+          return resolved;
+        });
+      } else {
+        const savedResult = await persistMetadataAndSyncDb({
+          extension,
+          faceEngine,
+          media,
+          repository,
+          session,
+          tags: parsed.tags,
+          addTags: parsed.addTags,
+          removeTags: parsed.removeTags,
+          newlyAdded: parsed.newlyAdded,
+          rating: parsed.rating,
+          faces: parsed.faces,
+          dismissFaceIds: parsed.dismissFaceIds,
+        });
+        updated = savedResult.updated;
+        dbSynced = savedResult.dbSynced;
+      }
 
       const isPhoto = isPhotoMedia(media);
       let facesPayload = {
@@ -1180,13 +1274,13 @@ const registerTagActions = (extension, options = {}) => {
   // Write/update XMP sidecar via REST API (POST or PUT; full or incremental)
   extension.RESTApi.post.mediaJsonResponse(
     ['/xmp/photo/*mediaPath'],
-    minRole,
+    routeMinRole,
     false,
     handlePhotoWrite
   );
   extension.RESTApi.put.mediaJsonResponse(
     ['/xmp/photo/*mediaPath'],
-    minRole,
+    routeMinRole,
     false,
     handlePhotoWrite
   );
@@ -1194,6 +1288,9 @@ const registerTagActions = (extension, options = {}) => {
   // Dedicated star-rating endpoint (0-5; 0 clears rating without modifying tags)
   const handleRatingWrite = async ({ media, repository, session, user, body }) => {
     enforceCurrentMinRole(user, session);
+    if (!media || !media.name) {
+      throw createExtensionError(400, 'Invalid media item.');
+    }
     const obj = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
     const ratingInfo = parseOptionalRating(
       obj.rating,
@@ -1203,34 +1300,41 @@ const registerTagActions = (extension, options = {}) => {
       throw createExtensionError(400, 'Missing "rating" (0-5).');
     }
 
-    const { updated, dbSynced } = await persistMetadataAndSyncDb({
-      extension,
-      media,
-      repository,
-      session,
-      tags: undefined,
-      rating: ratingInfo.value,
-    });
+    try {
+      const { updated, dbSynced } = await persistMetadataAndSyncDb({
+        extension,
+        media,
+        repository,
+        session,
+        tags: undefined,
+        rating: ratingInfo.value,
+      });
 
-    return {
-      saved: true,
-      dbSynced,
-      originalPath: updated.relativePath,
-      origin: updated.origin,
-      rating: updated.activeRating ?? 0,
-      tags: updated.activeTags,
-    };
+      return {
+        saved: true,
+        dbSynced,
+        originalPath: updated.relativePath,
+        origin: updated.origin,
+        rating: updated.activeRating ?? 0,
+        tags: updated.activeTags,
+      };
+    } catch (err) {
+      if (err && err.isExtensionError) throw err;
+      const msg = (err && err.message) || String(err);
+      extension.Logger.warn(`Rating write failed: ${msg}`);
+      throw createExtensionError(500, 'Failed to save rating.');
+    }
   };
 
   extension.RESTApi.put.mediaJsonResponse(
     ['/xmp/rating/*mediaPath'],
-    minRole,
+    routeMinRole,
     false,
     handleRatingWrite
   );
   extension.RESTApi.post.mediaJsonResponse(
     ['/xmp/rating/*mediaPath'],
-    minRole,
+    routeMinRole,
     false,
     handleRatingWrite
   );
@@ -1239,7 +1343,7 @@ const registerTagActions = (extension, options = {}) => {
   // All paths are checked against the requesting user's session projection.
   extension.RESTApi.post.jsonResponse(
     ['/xmp/batch'],
-    minRole,
+    routeMinRole,
     async ({ session, user, body }) => {
       enforceCurrentMinRole(user, session);
       const obj =
@@ -1257,11 +1361,16 @@ const registerTagActions = (extension, options = {}) => {
         if (typeof rawItem !== 'string') {
           throw createExtensionError(400, '"items" entries must be path strings.');
         }
-        const cleaned = rawItem.replace(/\\/g, '/').trim();
-        if (!cleaned) continue;
-        if (/[\u0000-\u001f\u007f]/.test(cleaned) || cleaned.split('/').includes('..')) {
+        if (/[\u0000-\u001f\u007f]/.test(rawItem)) {
           throw createExtensionError(400, 'Invalid media path in "items".');
         }
+        let cleaned;
+        try {
+          cleaned = normalizeRelativeMediaPath(rawItem);
+        } catch {
+          throw createExtensionError(400, 'Invalid media path in "items".');
+        }
+        if (!cleaned) continue;
         if (!seenPaths.has(cleaned)) {
           seenPaths.add(cleaned);
           uniquePaths.push(cleaned);
@@ -1290,18 +1399,50 @@ const registerTagActions = (extension, options = {}) => {
         );
       }
 
-      // Projection-checked bulk media lookup (rejects if any path is hidden/missing)
-      const mediaList = await extension.gallery.getMediaList(
-        session,
-        uniquePaths
-      );
+      // Projection-checked bulk lookup with binary-split isolation so a single
+      // missing or inaccessible path does not abort the entire batch.
+      const lookupVisibleMap = async (paths) => {
+        if (faceEngine && typeof faceEngine.getVisibleMediaMap === 'function') {
+          return faceEngine.getVisibleMediaMap(session, paths);
+        }
+        const map = new Map();
+        const resolveChunk = async (chunk) => {
+          if (chunk.length === 0) return;
+          try {
+            const list = await extension.gallery.getMediaList(session, chunk);
+            for (const m of Array.isArray(list) ? list : []) {
+              const rel = getRelativeMediaPath(m);
+              if (rel) map.set(rel, m);
+            }
+          } catch {
+            if (chunk.length === 1) return;
+            const mid = Math.floor(chunk.length / 2);
+            await resolveChunk(chunk.slice(0, mid));
+            await resolveChunk(chunk.slice(mid));
+          }
+        };
+        await resolveChunk(paths);
+        return map;
+      };
+
+      const mediaByPath = await lookupVisibleMap(uniquePaths);
       const repository = extension.gallery.getMediaRepository(session);
 
-      const results = [];
+      const results = new Array(uniquePaths.length);
       let savedCount = 0;
       let failedCount = 0;
 
-      for (const media of mediaList) {
+      await runWithConcurrency(uniquePaths, 4, async (reqPath, idx) => {
+        const media = mediaByPath.get(reqPath);
+        if (!media) {
+          failedCount += 1;
+          results[idx] = {
+            path: reqPath,
+            saved: false,
+            error: 'Media not found or not accessible.',
+          };
+          return;
+        }
         const mediaPath = getRelativeMediaPath(media);
         try {
           const { updated, dbSynced } = await persistMetadataAndSyncDb({
@@ -1316,25 +1457,25 @@ const registerTagActions = (extension, options = {}) => {
             rating: parsed.rating,
           });
           savedCount += 1;
-          results.push({
+          results[idx] = {
             path: mediaPath,
             saved: true,
             dbSynced,
             tags: updated.activeTags,
             rating: updated.activeRating ?? 0,
-          });
+          };
         } catch (err) {
           failedCount += 1;
-          results.push({
+          results[idx] = {
             path: mediaPath,
             saved: false,
             error:
               err && err.isExtensionError
                 ? err.message
                 : 'Failed to update photo metadata.',
-          });
+          };
         }
-      }
+      });
 
       return {
         saved: savedCount,
@@ -1347,7 +1488,7 @@ const registerTagActions = (extension, options = {}) => {
   // Pending face confirmation overview (grouped by known person + unknown clusters)
   extension.RESTApi.get.jsonResponse(
     ['/xmp/faces-review'],
-    minRole,
+    routeMinRole,
     async ({ session, user, query }) => {
       enforceCurrentMinRole(user, session);
       if (!faceEngine) {
@@ -1372,9 +1513,13 @@ const registerTagActions = (extension, options = {}) => {
           : undefined;
       const limit =
         query && query.limit !== undefined ? Number(query.limit) : 500;
+      const fresh = Boolean(
+        query && (query.fresh === '1' || query.fresh === 'true')
+      );
       const overview = await faceEngine.getPendingReviewOverview(session, {
         person,
         limit,
+        fresh,
       });
       return {
         extensionVersion: EXTENSION_VERSION,
@@ -1387,7 +1532,7 @@ const registerTagActions = (extension, options = {}) => {
   // Writes standard MWG-RS XMP sidecars and syncs DB only for confirmed items.
   extension.RESTApi.post.jsonResponse(
     ['/xmp/faces-review/decide'],
-    minRole,
+    routeMinRole,
     async ({ session, user, body }) => {
       enforceCurrentMinRole(user, session);
       if (!faceEngine) {
@@ -1420,25 +1565,70 @@ const registerTagActions = (extension, options = {}) => {
       const config = cfg();
       const delim = '|';
 
+      const pathGroups = Array.from(byPath.entries());
       let confirmedCount = 0;
       let dismissedCount = 0;
       let failedCount = 0;
-      const results = [];
+      const results = new Array(pathGroups.length);
 
-      for (const [relPath, group] of byPath.entries()) {
+      await runWithConcurrency(pathGroups, 4, async ([relPath, group], idx) => {
         const media = mediaByPath.get(relPath);
         if (!media) {
-          failedCount += group.confirms.length + group.dismissIds.length;
-          results.push({
+          const failedIds = [
+            ...group.confirms.map((c) => c.id),
+            ...group.dismissIds,
+          ];
+          failedCount += failedIds.length;
+          results[idx] = {
             relativePath: relPath,
             ok: false,
+            succeededIds: [],
+            failedIds,
             error: 'Media not found or not accessible.',
-          });
-          continue;
+          };
+          return;
         }
 
         try {
           await withPhotoLock(relPath, async () => {
+            if (group.confirms.length === 0) {
+              // Dismiss-only fast path: skip disk/XMP reads and keep prototypes warm
+              let actualDismissed = 0;
+              if (typeof faceEngine.dismissFacesOnly === 'function') {
+                const dismissRes = faceEngine.dismissFacesOnly(relPath, group.dismissIds);
+                actualDismissed =
+                  dismissRes && Number.isFinite(dismissRes.dismissedCount)
+                    ? dismissRes.dismissedCount
+                    : 0;
+              } else {
+                const resolved = await readPhotoXmp(
+                  extension.paths.ImageFolder,
+                  relPath,
+                  config,
+                  extractMediaKeywords(media, delim),
+                  extractMediaRating(media),
+                  getMediaDimensions(media)
+                );
+                faceEngine.onFacesSaved(
+                  media,
+                  relPath,
+                  faceEngine.collectConfirmedRegions(media, resolved),
+                  group.dismissIds
+                );
+                actualDismissed = group.dismissIds.length;
+              }
+              dismissedCount += actualDismissed;
+              results[idx] = {
+                relativePath: relPath,
+                ok: true,
+                confirmed: 0,
+                dismissed: actualDismissed,
+                succeededIds: [...group.dismissIds],
+                failedIds: [],
+              };
+              return;
+            }
+
             const resolved = await readPhotoXmp(
               extension.paths.ImageFolder,
               relPath,
@@ -1452,29 +1642,12 @@ const registerTagActions = (extension, options = {}) => {
               resolved
             );
 
-            if (group.confirms.length === 0) {
-              // Dismiss-only: mark dismissed in store without touching XMP sidecar
-              faceEngine.onFacesSaved(
-                media,
-                relPath,
-                existingRegions,
-                group.dismissIds
-              );
-              dismissedCount += group.dismissIds.length;
-              results.push({
-                relativePath: relPath,
-                ok: true,
-                confirmed: 0,
-                dismissed: group.dismissIds.length,
-              });
-              return;
-            }
-
             const additions = [];
+            const missingConfirmIds = [];
             for (const c of group.confirms) {
               const stored = faceEngine.getStoredFaceById(relPath, c.id);
               if (!stored) {
-                failedCount += 1;
+                missingConfirmIds.push(c.id);
                 continue;
               }
               additions.push({
@@ -1488,25 +1661,52 @@ const registerTagActions = (extension, options = {}) => {
             }
 
             if (additions.length === 0) {
+              let actualDismissed = 0;
               if (group.dismissIds.length > 0) {
-                faceEngine.onFacesSaved(
-                  media,
-                  relPath,
-                  existingRegions,
-                  group.dismissIds
-                );
-                dismissedCount += group.dismissIds.length;
+                if (typeof faceEngine.dismissFacesOnly === 'function') {
+                  const dismissRes = faceEngine.dismissFacesOnly(relPath, group.dismissIds);
+                  actualDismissed =
+                    dismissRes && Number.isFinite(dismissRes.dismissedCount)
+                      ? dismissRes.dismissedCount
+                      : 0;
+                } else {
+                  faceEngine.onFacesSaved(
+                    media,
+                    relPath,
+                    existingRegions,
+                    group.dismissIds
+                  );
+                  actualDismissed = group.dismissIds.length;
+                }
+                dismissedCount += actualDismissed;
               }
-              results.push({
+              failedCount += missingConfirmIds.length;
+              results[idx] = {
                 relativePath: relPath,
-                ok: group.dismissIds.length > 0,
+                ok: group.dismissIds.length > 0 && missingConfirmIds.length === 0,
                 confirmed: 0,
-                dismissed: group.dismissIds.length,
-              });
+                dismissed: actualDismissed,
+                succeededIds: [...group.dismissIds],
+                failedIds: missingConfirmIds,
+              };
               return;
             }
 
-            const mergedRegions = [...existingRegions, ...additions];
+            // Deduplicate overlapping additions and replace any overlapping existing
+            // region so concurrent confirmations under different names never duplicate boxes.
+            const dedupedAdditions = [];
+            const droppedOverlapIds = [];
+            for (const add of additions) {
+              if (!dedupedAdditions.some((prev) => isOverlappingFaceBox(prev, add))) {
+                dedupedAdditions.push(add);
+              } else {
+                droppedOverlapIds.push(add.id);
+              }
+            }
+            const keptExisting = existingRegions.filter(
+              (ex) => !dedupedAdditions.some((add) => isOverlappingFaceBox(ex, add))
+            );
+            const mergedRegions = [...keptExisting, ...dedupedAdditions];
             await persistMetadataAndSyncDbUnlocked({
               extension,
               faceEngine,
@@ -1521,27 +1721,40 @@ const registerTagActions = (extension, options = {}) => {
               preloadedCurrent: resolved,
             });
 
-            confirmedCount += additions.length;
+            const failedConfirmIds = [...missingConfirmIds, ...droppedOverlapIds];
+            confirmedCount += dedupedAdditions.length;
             dismissedCount += group.dismissIds.length;
-            results.push({
+            failedCount += failedConfirmIds.length;
+            results[idx] = {
               relativePath: relPath,
-              ok: true,
-              confirmed: additions.length,
+              ok: failedConfirmIds.length === 0,
+              confirmed: dedupedAdditions.length,
               dismissed: group.dismissIds.length,
-            });
+              succeededIds: [
+                ...dedupedAdditions.map((a) => a.id),
+                ...group.dismissIds,
+              ],
+              failedIds: failedConfirmIds,
+            };
           });
         } catch (err) {
-          failedCount += group.confirms.length + group.dismissIds.length;
-          results.push({
+          const failedIds = [
+            ...group.confirms.map((c) => c.id),
+            ...group.dismissIds,
+          ];
+          failedCount += failedIds.length;
+          results[idx] = {
             relativePath: relPath,
             ok: false,
+            succeededIds: [],
+            failedIds,
             error:
               err && err.isExtensionError
                 ? err.message
                 : 'Failed to save face confirmation.',
-          });
+          };
         }
-      }
+      });
 
       return {
         confirmed: confirmedCount,
@@ -1555,7 +1768,7 @@ const registerTagActions = (extension, options = {}) => {
   // Restore previously dismissed faces back to pending review ('matched' or 'all')
   extension.RESTApi.post.jsonResponse(
     ['/xmp/faces-review/restore-dismissed'],
-    minRole,
+    routeMinRole,
     async ({ session, user, body }) => {
       enforceCurrentMinRole(user, session);
       if (!faceEngine) {
@@ -1568,12 +1781,12 @@ const registerTagActions = (extension, options = {}) => {
     }
   );
 
-  // Safely prune face-store entries whose photos no longer exist on disk
+  // Safely prune face-store entries whose photos no longer exist on disk (Admin only)
   extension.RESTApi.post.jsonResponse(
     ['/xmp/faces-review/cleanup'],
-    minRole,
+    4,
     async ({ session, user }) => {
-      enforceCurrentMinRole(user, session);
+      enforceAdminRole(user, session);
       if (!faceEngine) {
         throw createExtensionError(400, 'Face recognition engine is unavailable.');
       }
@@ -1581,12 +1794,12 @@ const registerTagActions = (extension, options = {}) => {
     }
   );
 
-  // Reset a transient worker error so recognition can resume immediately
+  // Reset a transient worker error so recognition can resume immediately (Admin only)
   extension.RESTApi.post.jsonResponse(
     ['/xmp/faces-review/reset-worker'],
-    minRole,
+    4,
     async ({ session, user }) => {
-      enforceCurrentMinRole(user, session);
+      enforceAdminRole(user, session);
       if (!faceEngine) {
         throw createExtensionError(400, 'Face recognition engine is unavailable.');
       }
@@ -1650,7 +1863,9 @@ const registerTagActions = (extension, options = {}) => {
         media,
         repository,
         session,
-        tags: parsed.tags ?? [],
+        tags: parsed.tags,
+        addTags: parsed.addTags,
+        removeTags: parsed.removeTags,
         newlyAdded: parsed.newlyAdded,
         rating: parsed.rating,
         faces: parsed.faces,

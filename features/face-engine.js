@@ -175,7 +175,12 @@ class FaceRecognitionEngine {
     this.lastJobError = null;
     this.alpineUnsupported = isAlpineLinux();
     this.overviewCache = new Map();
+    this.overviewInFlight = new Map();
+    this.overviewCacheGen = 0;
+    this.overviewFreshSeqByKey = new Map();
     this.visibilityCache = new Map();
+    this.allowedPersonsCache = new Map();
+    this.matchCache = new Map();
   }
 
   getSessionCacheKey(session) {
@@ -201,6 +206,7 @@ class FaceRecognitionEngine {
     for (const sessionMap of this.visibilityCache.values()) {
       sessionMap.delete(relativePath);
     }
+    this.overviewCacheGen += 1;
     this.overviewCache.clear();
   }
 
@@ -368,7 +374,13 @@ class FaceRecognitionEngine {
     if (!gallery || typeof gallery.getPersons !== 'function') {
       return null;
     }
+    const sessionKey = this.getSessionCacheKey(session);
+    const cached = this.allowedPersonsCache.get(sessionKey);
+    if (cached && Date.now() - cached.ts < 15000) {
+      return cached.allowed;
+    }
     const allowed = new Set();
+    let succeeded = false;
     try {
       const dbPersons = await gallery.getPersons(session);
       if (Array.isArray(dbPersons)) {
@@ -377,10 +389,36 @@ class FaceRecognitionEngine {
           if (name) allowed.add(name.toLowerCase());
         }
       }
+      succeeded = true;
     } catch {
       // Fail closed for non-Admin sessions if person projection lookup fails
     }
+    if (succeeded) {
+      if (this.allowedPersonsCache.size >= VISIBILITY_CACHE_MAX_SESSIONS) {
+        const oldestKey = this.allowedPersonsCache.keys().next().value;
+        this.allowedPersonsCache.delete(oldestKey);
+      }
+      this.allowedPersonsCache.set(sessionKey, { ts: Date.now(), allowed });
+    }
     return allowed;
+  }
+
+  getCachedMatchBucket(threshold, allowedLowerNames, sessionKey) {
+    const allowedKey =
+      allowedLowerNames instanceof Set
+        ? `${sessionKey}:${Array.from(allowedLowerNames).sort().join('\0')}`
+        : '*';
+    const bucketKey = `${this.store.getPrototypesVersion()}|${threshold}|${allowedKey}`;
+    let bucket = this.matchCache.get(bucketKey);
+    if (!bucket) {
+      if (this.matchCache.size >= 4) {
+        const oldestKey = this.matchCache.keys().next().value;
+        this.matchCache.delete(oldestKey);
+      }
+      bucket = new Map();
+      this.matchCache.set(bucketKey, bucket);
+    }
+    return bucket;
   }
 
   async getFileFingerprint(relativePath) {
@@ -568,23 +606,89 @@ class FaceRecognitionEngine {
       ? analysis.extraEmbeddings
       : [];
 
-    const storeEntries = existingConfirmed.map((region, i) => {
-      const found = extraEmbeddings.find((e) => e.id === `existing_${i}`);
-      return {
-        source: 'xmp',
-        status: 'confirmed',
-        personName: region.name,
-        x: region.x,
-        y: region.y,
-        w: region.w,
-        h: region.h,
-        detScore: 1.0,
-        embedding: found && found.aligned !== false ? found.embedding : null,
-      };
-    });
+    const storeEntries = this.mergeScanEntriesWithLiveStore(
+      relativePath,
+      existingConfirmed,
+      detectedFaces,
+      extraEmbeddings
+    );
+    this.store.storeScanResults(relativePath, storeEntries);
+    this.store.markPhotoScanned(relativePath, mtimeMs, fileSize, true);
+  }
 
+  mergeScanEntriesWithLiveStore(
+    relativePath,
+    baseConfirmed,
+    detectedFaces,
+    extraEmbeddings
+  ) {
+    const liveEntries = this.store.getFacesForPhoto(relativePath);
+    const liveConfirmed = liveEntries.filter((e) => e.status === 'confirmed');
+    const liveDismissed = liveEntries.filter((e) => e.status === 'dismissed');
+
+    const usedLiveIds = new Set();
+    const mergedConfirmed = [];
+
+    for (let i = 0; i < baseConfirmed.length; i++) {
+      const region = baseConfirmed[i];
+      const found = extraEmbeddings.find((e) => e.id === `existing_${i}`);
+      const freshEmb = found && found.aligned !== false ? found.embedding : null;
+      const liveMatch = liveConfirmed.find(
+        (lc) => !usedLiveIds.has(lc.id) && faceBoxIoU(lc, region) >= 0.45
+      );
+      if (liveMatch) {
+        usedLiveIds.add(liveMatch.id);
+        mergedConfirmed.push({
+          id: liveMatch.id,
+          source: liveMatch.source || 'xmp',
+          status: 'confirmed',
+          personName: liveMatch.personName || region.name,
+          x: liveMatch.x,
+          y: liveMatch.y,
+          w: liveMatch.w,
+          h: liveMatch.h,
+          detScore: liveMatch.detScore ?? 1.0,
+          embedding: liveMatch.embedding || freshEmb,
+        });
+      } else {
+        mergedConfirmed.push({
+          source: 'xmp',
+          status: 'confirmed',
+          personName: region.name,
+          x: region.x,
+          y: region.y,
+          w: region.w,
+          h: region.h,
+          detScore: 1.0,
+          embedding: freshEmb,
+        });
+      }
+    }
+
+    // Preserve any faces confirmed concurrently while ONNX inference was running
+    for (const lc of liveConfirmed) {
+      if (!usedLiveIds.has(lc.id)) {
+        mergedConfirmed.push({
+          id: lc.id,
+          source: lc.source || 'manual',
+          status: 'confirmed',
+          personName: lc.personName,
+          x: lc.x,
+          y: lc.y,
+          w: lc.w,
+          h: lc.h,
+          detScore: lc.detScore ?? 1.0,
+          embedding: lc.embedding,
+        });
+      }
+    }
+
+    const storeEntries = [...mergedConfirmed];
     for (const det of detectedFaces) {
-      if (existingConfirmed.some((c) => isOverlappingConfirmedBox(det, c))) {
+      if (mergedConfirmed.some((c) => isOverlappingConfirmedBox(det, c))) {
+        continue;
+      }
+      if (liveDismissed.some((d) => isOverlappingFaceBox(det, d))) {
         continue;
       }
       storeEntries.push({
@@ -599,9 +703,7 @@ class FaceRecognitionEngine {
         embedding: det.embedding,
       });
     }
-
-    this.store.storeScanResults(relativePath, storeEntries);
-    this.store.markPhotoScanned(relativePath, mtimeMs, fileSize, true);
+    return storeEntries;
   }
 
   /**
@@ -745,38 +847,14 @@ class FaceRecognitionEngine {
       ? analysis.extraEmbeddings
       : [];
 
-    const storeEntries = savedConfirmed.map((region, i) => {
-      const found = extraEmbeddings.find((e) => e.id === `existing_${i}`);
-      return {
-        source: 'xmp',
-        status: 'confirmed',
-        personName: region.name,
-        x: region.x,
-        y: region.y,
-        w: region.w,
-        h: region.h,
-        detScore: 1.0,
-        embedding: found && found.aligned !== false ? found.embedding : null,
-      };
-    });
-
-    for (const det of detectedFaces) {
-      if (savedConfirmed.some((c) => isOverlappingConfirmedBox(det, c))) {
-        continue;
-      }
-      storeEntries.push({
-        source: 'detected',
-        status: 'pending',
-        personName: null,
-        x: det.x,
-        y: det.y,
-        w: det.w,
-        h: det.h,
-        detScore: det.score,
-        embedding: det.embedding,
-      });
-    }
-
+    // Merge synchronously with live store right before saving so concurrent
+    // confirmations, renames, or dismissals made during ONNX inference are preserved.
+    const storeEntries = this.mergeScanEntriesWithLiveStore(
+      relativePath,
+      savedConfirmed,
+      detectedFaces,
+      extraEmbeddings
+    );
     this.store.storeScanResults(relativePath, storeEntries);
     const { mtimeMs, fileSize } = await this.getFileFingerprint(relativePath);
     this.store.markPhotoScanned(relativePath, mtimeMs, fileSize, true);
@@ -938,8 +1016,63 @@ class FaceRecognitionEngine {
   }
 
   async getPhotoFacesForSession(session, media, resolvedXmp) {
+    const cfg = this.getConfig();
+    if (!cfg.enableFaceRecognition) {
+      return this.getPhotoFaces(media, resolvedXmp, null);
+    }
+    const relativePath =
+      (resolvedXmp && resolvedXmp.relativePath) ||
+      getRelativePathFromMedia(media);
+    if (!relativePath || !this.store.hasPendingFacesForPhoto(relativePath)) {
+      return this.getPhotoFaces(media, resolvedXmp, null);
+    }
     const allowedLowerNames = await this.getAllowedPersonNamesForSession(session);
     return this.getPhotoFaces(media, resolvedXmp, allowedLowerNames);
+  }
+
+  /**
+   * Fast dismiss-only path that skips reading XMP sidecars and avoids
+   * invalidating learned person prototypes or match caches.
+   */
+  dismissFacesOnly(relativePath, dismissedFaceIds = []) {
+    const cfg = this.getConfig();
+    if (!cfg.enableFaceRecognition || !Array.isArray(dismissedFaceIds) || dismissedFaceIds.length === 0) {
+      return { dismissedCount: 0, updatedCount: 0 };
+    }
+    const res = this.store.dismissFacesById(relativePath, dismissedFaceIds);
+    let totalDismissed = res.dismissedCount;
+    let totalUpdated = res.updatedCount;
+
+    if (totalDismissed < dismissedFaceIds.length) {
+      const targetNorm = String(relativePath || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+      const altIdsByPath = new Map();
+      for (const dimId of dismissedFaceIds) {
+        const found = this.store.getFaceByIdAnyPath(dimId);
+        if (!found || found.status === 'dismissed') continue;
+        const foundNorm = String(found.relativePath || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+        if (foundNorm === targetNorm && found.relativePath !== relativePath) {
+          let list = altIdsByPath.get(found.relativePath);
+          if (!list) {
+            list = [];
+            altIdsByPath.set(found.relativePath, list);
+          }
+          list.push(dimId);
+        }
+      }
+      for (const [altPath, ids] of altIdsByPath.entries()) {
+        const altRes = this.store.dismissFacesById(altPath, ids);
+        totalDismissed += altRes.dismissedCount;
+        totalUpdated += altRes.updatedCount;
+        if (altRes.updatedCount > 0) {
+          this.invalidateCachedPath(altPath);
+        }
+      }
+    }
+
+    if (totalUpdated > 0) {
+      this.invalidateCachedPath(relativePath);
+    }
+    return { dismissedCount: totalDismissed, updatedCount: totalUpdated };
   }
 
   /**
@@ -1004,6 +1137,7 @@ class FaceRecognitionEngine {
       );
       this.invalidateCachedPath(altPath);
     }
+    this.allowedPersonsCache.clear();
     this.invalidateCachedPath(relativePath);
 
     const { yunetPath, sfacePath } = this.models.getPaths();
@@ -1028,9 +1162,15 @@ class FaceRecognitionEngine {
         })
         .then((res) => {
           if (res && Array.isArray(res.results) && res.results.length > 0) {
-            const alignedResults = res.results.filter(
-              (r) => r && r.aligned !== false && r.embedding
-            );
+            const boxById = new Map(missingEmbeddingBoxes.map((b) => [b.id, b]));
+            const alignedResults = res.results
+              .filter((r) => r && r.aligned !== false && r.embedding)
+              .map((r) => {
+                const orig = boxById.get(r.id);
+                return orig
+                  ? { ...r, x: orig.x, y: orig.y, w: orig.w, h: orig.h }
+                  : r;
+              });
             if (alignedResults.length > 0) {
               this.store.updateFaceEmbeddings(relativePath, alignedResults);
             }
@@ -1183,7 +1323,15 @@ class FaceRecognitionEngine {
       }
     }
 
+    const normalizePathKey = (p) =>
+      String(p || '')
+        .replace(/\\/g, '/')
+        .replace(/^\/+/, '')
+        .replace(/^\.\//, '')
+        .toLowerCase();
+
     const resolvedNow = new Map();
+    const resolvedNowByLower = new Map();
     const resolveBatch = async (batch) => {
       if (batch.length === 0) return;
       try {
@@ -1194,6 +1342,10 @@ class FaceRecognitionEngine {
             if (rel) {
               visible.set(rel, m);
               resolvedNow.set(rel, m);
+              const lowerKey = normalizePathKey(rel);
+              if (lowerKey && !resolvedNowByLower.has(lowerKey)) {
+                resolvedNowByLower.set(lowerKey, m);
+              }
             }
           }
         }
@@ -1206,9 +1358,11 @@ class FaceRecognitionEngine {
     };
 
     const CHUNK_SIZE = 100;
+    const chunks = [];
     for (let i = 0; i < toQuery.length; i += CHUNK_SIZE) {
-      await resolveBatch(toQuery.slice(i, i + CHUNK_SIZE));
+      chunks.push(toQuery.slice(i, i + CHUNK_SIZE));
     }
+    await runWithConcurrency(chunks, 4, resolveBatch);
 
     const cacheTs = Date.now();
     for (const rel of toQuery) {
@@ -1216,10 +1370,13 @@ class FaceRecognitionEngine {
         const oldestPath = sessionCache.keys().next().value;
         sessionCache.delete(oldestPath);
       }
-      if (resolvedNow.has(rel)) {
+      const matchedMedia =
+        resolvedNow.get(rel) ?? resolvedNowByLower.get(normalizePathKey(rel));
+      if (matchedMedia !== undefined) {
+        visible.set(rel, matchedMedia);
         sessionCache.set(rel, {
           present: true,
-          media: resolvedNow.get(rel),
+          media: matchedMedia,
           ts: cacheTs,
         });
       } else {
@@ -1270,15 +1427,39 @@ class FaceRecognitionEngine {
         : null;
     const cfg = this.getConfig();
 
-    const cacheKey = `${this.getSessionCacheKey(session)}|r=${this.store.getDataRevision()}|p=${personFilter || ''}|l=${unknownLimit}|dt=${cfg.faceDetectionThreshold}|mt=${cfg.faceMatchThreshold}|dn=${cfg.detectNewFacesOnTaggedPhotos ? 1 : 0}`;
-    const cachedOverview = this.overviewCache.get(cacheKey);
-    if (cachedOverview && Date.now() - cachedOverview.ts < OVERVIEW_CACHE_TTL_MS) {
-      return {
-        ...cachedOverview.data,
-        ...statusInfo,
-      };
+    const forceFresh = Boolean(options.fresh);
+    const allowedLowerNames = await this.getAllowedPersonNamesForSession(session);
+    const allowedKey =
+      allowedLowerNames instanceof Set
+        ? Array.from(allowedLowerNames).sort().join('\0')
+        : '*';
+    const cacheKey = `${this.getSessionCacheKey(session)}|r=${this.store.getDataRevision()}|p=${personFilter || ''}|l=${unknownLimit}|dt=${cfg.faceDetectionThreshold}|mt=${cfg.faceMatchThreshold}|dn=${cfg.detectNewFacesOnTaggedPhotos ? 1 : 0}|a=${allowedKey}`;
+    if (forceFresh) {
+      this.overviewCache.delete(cacheKey);
+      this.overviewFreshSeqByKey.set(
+        cacheKey,
+        (this.overviewFreshSeqByKey.get(cacheKey) || 0) + 1
+      );
+    } else {
+      const cachedOverview = this.overviewCache.get(cacheKey);
+      if (cachedOverview && Date.now() - cachedOverview.ts < OVERVIEW_CACHE_TTL_MS) {
+        return {
+          ...cachedOverview.data,
+          ...statusInfo,
+        };
+      }
+      if (this.overviewInFlight.has(cacheKey)) {
+        const shared = await this.overviewInFlight.get(cacheKey);
+        return {
+          ...shared,
+          ...this.getStatus(),
+        };
+      }
     }
+    const runSeq = this.overviewFreshSeqByKey.get(cacheKey) || 0;
+    const runGen = this.overviewCacheGen;
 
+    const computeOverview = async () => {
     // Fetch ALL pending faces (up to 50k) so known people always show every
     // matching photo in a single pass instead of trickling in waves.
     const rawPending = this.store.getAllPendingFaces(50000);
@@ -1290,16 +1471,16 @@ class FaceRecognitionEngine {
     for (const kp of knownPeople) {
       confirmedCountByLower.set(kp.name.toLowerCase(), kp.count || 0);
     }
-    const allowedLowerNames = await this.getAllowedPersonNamesForSession(session);
+    const matchBucket = this.getCachedMatchBucket(
+      statusInfo.threshold,
+      allowedLowerNames,
+      this.getSessionCacheKey(session)
+    );
 
     // Phase 1 (pure in-memory): filter store-dismissed/confirmed entries and match
     // embeddings so we only query gallery visibility for surviving candidates.
     const matchedCandidates = [];
-    const unknownCandidates = [];
-    const unknownCandidateCap = personFilter
-      ? 0
-      : Math.min(5000, Math.max(unknownLimit * 2, 1200));
-    let totalUnknownPhase1 = 0;
+    const allUnknownCandidates = [];
 
     for (const entry of rawPending) {
       if (!isPlausiblePendingFace(entry, cfg.faceDetectionThreshold)) {
@@ -1325,13 +1506,26 @@ class FaceRecognitionEngine {
         continue;
       }
 
-      const match = entry.embedding
-        ? this.store.matchEmbedding(
+      let match;
+      if (!entry.embedding) {
+        match = { suggestedName: null, confidence: 0, candidates: [] };
+      } else {
+        const cachedMatch = matchBucket.get(entry.id);
+        if (cachedMatch && cachedMatch.updatedAt === entry.updatedAt) {
+          match = cachedMatch.match;
+        } else {
+          match = this.store.matchEmbedding(
             entry.embedding,
             statusInfo.threshold,
             allowedLowerNames
-          )
-        : { suggestedName: null, confidence: 0, candidates: [] };
+          );
+          if (matchBucket.size >= 10000) {
+            const oldestEntry = matchBucket.keys().next().value;
+            if (oldestEntry !== undefined) matchBucket.delete(oldestEntry);
+          }
+          matchBucket.set(entry.id, { updatedAt: entry.updatedAt, match });
+        }
+      }
 
       if (match.suggestedName) {
         if (personFilter && match.suggestedName.toLowerCase() !== personFilter) {
@@ -1339,16 +1533,17 @@ class FaceRecognitionEngine {
         }
         matchedCandidates.push({ entry, match });
       } else if (!personFilter) {
-        totalUnknownPhase1 += 1;
-        if (unknownCandidates.length < unknownCandidateCap) {
-          unknownCandidates.push({ entry, match });
-        }
+        allUnknownCandidates.push({ entry, match });
       }
     }
 
+    const totalUnknownPhase1 = allUnknownCandidates.length;
+    const unknownBatchSize = Math.min(2000, Math.max(unknownLimit + 150, 650));
+    const initialUnknownSlice = allUnknownCandidates.slice(0, unknownBatchSize);
+
     const candidatePaths = [];
     for (const item of matchedCandidates) candidatePaths.push(item.entry.relativePath);
-    for (const item of unknownCandidates) candidatePaths.push(item.entry.relativePath);
+    for (const item of initialUnknownSlice) candidatePaths.push(item.entry.relativePath);
     const visibleMap = await this.getVisibleMediaMap(session, candidatePaths);
 
     const dbConfirmedCache = new Map();
@@ -1421,27 +1616,62 @@ class FaceRecognitionEngine {
     }
 
     let checkedUnknownCandidates = 0;
-    for (const { entry, match } of unknownCandidates) {
-      if (unknownEntries.length >= unknownLimit) break;
-      checkedUnknownCandidates += 1;
-      if (!isEntryAllowedByDb(entry)) continue;
-      const media = visibleMap.get(entry.relativePath);
-      const isVideo = isVideoPathOrMedia(media, entry.relativePath);
-      unknownEntries.push({
-        id: entry.id,
-        relativePath: entry.relativePath,
-        mediaType: isVideo ? 'video' : 'photo',
-        x: entry.x,
-        y: entry.y,
-        w: entry.w,
-        h: entry.h,
-        detScore: Math.round((entry.detScore || 0) * 1000) / 1000,
-        confidence: match.confidence,
-        candidates: match.candidates,
-        updatedAt: entry.updatedAt || 0,
-        suggestedName: null,
-        embedding: entry.embedding,
-      });
+    const consumeUnknownSlice = (slice) => {
+      for (const { entry, match } of slice) {
+        if (unknownEntries.length >= unknownLimit) break;
+        checkedUnknownCandidates += 1;
+        if (!isEntryAllowedByDb(entry)) continue;
+        const media = visibleMap.get(entry.relativePath);
+        const isVideo = isVideoPathOrMedia(media, entry.relativePath);
+        unknownEntries.push({
+          id: entry.id,
+          relativePath: entry.relativePath,
+          mediaType: isVideo ? 'video' : 'photo',
+          x: entry.x,
+          y: entry.y,
+          w: entry.w,
+          h: entry.h,
+          detScore: Math.round((entry.detScore || 0) * 1000) / 1000,
+          confidence: match.confidence,
+          candidates: match.candidates,
+          updatedAt: entry.updatedAt || 0,
+          suggestedName: null,
+          embedding: entry.embedding,
+        });
+      }
+    };
+
+    consumeUnknownSlice(initialUnknownSlice);
+
+    // If earlier candidates were filtered out (e.g. restricted user or already-tagged photos),
+    // continue scanning subsequent batches so visible unknown faces remain reachable.
+    let nextBatchOffset = initialUnknownSlice.length;
+    const maxExtraBatches = 8;
+    let extraBatches = 0;
+    while (
+      unknownEntries.length < unknownLimit &&
+      nextBatchOffset < allUnknownCandidates.length &&
+      extraBatches < maxExtraBatches
+    ) {
+      const nextSlice = allUnknownCandidates.slice(
+        nextBatchOffset,
+        nextBatchOffset + unknownBatchSize
+      );
+      nextBatchOffset += nextSlice.length;
+      extraBatches += 1;
+      const unseenPaths = [];
+      for (const item of nextSlice) {
+        if (!visibleMap.has(item.entry.relativePath)) {
+          unseenPaths.push(item.entry.relativePath);
+        }
+      }
+      if (unseenPaths.length > 0) {
+        const extraMap = await this.getVisibleMediaMap(session, unseenPaths);
+        for (const [k, v] of extraMap.entries()) {
+          visibleMap.set(k, v);
+        }
+      }
+      consumeUnknownSlice(nextSlice);
     }
 
     const people = Array.from(personGroups.values())
@@ -1488,9 +1718,15 @@ class FaceRecognitionEngine {
 
     const totalMatchedPending = people.reduce((acc, p) => acc + p.pendingCount, 0);
     const loadedUnknownPending = unknownEntries.length;
-    const uncheckedUnknownPhase1 = personFilter
-      ? 0
-      : Math.max(0, totalUnknownPhase1 - checkedUnknownCandidates);
+    const isAdmin = this.isAdminSession(session);
+    const uncheckedUnknownPhase1 =
+      personFilter || loadedUnknownPending === 0
+        ? 0
+        : isAdmin
+        ? Math.max(0, totalUnknownPhase1 - checkedUnknownCandidates)
+        : loadedUnknownPending >= unknownLimit
+        ? Math.max(0, totalUnknownPhase1 - checkedUnknownCandidates)
+        : 0;
     const totalUnknownPending = loadedUnknownPending + uncheckedUnknownPhase1;
 
     const overviewPayload = {
@@ -1505,12 +1741,26 @@ class FaceRecognitionEngine {
       knownPeople,
     };
 
-    if (this.overviewCache.size >= OVERVIEW_CACHE_MAX) {
-      const oldestKey = this.overviewCache.keys().next().value;
-      this.overviewCache.delete(oldestKey);
+    const latestSeq = this.overviewFreshSeqByKey.get(cacheKey) || 0;
+    if (runGen === this.overviewCacheGen && runSeq >= latestSeq) {
+      if (this.overviewCache.size >= OVERVIEW_CACHE_MAX) {
+        const oldestKey = this.overviewCache.keys().next().value;
+        this.overviewCache.delete(oldestKey);
+      }
+      this.overviewCache.set(cacheKey, { ts: Date.now(), data: overviewPayload });
     }
-    this.overviewCache.set(cacheKey, { ts: Date.now(), data: overviewPayload });
     return overviewPayload;
+    };
+
+    const runPromise = computeOverview();
+    this.overviewInFlight.set(cacheKey, runPromise);
+    try {
+      return await runPromise;
+    } finally {
+      if (this.overviewInFlight.get(cacheKey) === runPromise) {
+        this.overviewInFlight.delete(cacheKey);
+      }
+    }
   }
 
   /**
@@ -1748,6 +1998,8 @@ class FaceRecognitionEngine {
     const { removedPaths, removedFaces } = this.store.prunePaths(missingPaths);
     this.overviewCache.clear();
     this.visibilityCache.clear();
+    this.allowedPersonsCache.clear();
+    this.matchCache.clear();
     return {
       checkedPaths: trackedPaths.length,
       removedPaths,
@@ -1769,7 +2021,10 @@ class FaceRecognitionEngine {
 
   async stop() {
     this.overviewCache.clear();
+    this.overviewInFlight.clear();
     this.visibilityCache.clear();
+    this.allowedPersonsCache.clear();
+    this.matchCache.clear();
     this.models.stop();
     await this.worker.stop();
     this.store.close();

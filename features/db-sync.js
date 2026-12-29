@@ -11,7 +11,7 @@ const {
 } = require('./xmp-parser');
 
 const TAXONOMY_PAGE_SIZE = 500;
-const TAXONOMY_MAX_PAGES = 50;
+const TAXONOMY_MAX_PAGES = 200;
 const TAXONOMY_INITIAL_BUDGET_MS = 180;
 const TAXONOMY_BG_DELAY_MS = 80;
 const TAXONOMY_CACHE_TTL_MS = 15 * 60 * 1000;
@@ -21,6 +21,7 @@ const taxonomyCache = new Map();
 const taxonomyInFlight = new Map();
 const taxonomyBgTimers = new Set();
 let taxonomyGeneration = 0;
+let hierarchyVersion = 0;
 
 const KNOWN_HIERARCHIES_MAX = 5000;
 const knownHierarchiesBySession = new Map();
@@ -68,39 +69,130 @@ function rememberHierarchicalTags(tags, delimiter = '|', session = null) {
     const pathLower = norm.toLowerCase();
     if (!paths.has(pathLower)) {
       paths.set(pathLower, norm);
+      hierarchyVersion += 1;
     }
   }
 }
 
+function isRestrictedSession(session) {
+  return Boolean(
+    session &&
+      session.user &&
+      typeof session.user.role === 'number' &&
+      session.user.role < 4
+  );
+}
+
+function lookupKnownHierarchiesForLeaf(leafLower, delimiter, session) {
+  const sessionMap = getSessionHierarchyMap(session, delimiter, false);
+  const allowDefault = !isRestrictedSession(session);
+  const defaultMap =
+    session && allowDefault
+      ? getSessionHierarchyMap(null, delimiter, false)
+      : null;
+  const sessionPaths = sessionMap ? sessionMap.get(leafLower) : null;
+  const defaultPaths = defaultMap ? defaultMap.get(leafLower) : null;
+  if (sessionPaths && sessionPaths.size > 0) {
+    if (!defaultPaths || defaultPaths.size === 0) return sessionPaths;
+    const merged = new Map(defaultPaths);
+    for (const [k, v] of sessionPaths.entries()) merged.set(k, v);
+    return merged;
+  }
+  return defaultPaths && defaultPaths.size > 0 ? defaultPaths : null;
+}
+
 function expandCountsWithKnownHierarchies(counts, delimiter = '|', session = null) {
-  const map = getSessionHierarchyMap(session, delimiter, false);
   const expanded = new Map();
+  const keyByLower = new Map();
+  const addCount = (tag, delta) => {
+    const lower = tag.toLowerCase();
+    const canonical = keyByLower.get(lower) || tag;
+    if (!keyByLower.has(lower)) keyByLower.set(lower, canonical);
+    expanded.set(canonical, (expanded.get(canonical) || 0) + delta);
+  };
   for (const [tag, count] of counts.entries()) {
     const norm = normalizeHierarchicalTag(tag, delimiter);
     if (!norm) continue;
-    if (!norm.includes(delimiter) && map) {
-      const known = map.get(norm.toLowerCase());
+    if (!norm.includes(delimiter)) {
+      const known = lookupKnownHierarchiesForLeaf(
+        norm.toLowerCase(),
+        delimiter,
+        session
+      );
       if (known && known.size > 0) {
         for (const hPath of known.values()) {
-          expanded.set(hPath, (expanded.get(hPath) || 0) + count);
+          addCount(hPath, count);
         }
         continue;
       }
     }
-    expanded.set(norm, (expanded.get(norm) || 0) + count);
+    addCount(norm, count);
   }
   return expanded;
 }
 
-function clearTaxonomyCache() {
+function getCachedExpandedCounts(entry, delimiter, session) {
+  if (
+    entry.expandedMap &&
+    entry.expandedCountsVersion === entry.countsVersion &&
+    entry.expandedHierarchyVersion === hierarchyVersion
+  ) {
+    return entry.expandedMap;
+  }
+  const expanded = expandCountsWithKnownHierarchies(entry.counts, delimiter, session);
+  entry.expandedMap = expanded;
+  entry.expandedCountsVersion = entry.countsVersion;
+  entry.expandedHierarchyVersion = hierarchyVersion;
+  return expanded;
+}
+
+let taxonomyInvalidateTimer = null;
+
+function clearTaxonomyCache(options = {}) {
+  const preserveHierarchies = Boolean(options && options.preserveHierarchies);
+  if (taxonomyInvalidateTimer) {
+    clearTimeout(taxonomyInvalidateTimer);
+    taxonomyInvalidateTimer = null;
+  }
   taxonomyGeneration += 1;
+  if (!preserveHierarchies) {
+    hierarchyVersion += 1;
+  }
   for (const timer of taxonomyBgTimers) {
     clearTimeout(timer);
   }
   taxonomyBgTimers.clear();
   taxonomyCache.clear();
   taxonomyInFlight.clear();
-  knownHierarchiesBySession.clear();
+  if (!preserveHierarchies) {
+    knownHierarchiesBySession.clear();
+  }
+}
+
+function scheduleTaxonomyCacheInvalidation(delayMs = 500) {
+  if (taxonomyInvalidateTimer) {
+    clearTimeout(taxonomyInvalidateTimer);
+  }
+  taxonomyInvalidateTimer = setTimeout(() => {
+    taxonomyInvalidateTimer = null;
+    clearTaxonomyCache({ preserveHierarchies: true });
+  }, Math.max(50, Number(delayMs) || 500));
+  if (typeof taxonomyInvalidateTimer.unref === 'function') {
+    taxonomyInvalidateTimer.unref();
+  }
+}
+
+function ensureLowerToKey(cached) {
+  if (cached.lowerToKey instanceof Map) return cached.lowerToKey;
+  const lowerToKey = new Map();
+  for (const existing of cached.counts.keys()) {
+    const lower = existing.toLowerCase();
+    if (!lowerToKey.has(lower)) {
+      lowerToKey.set(lower, existing);
+    }
+  }
+  cached.lowerToKey = lowerToKey;
+  return lowerToKey;
 }
 
 function updateTaxonomyCacheOnSave(
@@ -109,24 +201,53 @@ function updateTaxonomyCacheOnSave(
   oldKeywords,
   newKeywords
 ) {
+  if (Array.isArray(newKeywords) && newKeywords.length > 0) {
+    rememberHierarchicalTags(newKeywords, delimiter, session);
+  }
   const key = getSessionCacheKey(session, delimiter);
   const cached = taxonomyCache.get(key);
   if (!cached) return;
 
-  const oldSet = new Set(toFlatKeywords(Array.isArray(oldKeywords) ? oldKeywords : [], delimiter));
-  const newSet = new Set(toFlatKeywords(Array.isArray(newKeywords) ? newKeywords : [], delimiter));
+  const lowerToKey = ensureLowerToKey(cached);
 
-  for (const tag of oldSet) {
-    if (!newSet.has(tag)) {
-      const next = (cached.counts.get(tag) || 1) - 1;
-      if (next <= 0) cached.counts.delete(tag);
-      else cached.counts.set(tag, next);
+  const oldByLower = new Map();
+  for (const tag of toFlatKeywords(Array.isArray(oldKeywords) ? oldKeywords : [], delimiter)) {
+    oldByLower.set(tag.toLowerCase(), tag);
+  }
+  const newByLower = new Map();
+  for (const tag of toFlatKeywords(Array.isArray(newKeywords) ? newKeywords : [], delimiter)) {
+    newByLower.set(tag.toLowerCase(), tag);
+  }
+
+  let changed = false;
+  for (const [lower] of oldByLower) {
+    if (!newByLower.has(lower)) {
+      const existingKey = lowerToKey.get(lower);
+      if (existingKey !== undefined) {
+        const next = (cached.counts.get(existingKey) || 1) - 1;
+        if (next <= 0) {
+          cached.counts.delete(existingKey);
+          lowerToKey.delete(lower);
+        } else {
+          cached.counts.set(existingKey, next);
+        }
+        changed = true;
+      }
     }
   }
-  for (const tag of newSet) {
-    if (!oldSet.has(tag)) {
-      cached.counts.set(tag, (cached.counts.get(tag) || 0) + 1);
+  for (const [lower, tag] of newByLower) {
+    if (!oldByLower.has(lower)) {
+      const existingKey = lowerToKey.get(lower) || tag;
+      if (!lowerToKey.has(lower)) {
+        lowerToKey.set(lower, existingKey);
+      }
+      cached.counts.set(existingKey, (cached.counts.get(existingKey) || 0) + 1);
+      changed = true;
     }
+  }
+  if (changed) {
+    cached.countsVersion = (cached.countsVersion || 0) + 1;
+    cached.updatedAt = Date.now();
   }
 }
 
@@ -241,9 +362,10 @@ async function syncMediaMetadataToDb(
   media,
   keywords,
   rating,
-  faceRegions = undefined
+  faceRegions = undefined,
+  session = null
 ) {
-  rememberHierarchicalTags(keywords, '|');
+  rememberHierarchicalTags(keywords, '|', session);
   // PiGallery2 natively displays and indexes flat leaf keywords (dc:subject),
   // never pipe-delimited hierarchical paths (which live in XMP lr/digiKam tags).
   const cleanKeywords = toFlatKeywords(keywords, '|');
@@ -295,7 +417,6 @@ async function collectFolderTagsForSession(extension, session, media) {
     const dir = await extension.gallery.getDirectory(session, dirPath);
     if (!dir || !Array.isArray(dir.media)) return [];
 
-    const sessionHierarchies = getSessionHierarchyMap(session, delim, false);
     const seen = new Map();
     for (const item of dir.media) {
       for (const tag of extractMediaKeywords(item, delim)) {
@@ -304,9 +425,11 @@ async function collectFolderTagsForSession(extension, session, media) {
           const lower = tag.toLowerCase();
           if (!seen.has(lower)) seen.set(lower, tag);
         } else {
-          const known = sessionHierarchies
-            ? sessionHierarchies.get(tag.toLowerCase())
-            : null;
+          const known = lookupKnownHierarchiesForLeaf(
+            tag.toLowerCase(),
+            delim,
+            session
+          );
           if (known && known.size > 0) {
             for (const hPath of known.values()) {
               const lower = hPath.toLowerCase();
@@ -325,13 +448,21 @@ async function collectFolderTagsForSession(extension, session, media) {
   }
 }
 
-function ingestBatchIntoCounts(batch, counts, delimiter) {
+function ingestBatchIntoCounts(batch, counts, delimiter, lowerToKey = null) {
+  let changed = false;
   for (const item of batch) {
     const keywords = extractMediaKeywords(item, delimiter);
     for (const tag of keywords) {
-      counts.set(tag, (counts.get(tag) || 0) + 1);
+      const lower = lowerToKey ? tag.toLowerCase() : null;
+      const key = lowerToKey ? lowerToKey.get(lower) || tag : tag;
+      if (lowerToKey && !lowerToKey.has(lower)) {
+        lowerToKey.set(lower, key);
+      }
+      counts.set(key, (counts.get(key) || 0) + 1);
+      changed = true;
     }
   }
+  return changed;
 }
 
 function scheduleBackgroundTaxonomyPages({
@@ -361,10 +492,18 @@ function scheduleBackgroundTaxonomyPages({
           entry.complete = true;
           return;
         }
-        ingestBatchIntoCounts(batch, counts, delimiter);
+        const changed = ingestBatchIntoCounts(batch, counts, delimiter, ensureLowerToKey(entry));
+        if (changed) {
+          entry.countsVersion = (entry.countsVersion || 0) + 1;
+        }
         entry.updatedAt = Date.now();
         page += 1;
-        if (batch.length < TAXONOMY_PAGE_SIZE || page >= TAXONOMY_MAX_PAGES) {
+        if (batch.length < TAXONOMY_PAGE_SIZE) {
+          entry.complete = true;
+          return;
+        }
+        if (page >= TAXONOMY_MAX_PAGES) {
+          entry.truncated = true;
           entry.complete = true;
           return;
         }
@@ -394,17 +533,28 @@ async function collectGalleryTaxonomyForSession(extension, session) {
 
   const cached = taxonomyCache.get(cacheKey);
   if (cached && now - cached.updatedAt < TAXONOMY_CACHE_TTL_MS) {
-    return expandCountsWithKnownHierarchies(cached.counts, delim, session);
+    return getCachedExpandedCounts(cached, delim, session);
   }
 
   if (taxonomyInFlight.has(cacheKey)) {
-    const shared = await taxonomyInFlight.get(cacheKey);
-    return expandCountsWithKnownHierarchies(shared, delim, session);
+    const sharedEntry = await taxonomyInFlight.get(cacheKey);
+    return getCachedExpandedCounts(sharedEntry, delim, session);
   }
 
   const gen = taxonomyGeneration;
   const loadPromise = (async () => {
     const counts = new Map();
+    const lowerToKey = new Map();
+    const entry = {
+      updatedAt: Date.now(),
+      counts,
+      lowerToKey,
+      countsVersion: 0,
+      expandedMap: null,
+      expandedCountsVersion: -1,
+      expandedHierarchyVersion: -1,
+      complete: false,
+    };
     try {
       const repo = extension.gallery.getMediaRepository(session);
       const startedAt = Date.now();
@@ -423,7 +573,9 @@ async function collectGalleryTaxonomyForSession(extension, session) {
           break;
         }
 
-        ingestBatchIntoCounts(batch, counts, delim);
+        if (ingestBatchIntoCounts(batch, counts, delim, lowerToKey)) {
+          entry.countsVersion += 1;
+        }
 
         if (batch.length < TAXONOMY_PAGE_SIZE) {
           complete = true;
@@ -436,12 +588,11 @@ async function collectGalleryTaxonomyForSession(extension, session) {
         await new Promise((resolve) => setImmediate(resolve));
       }
 
+      entry.updatedAt = Date.now();
+      entry.complete = complete;
+
       if (gen === taxonomyGeneration) {
-        taxonomyCache.set(cacheKey, {
-          updatedAt: Date.now(),
-          counts,
-          complete,
-        });
+        taxonomyCache.set(cacheKey, entry);
         while (taxonomyCache.size > TAXONOMY_CACHE_MAX_SESSIONS) {
           const oldest = taxonomyCache.keys().next().value;
           if (oldest === undefined) break;
@@ -462,13 +613,13 @@ async function collectGalleryTaxonomyForSession(extension, session) {
     } catch (err) {
       extension.Logger.debug('Taxonomy lookup skipped:', err);
     }
-    return counts;
+    return entry;
   })();
 
   taxonomyInFlight.set(cacheKey, loadPromise);
   try {
-    const result = await loadPromise;
-    return expandCountsWithKnownHierarchies(result, delim, session);
+    const resultEntry = await loadPromise;
+    return getCachedExpandedCounts(resultEntry, delim, session);
   } finally {
     taxonomyInFlight.delete(cacheKey);
   }
@@ -493,6 +644,7 @@ module.exports = {
   isTaxonomyCacheComplete,
   updateTaxonomyCacheOnSave,
   clearTaxonomyCache,
+  scheduleTaxonomyCacheInvalidation,
   rememberHierarchicalTags,
   getSessionCacheKey,
 };
